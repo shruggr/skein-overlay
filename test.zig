@@ -21,6 +21,7 @@ const c = @import("chain");
 const topic = @import("topic");
 const lookup = @import("lookup");
 const demo = @import("src/topic_demo.zig");
+const chain_demo = @import("src/topic_chain_demo.zig");
 const ls = @import("src/lookup_demo.zig");
 const state = @import("src/state.zig");
 const submit = @import("src/submit.zig");
@@ -265,7 +266,7 @@ const Instance = struct {
     /// The topics a submission requests (X-Topics, or the gossip message's).
     topics: []const []const u8 = &.{"tm_demo"},
     /// How the topic program judges: tm_demo's identify, or it naming ancillary txids (skein-overlay#4).
-    identify_: enum { demo, funding, unknown, strict } = .demo,
+    identify_: enum { demo, funding, unknown, strict, chain } = .demo,
     calls_: std.StringHashMapUnmanaged(usize) = .empty,
     /// Transactions a proof linked in an ingest call of the overlay's whose chain-app `proof` step
     /// (skein-sdk 0.21.0 `settleProven`: double spends, inputs' spent, the broadcast) has not run.
@@ -318,6 +319,7 @@ const Instance = struct {
                 .funding => topic.judge(a, self.current, fundingIdentify, arg),
                 .unknown => topic.judge(a, self.current, unknownIdentify, arg),
                 .strict => topic.judge(a, self.current, demo.identifyStrict, arg),
+                .chain => topic.judge(a, self.current, chain_demo.identify, arg),
             };
         }
         if (std.mem.eql(u8, program, self.lookup_prog)) {
@@ -515,6 +517,20 @@ const Instance = struct {
     fn pending(self: *Instance, txid: [32]u8) !bool {
         var st = try self.load();
         return (try st.pendingRecord(txid)) != null;
+    }
+    /// The served topic's applied judgement of `txid` (the first topic's).
+    fn judged(self: *Instance, txid: [32]u8) !struct { outputs_to_admit: []u32, coins_to_retain: []u32 } {
+        var st = try self.load();
+        const rec = (try st.appliedRecord(self.topics[0], txid)).?;
+        const f = struct {
+            fn of(al: Allocator, v: ?Value) ![]u32 {
+                const xs = v.?.array;
+                const out = try al.alloc(u32, xs.len);
+                for (xs, out) |x, *o| o.* = @intCast(x.uint);
+                return out;
+            }
+        }.of;
+        return .{ .outputs_to_admit = try f(self.a, rec.get("outputsToAdmit")), .coins_to_retain = try f(self.a, rec.get("coinsToRetain")) };
     }
     fn undecided(self: *Instance, txid: [32]u8) !bool {
         var st = try self.load();
@@ -4035,4 +4051,93 @@ test "skein next (CF2): a register subscribes the engine's rebeat to the app's o
         .{ .key = "program", .value = .{ .text = "lookup-demo" } },
     }), app.thread);
     try std.testing.expectEqual(@as(usize, 1), f.subs.items.len);
+}
+
+// ---------------------------------------------------------------- tm_chain_demo (CF4)
+
+/// An instance serving tm_chain_demo alone (its program the test's dispatch: chain_demo.identify).
+fn chainDemo(a: Allocator, ms: *c.store.MemStore) !Instance {
+    var inst = try Instance.init(a, ms);
+    inst.identify_ = .chain;
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    for (inst.in.map) |e| {
+        if (!std.mem.eql(u8, e.key, "defaults")) {
+            try es.append(a, e);
+            continue;
+        }
+        var ds: std.ArrayList(cbor.Entry) = .empty;
+        for (e.value.map) |d| try ds.append(a, if (std.mem.eql(u8, d.key, "overlayTopics")) .{ .key = d.key, .value = .{ .text = "{\"tm_chain_demo\":\"topic-demo\"}" } } else d);
+        try es.append(a, .{ .key = "defaults", .value = .{ .map = ds.items } });
+    }
+    inst.in = .{ .map = es.items };
+    inst.topics = &.{"tm_chain_demo"};
+    return inst;
+}
+
+test "CF4 tm_chain_demo: a root admitted; a child of an admitted output admitted; a child whose parent is not here MissingParents (undecided); a child whose parent is held but undecided MissingParents too — released when the root comes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try chainDemo(a, &ms);
+    const k = try keys(0x42);
+    const f = try fund(a, 0x51, 2, &k.p2pkh);
+    try inst.headers(&.{&f.h1});
+
+    // A root: its first output carries tm_demo's marker — admitted, every output.
+    const root = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    const tr = try inst.take(try withFund(a, f, root));
+    try std.testing.expectEqual(submit.Outcome.admitted, tr.outcome);
+    var st = try inst.load();
+    try std.testing.expect(try st.isApplied("tm_chain_demo", root.txid));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, (try inst.judged(root.txid)).outputs_to_admit);
+
+    // A child spending an output the topic admitted: admitted, the coin retained (no marker of its own).
+    const child = try spend(a, &root.tx, 1, &.{.{ 8_000, &k.p2pkh }}, k.priv);
+    try std.testing.expectEqual(submit.Outcome.admitted, (try inst.take(try atomic(a, child))).outcome);
+    try std.testing.expectEqualSlices(u32, &.{0}, (try inst.judged(child.txid)).coins_to_retain);
+
+    // Function level: neither a root nor spending a coin, its source unreadable → MissingParents
+    // naming it; readable and no coin → nothing.
+    const other = try spend(a, &f.tx, 1, &.{.{ 9_000, &k.p2pkh }}, k.priv);
+    const orphan = try spend(a, &other.tx, 0, &.{.{ 8_000, &k.p2pkh }}, k.priv);
+    _ = try ms.store().putBitcoin(a, .tx, orphan.raw);
+    const sub = try state.subjectOf(a, ms.store(), orphan.txid);
+    try std.testing.expectError(error.MissingParents, submit.identify(a, inst.caller(), inst.topic_prog, "tm_chain_demo", sub, &.{}, null, &.{}));
+    try std.testing.expectEqual(@as(usize, 1), topic.lastNeeds().len);
+    try std.testing.expectEqualSlices(u8, &other.txid, &topic.lastNeeds()[0]);
+    _ = try ms.store().putBitcoin(a, .tx, other.raw);
+    const none = try submit.identify(a, inst.caller(), inst.topic_prog, "tm_chain_demo", sub, &.{}, null, &.{});
+    try std.testing.expectEqual(@as(usize, 0), none.outputs_to_admit.len);
+    // Named unheld (held but undecided here): MissingParents again, whatever the store holds.
+    try std.testing.expectError(error.MissingParents, submit.identify(a, inst.caller(), inst.topic_prog, "tm_chain_demo", sub, &.{}, null, &.{other.txid}));
+}
+
+test "CF4 tm_chain_demo end to end: a child delivered before its parent is undecided, its grandchild (its parent held but undecided) too; the root's admission releases both, one per step" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try chainDemo(a, &ms);
+    const k = try keys(0x42);
+    const f = try fund(a, 0x52, 1, &k.p2pkh);
+    const root = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    const child = try spend(a, &root.tx, 1, &.{.{ 8_000, &k.p2pkh }}, k.priv);
+    const m2 = try minedAlone(a, f.h1, 2, root);
+    const m3 = try minedAlone(a, m2.header, 3, child);
+    try inst.headers(&.{ &f.h1, &m2.header, &m3.header });
+    // The child, mined, its parent not here: recorded, undecided.
+    try std.testing.expectEqual(submit.Outcome.undecided, (try inst.take(m3.beef)).outcome);
+    // A grandchild, unproven, its parent the held but undecided child: undecided too.
+    const grand = try spend(a, &child.tx, 0, &.{.{ 7_000, &k.p2pkh }}, k.priv);
+    try std.testing.expectEqual(submit.Outcome.undecided, (try inst.take(try atomic(a, grand))).outcome);
+    // The root (its funding parent F not here, but a root needs none): admitted; the child's
+    // re-judge launched, then the grandchild's.
+    try std.testing.expectEqual(submit.Outcome.admitted, (try inst.take(m2.beef)).outcome);
+    try std.testing.expectEqual(@as(usize, 2), try inst.runLaunched());
+    try std.testing.expect(try inst.applied(child.txid));
+    try std.testing.expect(try inst.applied(grand.txid));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(grand.txid));
 }

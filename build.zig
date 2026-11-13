@@ -13,7 +13,7 @@
 //   sk       the `skein` imports as an overlay program sees them      src/vm.zig
 //            (topic and lookup import it; an app's program may too)
 //
-//   zig build         → zig-out/bin/overlay.wasm (the engine), topic-demo.wasm (tm_demo), lookup-demo.wasm (ls_demo)
+//   zig build         → zig-out/bin/overlay.wasm (the engine), topic-demo.wasm (tm_demo), topic-chain-demo.wasm (tm_chain_demo), lookup-demo.wasm (ls_demo)
 //   zig build bin     the same, written to bin/*.wasm (the app tree's modules; committed)
 //   zig build test    the submission flow and the topic and lookup contracts, natively
 //
@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     const wm = mods(b, wasi, .ReleaseSafe, false);
     const wi = imports(wm);
     const bin = b.addUpdateSourceFiles();
-    for ([_][2][]const u8{ .{ "overlay", "src/engine.zig" }, .{ "topic-demo", "src/topic_demo.zig" }, .{ "lookup-demo", "src/lookup_demo.zig" } }) |p| {
+    for ([_][2][]const u8{ .{ "overlay", "src/engine.zig" }, .{ "topic-demo", "src/topic_demo.zig" }, .{ "topic-chain-demo", "src/topic_chain_demo.zig" }, .{ "lookup-demo", "src/lookup_demo.zig" } }) |p| {
         const exe = b.addExecutable(.{
             .name = p[0],
             .root_module = b.createModule(.{
@@ -66,7 +66,7 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(exe);
         bin.addCopyFileToSource(exe.getEmittedBin(), b.fmt("bin/{s}.wasm", .{p[0]}));
     }
-    b.step("bin", "write the modules into the app tree: bin/{overlay,topic-demo,lookup-demo}.wasm").dependOn(&bin.step);
+    b.step("bin", "write the modules into the app tree: bin/{overlay,topic-demo,topic-chain-demo,lookup-demo}.wasm").dependOn(&bin.step);
 
     const nm = mods(b, target, .Debug, false);
     const ni = imports(nm);
