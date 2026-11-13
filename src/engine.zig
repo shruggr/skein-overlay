@@ -1,60 +1,30 @@
-//! overlay: the overlay engine (issues #36, #50, #57; re-split by skein #79).
-//! Called (#40), it is the overlay's front-door route handlers (routes.zig:
-//! submit, lookup, the listings and documentation); stepped, it is:
+//! overlay: the overlay engine (issues #36, #50, #57; re-split by skein #79; skein next, SPEC.md
+//! section 7). Called, it is the overlay's checks and reads (routes.zig: `admits`, the listings and
+//! documentation, `holds`, `anchors`, `admitted`, the sync read, `lookup`) and its in-VM entries
+//! (`intake`, the registrations by call); stepped, it is:
 //!
-//!   a submission              the message {fn: "submit", args: {beef, topics, offChainValues?}} in
-//!                             a box a row routes to the engine (the stock manifest's: the
-//!                             submission box `<app>/submit`, open to anyone), or the `submission`
-//!                             event POST /submit admits into that same box `<app>/submit`
-//!                             carrying the same message (shruggr/skein#112; 0.7.3; the box 0.7.6,
-//!                             one box per function class, #128): routed — 0.28.0: admitted in
-//!                             this step (submit.zig `begin`: each item's BEEF to the chain app by
-//!                             an in-VM call of its `ingest`, then admitted on the chain state), or
-//!                             paused, or answered at once; its answers go to the sender, in the
-//!                             box it came in (submit.zig `received`).
-//!   a paused POST /submit     its submit event admitted into box `<app>` (args {event}): `begin`
-//!                             records the pause, its thread resting on the parents' verdicts.
-//!   fn `chainTx`              0.28.0 (David 2026-11-11: "We have events and we have subscriptions.
-//!                             That is all we need"): the step of the app's subscription to an
-//!                             item's `chain/tx/<txid>`, made at its intake (args {event, box: <the
-//!                             name>, fn}): the chain state read (submit.zig `heard`) — admitted, a
-//!                             mined placed, a seen (reorged) moved, a rejected unwound; not
-//!                             admitted, admitted again when the chain state no longer rejects it.
-//!                             Its context is the item's `pending` record (its submit event). No
-//!                             thread rests on a transaction.
-//!   a wake                    a fact under a name a paused submission's thread rests on (the
-//!                             input's `event`): `<app>/topic/tx/<txid>` (a parent's verdict) — the
-//!                             submission this thread paused on it routed again in this thread
-//!                             (`wokeOn`, 0.25.0). The thread's current submit event is its last
-//!                             result's `submission` (else its launch's `event`).
-//!   a wait                    the message {fn: "wait", args: {txid}} in box `<app>` from the
-//!                             instance itself (0.9.1): a POST /submit request waiting on a paused
-//!                             subject — one of its waiters, answered when the pause ends, or
-//!                             answered at once (submit.zig `waitOn`).
-//!   a rebeat                  the message {fn: "rebeat"} in box `<app>` from the instance itself
-//!                             (0.16.0): sent by the app's program that wrote the head `<app>/terms`
-//!                             (the beat's terms); every registered topic's liveness and beacon
-//!                             re-declared, each registered (0.20.1) and configured (0.20.2)
-//!                             lookup service's liveness.
-//!   register / deregister     a message in the box `<app>/register` only (one box per function
-//!                             class, shruggr/skein#128, 0.7.5; refused `bad-args` elsewhere),
-//!                             {fn: "register", args: {topic, program, seed?}} or {fn: "deregister",
-//!                             args: {topic}}, from whoever that row admits (topics.zig,
-//!                             shruggr/skein#120): the registered set under `<app>/topics`, the
-//!                             subscribe / unsubscribe events, and liveness / beacon (unliveness /
-//!                             unbeacon) on `<topic>-live` (0.9.0; always, 0.12.0: the beat body
-//!                             the topic's view digest); answered {topic, active}; with
-//!                             `seed` (0.25.0: the deploy's BEEF), submitted as an ordinary
-//!                             submission (a message into `<app>/submit`); answered {topic, active}.
-//!                             The same four are taken as a call too (0.18.0, skein-overlay#10;
-//!                             registry.zig `byCall`): from a program of the instance in its step.
-//!   registerLookup /          a message in the box `<app>/register` only, as register (0.11.0, David
-//!   deregisterLookup          2026-10-08: "separate registration calls"): {fn: "registerLookup", args:
-//!                             {service, program, topics?}} or {fn: "deregisterLookup", args:
-//!                             {service}} (lookups.zig): the registered set under `<app>/lookups`,
-//!                             served as config.overlay.lookups is; liveness (0.12.1) and a beacon
-//!                             on `<service>-live` (0.12.0: its body the lookup program's fn
-//!                             "beat"), unliveness and unbeacon on deregister; answered {service, active}.
+//!   request /<app>/submit     handler `submit` (role anyone, checks chain.beef + <app>.admits,
+//!                             recheck chain.unspent): the body is the envelope chain.beef wrote — the
+//!                             intake (submit.zig `take`): the chain app records it, the overlay
+//!                             judges and admits; answered BRC-22's STEAK
+//!   request /<app>/sync       handler `syncIntake` (role anyone, checks chain.beef, recheck
+//!                             chain.unspent): what the host fetched from a peer, the same intake, and
+//!                             it may be left undecided; answered {txid, verdict}
+//!   request /<app>/register,  handlers `register`, `deregister`, `registerLookup`, `deregisterLookup`
+//!   …                         (role root): body dag-cbor {topic, program, seed?} / {topic} / {service,
+//!                             program, topics?} / {service} (registry.zig); a register's seed comes
+//!                             as chain.beef's envelope and is taken in in the step; answered {fn,
+//!                             result} | {fn, error}
+//!   fn `chainTx`              the step of the app's subscription to a transaction's `chain/tx/<txid>`,
+//!                             made at its intake (args {event, box: <the name>, fn}): the chain state
+//!                             read (submit.zig `heard`)
+//!   fn `rejudge`              a launched step `{fn: "rejudge", txid}` (submit.zig `rejudge`): one
+//!                             transaction recorded as undecided judged again, when a transaction it
+//!                             spends from was admitted
+//!   fn `rebeat`               a fact's subscription step: every registered topic's liveness and beacon
+//!                             re-declared (0.16.0; skein next: no message from the instance itself —
+//!                             whoever writes `<app>/terms` raises the fact; who subscribes it: build-C
+//!                             blocker)
 //!
 //!   configured topics and    (0.17.0, configured.zig) every step first declares the topics and
 //!   lookups                  lookup services `config.overlay` names (not registered) — liveness and
@@ -62,35 +32,17 @@
 //!                            differs from what the head `<app>/configured` says was declared; a
 //!                            dropped name gets unliveness / unbeacon.
 //!
-//! The market / validator switch (0.9.2) is gone (0.12.0, David 2026-10-09: "every skein is
-//! marketplace AND validator from install, always"): a message {fn: "market" | "validator"} is
-//! no function of the engine. A step that changes a registered topic's view digest (an admission,
-//! a rejection, a seed) re-declares its beacon with the new body, and one whose lookup hooks
-//! answered new beat bodies re-declares those services' beacons (topics.zig `beatEvents`). 0.27.0:
-//! a lookup raises its own events in its hook's execution (`lookup.Service.emit`); the engine emits
-//! none for it, and a hook answer that still hands back `events` fails the step (the lookup named).
-//!
 //! The state is the overlay's own, under its app's name (state.zig: `<app>/state`), over the
 //! chain app's (`chain/state`), read only. The topics and lookup services are the app's (#72,
 //! config.zig): `config.overlay` of the app record `<app>/app`, the topics registered under
 //! `<app>/topics` and the lookup services registered under `<app>/lookups`, read at every step
-//! and call. A
-//! genesis-wired engine (no app record) reads the genesis config instead
-//! (defaults.overlayTopics, defaults.overlayLookups, defaults.overlayGossip) and its heads are
-//! under its program's name.
+//! and call.
 //!
-//! Every step keeps its result record and prints its CID:
+//! Every step keeps its result record; a request handler prints its answer, the others the record's CID:
 //!
-//!   {kind: "overlay-result", op: "submit" | "answer" | "heard" | "intake", woken?, txid, ingested?,
-//!    heard?, admitted?, steak?, unapplied?, published?, beats?, answers?, refs, state}
-//!   (0.28.0: op "heard" a `chainTx` subscription's step; "intake" the in-VM entry's, kept by the
-//!   calling step; "received" also carries what its intake admitted)
-//!   (0.26.0: `ingested` the txids handed to the chain app's `ingest` call; op "answer" a late
-//!   answer to a 0.25.x ingest message, nothing done)
-//!   {kind: "overlay-result", op: "woke", woken, submission?, outcome?, …, state}
-//!   {kind: "overlay-result", op: "received", outcome, …, answers?, state}
-//!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed, topics?,
-//!    seed?}
+//!   {kind: "overlay-result", op: "submit" | "syncIntake" | "heard" | "rejudge" | "intake", txid,
+//!    outcome?, heard?, admitted?, steak?, admissions?, unapplied?, launched?, beats?, refs, state}
+//!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed, topics?, seed?}
 //!   {kind: "overlay-result", op: "registerLookup" | "deregisterLookup", service, active, changed,
 //!    lookups?}
 //!   {kind: "overlay-result", op, error}                         refused
@@ -100,7 +52,6 @@ const vm = @import("sk");
 const ev_ = @import("engine_vm.zig");
 const routes = @import("routes.zig");
 const submit = @import("submit.zig");
-const gossip = @import("gossip.zig");
 const calls = @import("calls.zig");
 const config = @import("config.zig");
 const topics = @import("topics.zig");
@@ -157,9 +108,9 @@ fn rolesNow(a: Allocator, step: Value) !?topics.Roles {
     return registry.roles(a, ev_.effects(), step);
 }
 
-/// `rebeat` (0.16.0): the message `{fn: "rebeat"}` in box `<app>` from the instance itself, sent by
-/// the app's program that wrote the head `<app>/terms` (skein-amm's amm-validator, on root's `terms`):
-/// the engine sees no other program's head change in a step of its own, so the writer tells it.
+/// `rebeat` (0.16.0; skein next: a fact's subscription step — no message from the instance itself):
+/// the app's program that wrote the head `<app>/terms` (skein-amm's amm-validator, on root's
+/// `terms`) raises the fact; the engine sees no other program's head change in a step of its own.
 /// Every registered topic's liveness and beacon are re-declared (0.20.1: the liveness too, the pair a
 /// register declares, `topics.rebeatEvents`): the market's window now, the beat body now (the terms the
 /// head's, or none). Each registered and (0.20.2) configured lookup service's liveness is re-declared
@@ -241,206 +192,99 @@ fn lookupNames(a: Allocator, step: Value) ![]const []const u8 {
     return registry.lookupNames(a, ev_.effects(), step);
 }
 
-/// The answers to submitters this step made, for its result record (shruggr/skein#112).
-fn answersField(fields: *std.ArrayList(cbor.Entry), a: Allocator) !void {
-    if (ev_.answers.items.len > 0) try fields.append(a, .{ .key = "answers", .value = .{ .array = ev_.answers.items } });
-}
-
-/// `register {topic, program}` / `deregister {topic}` (topics.zig, shruggr/skein#120): a message in
-/// the box `<app>/register` (one box per function class, shruggr/skein#128, 0.7.5), `{fn, args}`, from
-/// whoever its row admits; in any other box refused (`bad-args`); the app is the step's. What it does
-/// is registry.zig `topic` (as a call from a program of the instance, 0.18.0); the answer `{fn,
-/// request, replyTo, result: {topic, active} | error: {code, message}}` (skein docs/APPS.md §4) to the
-/// sender when a message can reach it. A refusal writes and emits nothing.
-fn registration(a: Allocator, step: Value, args: Value, body: Value, func: []const u8) !void {
-    const fargs: Value = body.get("args") orelse .{ .map = &.{} };
-    const gate: ?[]const u8 = if (!topics.mayRegister(args, calls.appOf(step))) try topics.notHere(a, func, args, calls.appOf(step)) else null;
-    const message = args.getCid("message") orelse return error.BadInput;
-    const done = try registry.topic(a, ev_.effects(), step, fargs, func, gate);
-    return answered(a, step, args, func, message, done);
-}
-
-/// `registerLookup {service, program, topics?}` / `deregisterLookup {service}` (0.11.0, lookups.zig):
-/// a message in the box `<app>/register`, as register (refused `bad-args` elsewhere); registry.zig
-/// `lookup`. The answer `{fn, request, replyTo, result: {service, active} | error: {code, message}}`
-/// to the sender when a message can reach it. A refusal writes and emits nothing.
-fn lookupRegistration(a: Allocator, step: Value, args: Value, body: Value, func: []const u8) !void {
-    const fargs: Value = body.get("args") orelse .{ .map = &.{} };
-    const gate: ?[]const u8 = if (!topics.mayRegister(args, calls.appOf(step))) try topics.notHere(a, func, args, calls.appOf(step)) else null;
-    const message = args.getCid("message") orelse return error.BadInput;
-    const done = try registry.lookup(a, ev_.effects(), step, fargs, func, gate);
-    return answered(a, step, args, func, message, done);
-}
-
-/// A registration message's answer to its sender (when a message reaches it) and the step's result record.
-fn answered(a: Allocator, step: Value, args: Value, func: []const u8, message: []const u8, done: registry.Done) !void {
-    var ans: std.ArrayList(cbor.Entry) = .empty;
-    try ans.appendSlice(a, &.{
-        .{ .key = "fn", .value = .{ .text = func } },
-        .{ .key = "request", .value = .{ .cid = message } },
-        .{ .key = "replyTo", .value = .{ .cid = message } },
-    });
-    if (done.refused) |why| {
-        try ans.append(a, .{ .key = "error", .value = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "code", .value = .{ .text = "bad-args" } },
-            .{ .key = "message", .value = .{ .text = why } },
-        }) } });
-    } else try ans.append(a, .{ .key = "result", .value = done.result.? });
-    if (args.getBytes("sender")) |sender| if (try ev_.reaches(a, step, sender)) {
-        _ = try vm.send(a, sender, topics.answerBox(args, calls.appOf(step)), .{ .map = ans.items });
-    };
-    _ = try vm.finish(a, vm.store(), try resultRecord(a, func, done.fields));
-}
-
 fn run(a: Allocator) anyerror!void {
-    const s = vm.store();
     const in = try vm.input(a);
     if (eql(u8, in.getText("kind") orelse "", "call")) return routes.call(a, in);
     // The topics, lookup services, programs and the app's name: the app record's (config.zig), else the genesis's.
     const step = try ev_.configured(a, in, null);
     // 0.17.0: the configured topics and lookups beat, declared on the first step that sees them.
     _ = try declareConfigured(a, step);
-    // 0.24.0: a thread resting on a name (skein 0.5.4) woken by a fact under it.
-    if (wakeOf(step)) |w| return wakeStep(a, step, w);
     const args = step.get("args") orelse return error.BadInput;
-    // 0.28.0: the app's subscription to an item's `chain/tx/<txid>` (fn `chainTx`), stepped by the fact.
-    if (eql(u8, args.getText("fn") orelse "", submit.chain_tx_fn) and args.getCid("event") != null) return chainTxStep(a, step, args);
-    const reply: ?Value = if (step.get("reply")) |r| (if (r == .map) r else null) else null;
+    const func = args.getText("fn") orelse "";
+    // 0.28.0: the app's subscription to a transaction's `chain/tx/<txid>` (fn `chainTx`), stepped by the fact.
+    if (eql(u8, func, submit.chain_tx_fn) and args.getCid("event") != null) return chainTxStep(a, step, args);
+    // skein next (SPEC 7): a launched re-judge of one undecided transaction.
+    if (eql(u8, func, submit.rejudge_fn)) return rejudgeStep(a, step, args);
+    // 0.16.0: a rebeat, a fact's subscription step (skein next: no message from the instance itself).
+    if (eql(u8, func, "rebeat") and args.getCid("event") != null) return rebeatStep(a, step);
+    // The request rows' handlers (SPEC 7).
+    if (eql(u8, func, "submit") or eql(u8, func, "syncIntake")) return intakeStep(a, step, args, func);
+    if (registry.isRegistration(func)) return registrationStep(a, step, args, func);
+    return error.BadInput;
+}
 
-    var op: []const u8 = undefined;
-    var ev: Value = .null;
-    if (args.getCid("event")) |ec| {
-        ev = try s.getValue(a, ec);
-        const kind = ev.getText("kind") orelse return error.BadEvent;
-        // POST /submit's submission (0.7.3): the message step's, its source from the event.
-        if (eql(u8, kind, "submission")) {
-            const m = try submit.submissionOf(a, ev, args.getText("box") orelse calls.appOf(step));
-            return submissionStep(a, step, m.body, m.source);
-        }
-        if (!eql(u8, kind, "submit")) return error.BadEvent;
-        op = if (reply == null) "submit" else "answer";
-    } else if (args.getCid("body")) |bc| {
-        const body = try s.getValue(a, bc);
-        // A submission (shruggr/skein#112): from anyone a row admits, in any box routed here.
-        if (eql(u8, body.getText("fn") orelse "", "submit")) return submissionStep(a, step, body, try messageSource(a, step, args));
-        // Register or deregister a topic: taken only in the box `<app>/register` (one box per
-        // function class, skein #128, 0.7.5); in any other, refused (`bad-args`).
-        switch (topics.asked(body)) {
-            .register => return registration(a, step, args, body, "register"),
-            .deregister => return registration(a, step, args, body, "deregister"),
-            .registerLookup => return lookupRegistration(a, step, args, body, "registerLookup"),
-            .deregisterLookup => return lookupRegistration(a, step, args, body, "deregisterLookup"),
-            .other => {},
-        }
-        // Any other message in the app's box: from the instance itself (a wait, a rebeat), nothing else.
-        const me = vm.selfKey(step) orelse return error.NoIdentity;
-        if (!eql(u8, args.getBytes("sender") orelse "", me)) return error.NotFromThisInstance;
-        const func = body.getText("fn") orelse "";
-        if (eql(u8, func, "wait")) return waitStep(a, step, args, body);
-        if (eql(u8, func, "rebeat")) return rebeatStep(a, step);
-        // 0.24.0: `watch` and `resume` are gone (the submission's thread rests on its facts).
-        return error.UnknownFn;
-    } else return error.BadInput;
-
+/// `/<app>/submit` (`submit`) or `/<app>/sync` (`syncIntake`): the body is the envelope chain.beef
+/// wrote; the intake (submit.zig `take`) by every served topic; answered from the state.
+fn intakeStep(a: Allocator, step: Value, args: Value, op: []const u8) !void {
+    const beef = submit.Input.of(args.get("body")) orelse return answerOnly(a, op, try routes.failure(a, 400, "the body is no BEEF envelope (the row's check chain.beef writes one)"));
     var loaded = try ev_.load(a, step);
-    const st = &loaded.st;
-    st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = try fullCtx(a, step, st);
-
+    loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
+    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = &loaded.st, .in = step };
+    const served = try calls.servedTopics(a, step);
+    const t = try submit.take(cx, beef, served, null);
     var fields: std.ArrayList(cbor.Entry) = .empty;
-    var done: submit.Stepped = undefined;
-    var current: ?[]const u8 = null;
-    if (eql(u8, op, "submit")) {
-        const begun = try submit.begin(cx, ev);
-        done = begun.stepped orelse .{ .txid = try submit.txidOf(ev) };
-        current = begun.submission;
-        try fields.append(a, .{ .key = "ingested", .value = .{ .array = try hexes(a, begun.ingested) } });
-        if (begun.paused) try fields.append(a, .{ .key = "waiting", .value = .{ .array = try hexes(a, begun.waiting) } });
-    } else {
-        // 0.26.0: the chain app is called, not sent a message — an answer to a 0.25.x thread's
-        // ingest message changes nothing; the thread reads the state on its next wake.
-        current = (try currentSubmission(a, step)) orelse args.getCid("event");
-        done = .{ .txid = try submit.txidOf(try s.getValue(a, current.?)), .heard = "late" };
-    }
-    if (current) |cc| try fields.append(a, .{ .key = "submission", .value = .{ .cid = cc } });
-    return steppedTail(a, step, &loaded, op, done, &fields);
+    try fields.append(a, .{ .key = "outcome", .value = .{ .text = @tagName(t.outcome) } });
+    if (t.submission) |sc| try fields.append(a, .{ .key = "submission", .value = .{ .cid = sc } });
+    const answer = if (eql(u8, op, "submit")) try routes.submitAnswer(a, &loaded.st, t, served) else try routes.syncIntakeAnswer(a, t);
+    try steppedFields(a, t.stepped, &fields);
+    return answeredTail(a, step, &loaded, op, &fields, answer);
 }
 
-/// The thread's last step's result record (its tip's last kept record), when it is the overlay's.
-fn tipResult(a: Allocator, step: Value) !?Value {
-    const s = vm.store();
-    const tc = step.getCid("tip") orelse return null;
-    const tip = s.getValue(a, tc) catch return null;
-    const kept = tip.getArray("kept") orelse return null;
-    if (kept.len == 0 or kept[kept.len - 1] != .cid) return null;
-    const r = s.getValue(a, kept[kept.len - 1].cid) catch return null;
-    if (!eql(u8, r.getText("kind") orelse "", "overlay-result")) return null;
-    return r;
+/// A launched re-judge step (`{fn: "rejudge", txid}`; submit.zig `rejudge`).
+fn rejudgeStep(a: Allocator, step: Value, args: Value) !void {
+    const txid = c.header.fromHex(args.getText("txid") orelse return error.BadInput) catch return error.BadInput;
+    var loaded = try ev_.load(a, step);
+    loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
+    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = &loaded.st, .in = step };
+    const done = try submit.rejudge(cx, txid);
+    var fields: std.ArrayList(cbor.Entry) = .empty;
+    return steppedTail(a, step, &loaded, "rejudge", done, &fields);
 }
 
-/// The submit event the thread works on, as its last step left it (`submission` on its result;
-/// 0.25.0), or null.
-fn currentSubmission(a: Allocator, step: Value) !?[]const u8 {
-    const r = (try tipResult(a, step)) orelse return null;
-    return r.getCid("submission");
-}
-
-/// The context of a step of a submission's thread (the gossip out with it).
-fn fullCtx(a: Allocator, step: Value, st: *@import("state.zig").State) !submit.Ctx {
-    return .{
-        .a = a,
-        .caller = ev_.caller(),
-        .wire = try ev_.wire(step),
-        .out = try ev_.gossipOut(a),
-        .st = st,
-        .in = step,
+/// A registration's request (role root): body dag-cbor `{topic, program, seed?}` (register: handed
+/// back decoded by chain.beef, the seed its envelope), `{topic}`, `{service, program, topics?}`,
+/// `{service}` (registry.zig). Answered `{fn, result}` (200) or `{fn, error: {code: "bad-args",
+/// message}}` (400). A refusal writes and emits nothing.
+fn registrationStep(a: Allocator, step: Value, args: Value, func: []const u8) !void {
+    const body: Value = switch (args.get("body") orelse Value.null) {
+        .map => |m| .{ .map = m },
+        .bytes => |b| cbor.decode(a, b) catch .null,
+        else => .null,
     };
+    const fargs: Value = if (body == .map) body else .{ .map = &.{} };
+    const done = if (eql(u8, func, "register") or eql(u8, func, "deregister"))
+        try registry.topic(a, ev_.effects(), step, fargs, func, null)
+    else
+        try registry.lookup(a, ev_.effects(), step, fargs, func, null);
+    const ans: Value = if (done.refused) |why| .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "fn", .value = .{ .text = func } },
+        .{ .key = "error", .value = .{ .map = try a.dupe(cbor.Entry, &.{
+            .{ .key = "code", .value = .{ .text = "bad-args" } },
+            .{ .key = "message", .value = .{ .text = why } },
+        }) } },
+    }) } else .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "fn", .value = .{ .text = func } },
+        .{ .key = "result", .value = done.result.? },
+    }) };
+    try vm.keep(try vm.store().putValue(a, try resultRecord(a, func, done.fields)));
+    return vm.answer(a, try routes.cborAnswer(a, if (done.refused != null) 400 else 200, ans));
 }
 
-/// A wake (skein 0.5.4): the step's input `event: {event: <the fact's record>, box: <the name>, place}`.
-fn wakeOf(step: Value) ?Value {
-    const w = step.get("event") orelse return null;
-    if (w != .map or w.getText("box") == null or w.getCid("event") == null) return null;
-    return w;
+/// A request handler's answer with no state touched (the body refused): the result record kept.
+fn answerOnly(a: Allocator, op: []const u8, answer: Value) !void {
+    try vm.keep(try vm.store().putValue(a, try resultRecord(a, op, &.{.{ .key = "error", .value = .{ .text = "refused" } }})));
+    return vm.answer(a, answer);
 }
 
-/// A thread resting on a name woken by a fact under it (0.24.0, David 2026-11-09):
-///   `<app>/topic/tx/<txid>` (a parent's verdict) — a thread that paused submissions on it: each
-///     routed again in this thread (submit.zig `wokeOn`, 0.25.0): begun, paused again, or dropped.
-/// Anything else: nothing (result `{op: "woke", name}`). 0.28.0: no thread rests on `chain/tx/…`
-/// (an item's later facts step the app's `chainTx` subscription, `chainTxStep`).
-fn wakeStep(a: Allocator, step: Value, w: Value) !void {
-    const s = vm.store();
-    const name = w.getText("box").?;
-    const txid = submit.txidOfName(name) orelse return error.BadInput;
-    var loaded = try ev_.load(a, step);
-    const st = &loaded.st;
-    st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = try fullCtx(a, step, st);
-    var fields: std.ArrayList(cbor.Entry) = .empty;
-    try fields.append(a, .{ .key = "woken", .value = .{ .text = name } });
-    const args = step.get("args") orelse return error.BadInput;
-    // 0.25.0: the submit event this thread works on (`submission` on its last result), else its launch's.
-    const current = (try currentSubmission(a, step)) orelse args.getCid("event") orelse return savedTail(a, step, &loaded, "woke", &fields);
-    const ev = try s.getValue(a, current);
-    if (!eql(u8, ev.getText("kind") orelse "", "submit")) return savedTail(a, step, &loaded, "woke", &fields);
-    try fields.append(a, .{ .key = "submission", .value = .{ .cid = current } });
-    if (std.mem.startsWith(u8, name, try std.fmt.allocPrint(a, "{s}/topic/tx/", .{calls.appOf(step)}))) {
-        // 0.25.0: the paused submission this thread works on, routed again in this thread.
-        const outcome = try submit.wokeOn(cx, ev, txid);
-        try outcomeFields(a, step, outcome, &fields);
-        var done = submit.Stepped{ .txid = try submit.txidOf(ev) };
-        switch (outcome) {
-            .begun => |b| {
-                if (b.stepped) |x| done = x;
-                if (b.submission) |sc| setField(fields.items, "submission", .{ .cid = sc });
-            },
-            .paused => |b| if (b.submission) |sc| setField(fields.items, "submission", .{ .cid = sc }),
-            else => {},
-        }
-        return steppedTail(a, step, &loaded, "woke", done, &fields);
-    }
-    return savedTail(a, step, &loaded, "woke", &fields);
+/// A request handler's step ended: the beats, the state saved, the result kept, the answer printed.
+fn answeredTail(a: Allocator, step: Value, loaded: anytype, op: []const u8, fields: *std.ArrayList(cbor.Entry), answer: Value) !void {
+    const beats = try emitBeats(a, step, &loaded.st);
+    if (beats > 0) try fields.append(a, .{ .key = "beats", .value = .{ .uint = beats } });
+    const new_state = try loaded.st.save();
+    if (loaded.head == null or !eql(u8, loaded.head.?, new_state)) try vm.advance(try ev_.stateHead(a, step), new_state);
+    try fields.append(a, .{ .key = "state", .value = .{ .cid = new_state } });
+    try vm.keep(try vm.store().putValue(a, try resultRecord(a, op, fields.items)));
+    return vm.answer(a, answer);
 }
 
 /// 0.28.0: an item's `chain/tx/<txid>` subscription's step (fn `chainTx`, made at its intake;
@@ -460,7 +304,7 @@ fn chainTxStep(a: Allocator, step: Value, args: Value) !void {
     const current = rec.getCid("event") orelse return savedTail(a, step, &loaded, "heard", &fields);
     const ev = try s.getValue(a, current);
     try fields.append(a, .{ .key = "submission", .value = .{ .cid = current } });
-    const cx = try fullCtx(a, step, st);
+    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = st, .in = step };
     const fact = try s.getValue(a, args.getCid("event").?);
     const done = try submit.heard(cx, ev, txid, try submit.factOf(a, st, txid, fact));
     return steppedTail(a, step, &loaded, "heard", done, &fields);
@@ -506,7 +350,7 @@ pub fn steppedFields(a: Allocator, done: submit.Stepped, fields: *std.ArrayList(
         for (done.unapplied, gone) |u, *g| g.* = .{ .text = u.topic };
         try fields.append(a, .{ .key = "unapplied", .value = .{ .array = gone } });
     }
-    if (done.published > 0) try fields.append(a, .{ .key = "published", .value = .{ .uint = done.published } });
+    if (done.launched > 0) try fields.append(a, .{ .key = "launched", .value = .{ .uint = done.launched } });
 }
 
 /// The step's lookup hook events and beats emitted, the answers listed, the state saved, the result kept.
@@ -514,118 +358,9 @@ fn savedTail(a: Allocator, step: Value, loaded: anytype, op: []const u8, fields:
     const s = vm.store();
     const beats = try emitBeats(a, step, &loaded.st);
     if (beats > 0) try fields.append(a, .{ .key = "beats", .value = .{ .uint = beats } });
-    try answersField(fields, a);
     const new_state = try loaded.st.save();
     if (loaded.head == null or !eql(u8, loaded.head.?, new_state)) try vm.advance(try ev_.stateHead(a, step), new_state);
     try fields.append(a, .{ .key = "state", .value = .{ .cid = new_state } });
     _ = try vm.finish(a, s, try resultRecord(a, op, fields.items));
 }
 
-/// `wait {txid}` (0.9.1), a message from the instance itself in the app's box: an HTTP request waiting
-/// on a paused submission (POST /submit, routes.zig). While it is paused the message joins its
-/// waiters, answered when the pause ends; else it is answered now (submit.zig `waitOn`). An answer
-/// to a `wait` (`replyTo`) that found no request awaiting it is routed here too: nothing to do.
-fn waitStep(a: Allocator, step: Value, args: Value, body: Value) !void {
-    const s = vm.store();
-    if (body.get("replyTo") != null) {
-        _ = try vm.finish(a, s, try resultRecord(a, "wait", &.{.{ .key = "outcome", .value = .{ .text = "late" } }}));
-        return;
-    }
-    const wargs = body.get("args") orelse return error.BadInput;
-    const txid = c.header.fromHex(wargs.getText("txid") orelse return error.BadInput) catch return error.BadInput;
-    const w = args.getCid("message") orelse return error.BadInput;
-    var loaded = try ev_.load(a, step);
-    loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = try stepCtx(a, step, &loaded.st);
-    const outcome = try submit.waitOn(cx, txid, w);
-    var fields: std.ArrayList(cbor.Entry) = .empty;
-    try fields.appendSlice(a, &.{
-        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(txid)) } },
-        .{ .key = "outcome", .value = .{ .text = @tagName(outcome) } },
-    });
-    const new_state = try loaded.st.save();
-    if (loaded.head == null or !eql(u8, loaded.head.?, new_state)) try vm.advance(try ev_.stateHead(a, step), new_state);
-    try fields.append(a, .{ .key = "state", .value = .{ .cid = new_state } });
-    _ = try vm.finish(a, s, try resultRecord(a, "wait", fields.items));
-}
-
-/// A submission by message (shruggr/skein#112): `{fn: "submit", args: {beef, topics,
-/// offChainValues?}}` from anyone a row admits — or POST /submit's `submission` event in box
-/// `<app>/submit` (0.7.3; that box 0.7.6; submit.zig `submissionOf`), which carries the same message. Its source names
-/// whom the answers go to: the sender, in the box it came in, about the message (submit.zig
-/// `received`).
-fn submissionStep(a: Allocator, step: Value, body: Value, source: Value) !void {
-    var loaded = try ev_.load(a, step);
-    loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = try fullCtx(a, step, &loaded.st); // 0.28.0: it admits here, the gossip out with it
-    var fields: std.ArrayList(cbor.Entry) = .empty;
-    const outcome = try submit.received(cx, body.get("args") orelse .null, source);
-    // 0.28.0: begun in this step — what it admitted kept with the result.
-    if (outcome == .begun) if (outcome.begun.stepped) |done| {
-        try outcomeFields(a, step, outcome, &fields);
-        if (outcome.begun.submission) |sc| try fields.append(a, .{ .key = "submission", .value = .{ .cid = sc } });
-        return steppedTail(a, step, &loaded, "received", done, &fields);
-    };
-    try settled(a, step, &loaded, outcome, &fields, "received");
-}
-
-/// A message step's source: `{transport, box, sender?, request: <the message>}`.
-fn messageSource(a: Allocator, step: Value, args: Value) !Value {
-    var src: std.ArrayList(cbor.Entry) = .empty;
-    try src.appendSlice(a, &.{
-        .{ .key = "transport", .value = .{ .text = args.getText("transport") orelse "mailbox" } },
-        .{ .key = "box", .value = .{ .text = args.getText("box") orelse calls.appOf(step) } },
-    });
-    if (args.getBytes("sender")) |sender| try src.append(a, .{ .key = "sender", .value = .{ .bytes = sender } });
-    try src.append(a, .{ .key = "request", .value = .{ .cid = args.getCid("message") orelse return error.BadInput } });
-    return .{ .map = src.items };
-}
-
-fn stepCtx(a: Allocator, step: Value, st: *@import("state.zig").State) !submit.Ctx {
-    return .{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = st, .in = step };
-}
-
-/// A routed submission acted on (a submission by message): paused, or answered; the state saved;
-/// the result kept.
-fn settled(a: Allocator, step: Value, loaded: anytype, outcome: submit.Resumed, fields: *std.ArrayList(cbor.Entry), op: []const u8) !void {
-    try outcomeFields(a, step, outcome, fields);
-    return savedTail(a, step, loaded, op, fields);
-}
-
-fn setField(es: []cbor.Entry, k: []const u8, v: Value) void {
-    for (es) |*e| if (eql(u8, e.key, k)) {
-        e.value = v;
-    };
-}
-
-fn hasKey(es: []const cbor.Entry, k: []const u8) bool {
-    for (es) |e| if (eql(u8, e.key, k)) return true;
-    return false;
-}
-
-/// What routing came to, named in the result.
-fn outcomeFields(a: Allocator, step: Value, outcome: submit.Resumed, fields: *std.ArrayList(cbor.Entry)) !void {
-    _ = step;
-    switch (outcome) {
-        .none => try fields.append(a, .{ .key = "outcome", .value = .{ .text = "none" } }),
-        .paused => |b| {
-            try fields.appendSlice(a, &.{
-                .{ .key = "outcome", .value = .{ .text = "paused" } },
-                .{ .key = "waiting", .value = .{ .array = try hexes(a, b.waiting) } },
-            });
-            // The submit event the thread now works on (0.25.0): read back by its next wake.
-            if (b.submission) |sc| if (!hasKey(fields.items, "submission")) try fields.append(a, .{ .key = "submission", .value = .{ .cid = sc } });
-        },
-        .begun => |b| {
-            try fields.appendSlice(a, &.{
-                .{ .key = "outcome", .value = .{ .text = "begun" } },
-                .{ .key = "ingested", .value = .{ .array = try hexes(a, b.ingested) } },
-            });
-        },
-        .dropped => |why| try fields.appendSlice(a, &.{
-            .{ .key = "outcome", .value = .{ .text = "dropped" } },
-            .{ .key = "why", .value = .{ .text = why } },
-        }),
-        .woke => try fields.append(a, .{ .key = "outcome", .value = .{ .text = "woke" } }),
-    }
-}

@@ -1,5 +1,36 @@
 # Overlay services in the VM (0.28.0)
 
+> **skein next (build C, SPEC.md section 7).** What follows below describes 0.28.1 where it
+> differs from this note; this note is the current shape.
+>
+> - Every BEEF enters through the chain app. Two request rows, both content-proven (`role:
+>   "anyone"`), the body just the BEEF, no topics handed in (every served topic judges):
+>   `/overlay/submit` (checks `chain.beef`, `overlay.admits`; recheck `chain.unspent`; refused
+>   unless a topic admits it now, nothing persisted; answered BRC-22's STEAK) and `/overlay/sync`
+>   (checks `chain.beef`; recheck `chain.unspent`; may be left undecided; answered `{txid,
+>   verdict}`).
+> - In the step the chain app records the BEEF first (an in-VM call of its `ingest`), then the
+>   overlay judges. A topic's `MissingParents` leaves the transaction **undecided**: recorded,
+>   marked (`pending` `undecided: true`), the fact `{verdict: "undecided"}`. A held-but-undecided
+>   source is unheld to the topic (so its child is undecided too); a repeated delivery of an
+>   undecided transaction changes nothing. When the overlay admits a transaction, each held
+>   spender recorded as undecided gets one launched re-judge step (`{fn: "rejudge", txid}`; one
+>   transaction per step).
+> - Gone: the pause (`rest`, `wakes`, `wait`, the HTTP wait), self-messages, answers to a
+>   submitter, the publish request and `gossip.zig`, the box rows, the filters map, off-chain
+>   values on the public row, `X-Topics`, `config.overlay.gossip`, `missingParents` /
+>   `heldParents` / `verifyDecoded` / `atomicFor` / `spentInput` (the last is the chain app's
+>   `chain.unspent` now).
+> - The `admitted` verdict fact carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`; the
+>   host announces. `subscribe {topic}` / `unsubscribe {topic}` are membership only.
+> - Commands are request rows with `role: "root"` (`/overlay/register` checks `chain.beef`: its
+>   `seed` is taken in in that step); reads are read rows with `role: "anyone"`
+>   (`/overlay/lookup`, the listings and documentation, `/overlay/holds`, `/overlay/anchors`,
+>   `/overlay/admitted`, `/overlay/syncFrame`).
+> - The in-VM `intake` refuses a would-be-undecided swap before recording (`{state:
+>   "undecided", waiting}`).
+
+
 An overlay is an app (skein docs/APPS.md §6). It judges transactions with
 its topic managers and indexes them with its lookup services; it does not
 keep the chain. The chain state — headers, transactions, proofs, spends,

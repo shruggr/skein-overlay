@@ -18,14 +18,10 @@
 //! serves each topic as if `config.overlay.topics` named it (a declared
 //! topic keeps its own program).
 //!
-//! `register {topic, program}` adds it and emits the skein #119 events
-//! `subscribe {topic, program, fn}` for `<topic>` (fn `submit`: one mesh,
-//! two kinds of message, `submit` and `admit`, David 2026-10-09; gossip.zig;
-//! 0.25.0: `<topic>-proof` gone), dag-cbor bodies, no filter (the door
-//! does not look inside a dag-cbor body: a `submit` message's BEEF is the
-//! engine's to decode), where
-//! `program` is the engine's own role (the handler the kernel routes the
-//! topic's messages to); `deregister {topic}` removes it and emits
+//! `register {topic, program}` adds it and emits the skein #119 event
+//! `subscribe {topic}` for `<topic>` (skein next, SPEC 7 [P]: membership only —
+//! the instance states which topics it serves, the host joins and listens; no
+//! function, the kernel has no gossip rows); `deregister {topic}` removes it and emits
 //! `unsubscribe {topic}` for it. Until 0.12.0 a third, `<topic>-admit`
 //! (`peerAdmit`), carried the verdicts. Both are idempotent: a topic already
 //! registered with the same program, or not registered, changes nothing and
@@ -157,33 +153,24 @@ fn lessThan(_: void, x: Entry, y: Entry) bool {
     return std.mem.order(u8, x.topic, y.topic) == .lt;
 }
 
-/// The GossipSub topics an overlay topic is subscribed on, and the engine's function for each
-/// (routes.zig; 0.12.0, David 2026-10-09): `<topic>`, the announcements (0.25.0: `<topic>-proof` is
-/// gone — proofs come by the host's Arcade feed and its pull, never by gossip). Dag-cbor bodies, no
-/// door filter. (`<topic>-live`, the liveness topic, is the runtime's
-/// beacon and liveness tool: `roleEvents`.)
-pub const gossip_topics = [_]struct { suffix: []const u8, func: []const u8, filter: ?[]const u8 = null }{
-    .{ .suffix = "", .func = "submit" },
+/// The GossipSub topics an overlay topic is a member of (0.12.0, David 2026-10-09): `<topic>`, the
+/// announcements (0.25.0: `<topic>-proof` is gone). skein next (SPEC 7 [P]): membership only — the
+/// host joins and listens, publishes an admission's `admit` from the overlay's `admitted` fact; no
+/// message on it reaches the instance. (`<topic>-live`, the liveness topic, is the runtime's beacon
+/// and liveness tool: `roleEvents`.)
+pub const gossip_topics = [_]struct { suffix: []const u8 }{
+    .{ .suffix = "" },
 };
 
-/// The events of one change: `subscribe {topic, program: <self>, fn, filter?}` for each of the
-/// topics (register), or `unsubscribe {topic}` (deregister).
+/// The events of one change: `subscribe {topic}` for each of the topics (register), or
+/// `unsubscribe {topic}` (deregister). `self` is unused (skein next: no function is named).
 pub fn events(a: Allocator, subscribe: bool, topic: []const u8, self: []const u8) ![gossip_topics.len]Value {
+    _ = self;
     var out: [gossip_topics.len]Value = undefined;
     for (gossip_topics, &out) |g, *o| {
         const t: Value = .{ .text = try std.mem.concat(a, u8, &.{ topic, g.suffix }) };
-        o.* = .{ .map = if (subscribe) sub: {
-            var es: std.ArrayList(cbor.Entry) = .empty;
-            try es.appendSlice(a, &.{
-                .{ .key = "event", .value = .{ .text = "subscribe" } },
-                .{ .key = "topic", .value = t },
-                .{ .key = "program", .value = .{ .text = self } },
-                .{ .key = "fn", .value = .{ .text = g.func } },
-            });
-            if (g.filter) |f| try es.append(a, .{ .key = "filter", .value = .{ .text = f } });
-            break :sub es.items;
-        } else try a.dupe(cbor.Entry, &.{
-            .{ .key = "event", .value = .{ .text = "unsubscribe" } },
+        o.* = .{ .map = try a.dupe(cbor.Entry, &.{
+            .{ .key = "event", .value = .{ .text = if (subscribe) "subscribe" else "unsubscribe" } },
             .{ .key = "topic", .value = t },
         }) };
     }
@@ -239,45 +226,6 @@ pub fn register(a: Allocator, list: []const Entry, args: Value, programs: Value,
     out[list.len] = .{ .topic = topic, .program = program };
     std.mem.sort(Entry, out, {}, lessThan);
     return .{ .done = .{ .list = out, .events = try a.dupe(Value, &try events(a, true, topic, self)), .answer = try answerOf(a, topic, true), .seed = seed } };
-}
-
-/// What a mailbox message asks of the engine, by its body's `fn` alone; where it may be taken is
-/// `mayRegister`'s (one box per function class, shruggr/skein#128, 0.7.5). `registerLookup` /
-/// `deregisterLookup` (0.11.0, lookups.zig) are taken where `register` is.
-pub const Asked = enum { register, deregister, registerLookup, deregisterLookup, other };
-
-pub fn asked(body: Value) Asked {
-    const f = body.getText("fn") orelse return .other;
-    if (eql(u8, f, "register")) return .register;
-    if (eql(u8, f, "deregister")) return .deregister;
-    if (eql(u8, f, "registerLookup")) return .registerLookup;
-    if (eql(u8, f, "deregisterLookup")) return .deregisterLookup;
-    return .other;
-}
-
-/// The box, after the app's name, the manifest names for registrations: `register`, resolved
-/// `<app>/register` (0.7.7; was `overlay`, which for an app named `overlay` is the app's own box).
-pub const register_box = "register";
-
-/// Whether a registration may be taken here (one box per function class, shruggr/skein#128,
-/// 0.7.5, 0.7.7): only in the box `<app>/register`, from whoever the manifest's row for it admits (the
-/// stock manifest: `$owner`). In any other box — the app's own `<app>`, `<app>/submit`, … — it is
-/// refused (`notHere`), whoever sent it.
-pub fn mayRegister(args: Value, app: []const u8) bool {
-    const box = args.getText("box") orelse return false;
-    return box.len == app.len + 1 + register_box.len and std.mem.startsWith(u8, box, app) and
-        box[app.len] == '/' and eql(u8, box[app.len + 1 ..], register_box);
-}
-
-/// Why a registration in another box is refused (the answer's `bad-args` message).
-pub fn notHere(a: Allocator, func: []const u8, args: Value, app: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}: not taken in box {s}; send it in {s}/{s}", .{ func, answerBox(args, app), app, register_box });
-}
-
-/// The box a registration's answer goes back in: the one the message came in (the step's
-/// `args.box`), else the app's own.
-pub fn answerBox(args: Value, app: []const u8) []const u8 {
-    return args.getText("box") orelse app;
 }
 
 /// The engine's roles (shruggr/skein#120; 0.12.0, David 2026-10-09: "every skein is marketplace AND

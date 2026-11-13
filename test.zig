@@ -24,7 +24,6 @@ const demo = @import("src/topic_demo.zig");
 const ls = @import("src/lookup_demo.zig");
 const state = @import("src/state.zig");
 const submit = @import("src/submit.zig");
-const gossip = @import("src/gossip.zig");
 const config = @import("src/config.zig");
 const topics_mod = @import("src/topics.zig");
 const calls = @import("src/calls.zig");
@@ -41,10 +40,6 @@ const Store = c.store.Store;
 const Chain = c.state.State;
 const Allocator = std.mem.Allocator;
 
-/// The intake's refusal of an unproven transaction whose input a held one already spends (0.26.0).
-fn spentText(a: Allocator, src: [32]u8, vout: u32, by: [32]u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "InputSpent: input {s}.{d} is already spent by {s}", .{ &hdr.toHex(src), vout, &hdr.toHex(by) });
-}
 
 fn mine(prev: [32]u8, root: [32]u8, time: u32) [80]u8 {
     var h = hdr.Header{ .version = 1, .prev_hash = prev, .merkle_root = root, .time = time, .bits = 0x207fffff, .nonce = 0 };
@@ -56,7 +51,11 @@ fn mine(prev: [32]u8, root: [32]u8, time: u32) [80]u8 {
 
 fn soloPath(a: Allocator, height: u32, txid: [32]u8) ![]const u8 {
     var path: std.ArrayList(u8) = .empty;
-    try path.appendSlice(a, &.{ @intCast(height), 0x01, 0x01, 0x00, 0x02 });
+    if (height < 0xfd) try path.append(a, @intCast(height)) else {
+        try path.append(a, 0xfd);
+        try path.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(height))));
+    }
+    try path.appendSlice(a, &.{ 0x01, 0x01, 0x00, 0x02 });
     try path.appendSlice(a, &txid);
     return path.items;
 }
@@ -155,73 +154,46 @@ const Overlay = struct {
     }
 };
 
-/// Messages to the instance itself, recorded (box, body); each gets a CID of its own. The answers to
-/// submitters (shruggr/skein#112), recorded (to, box, body).
+/// The step's wire, recorded: the chain app's ingest calls (made against the test's chain state),
+/// the facts emitted, the subscriptions, the re-judge steps launched (skein next, SPEC 7).
 const FakeWire = struct {
     a: Allocator,
     /// The instance whose chain app the ingest calls reach (set by `Instance.cx`).
     inst: ?*Instance = null,
-    /// The chain app's `ingest` calls (0.26.0), their subjects in order; `refuse`: the next one
-    /// fails with this text (the callee's error line).
+    /// The chain app's `ingest` calls, their subjects in order; `refuse`: the next one fails with
+    /// this text (the callee's error line).
     ingested: std.ArrayList([32]u8) = .empty,
     /// Each call's argument `{beef}`, in order.
     ingest_args: std.ArrayList(Value) = .empty,
     refuse: ?[]const u8 = null,
     refused: []const u8 = "",
-    sent: std.ArrayList(Sent) = .empty,
-    answers: std.ArrayList(Answered) = .empty,
-    /// The facts emitted (0.24.0), and the names the step's thread rested on.
+    /// The facts emitted (0.24.0).
     facts: std.ArrayList(Value) = .empty,
-    rests: std.ArrayList([]const u8) = .empty,
     /// 0.28.0: the names the engine's app subscribed its fn `chainTx` to.
     subs: std.ArrayList([]const u8) = .empty,
-    const Sent = struct { box: []const u8, body: Value, cid: []const u8 };
-    const Answered = struct { to: []const u8, box: []const u8, body: Value };
+    /// skein next: the re-judge steps launched, their txids in order (a test runs each as its own step).
+    launches: std.ArrayList([32]u8) = .empty,
 
-    fn answer(ctx: *anyopaque, _: Allocator, to: []const u8, box: []const u8, body: Value) anyerror!void {
-        const self: *FakeWire = @ptrCast(@alignCast(ctx));
-        try self.answers.append(self.a, .{ .to = try self.a.dupe(u8, to), .box = try self.a.dupe(u8, box), .body = body });
-    }
-    /// The result of the last answer (its `result`), or its `error`.
-    fn lastAnswer(self: *FakeWire) Value {
-        const b = self.answers.items[self.answers.items.len - 1].body;
-        return b.get("result") orelse b.get("error").?;
-    }
-
-    fn send(ctx: *anyopaque, _: Allocator, box: []const u8, body: Value) anyerror![]const u8 {
-        const self: *FakeWire = @ptrCast(@alignCast(ctx));
-        const bytes = try cbor.encode(self.a, .{ .map = try self.a.dupe(cbor.Entry, &.{
-            .{ .key = "box", .value = .{ .text = box } },
-            .{ .key = "body", .value = body },
-            .{ .key = "n", .value = .{ .uint = self.sent.items.len } },
-        }) });
-        const cid = try self.a.dupe(u8, &cbor.cidOf(bytes));
-        try self.sent.append(self.a, .{ .box = try self.a.dupe(u8, box), .body = body, .cid = cid });
-        return cid;
-    }
     fn emit(ctx: *anyopaque, _: Allocator, ev: Value) anyerror!void {
         const self: *FakeWire = @ptrCast(@alignCast(ctx));
         try self.facts.append(self.a, ev);
     }
-    fn rest(ctx: *anyopaque, _: Allocator, name: []const u8) anyerror!void {
-        const self: *FakeWire = @ptrCast(@alignCast(ctx));
-        try self.rests.append(self.a, try self.a.dupe(u8, name));
-    }
     fn subscribe(ctx: *anyopaque, _: Allocator, name: []const u8) anyerror!void {
         const self: *FakeWire = @ptrCast(@alignCast(ctx));
         try self.subs.append(self.a, try self.a.dupe(u8, name));
+    }
+    fn launch(ctx: *anyopaque, _: Allocator, args: Value) anyerror!void {
+        const self: *FakeWire = @ptrCast(@alignCast(ctx));
+        try std.testing.expectEqualStrings(submit.rejudge_fn, args.getText("fn").?);
+        try self.launches.append(self.a, try hdr.fromHex(args.getText("txid").?));
     }
     /// Whether the engine's app subscribed to `name` (0.28.0).
     fn subscribed(self: *FakeWire, name: []const u8) bool {
         for (self.subs.items) |x| if (std.mem.eql(u8, x, name)) return true;
         return false;
     }
-    /// Whether any thread rested on a `chain/tx/…` name (0.28.0: none may).
-    fn restedOnChainTx(self: *FakeWire) bool {
-        for (self.rests.items) |x| if (std.mem.startsWith(u8, x, "chain/tx/")) return true;
-        return false;
-    }
-    /// The chain app's `ingest` call, as skein-chain 0.10.0 takes it (the test's chain state).
+    /// The chain app's `ingest` call, as skein-chain takes it (the test's chain state): bytes and an
+    /// envelope alike verified in full here (the attested path is skein-chain's own test).
     fn ingestCall(ctx: *anyopaque, a: Allocator, arg: Value) anyerror!Value {
         const self: *FakeWire = @ptrCast(@alignCast(ctx));
         if (self.refuse) |why| {
@@ -233,7 +205,10 @@ const FakeWire = struct {
         try self.ingest_args.append(self.a, arg);
         const bytes = try (submit.Input.of(arg.get("beef")) orelse return error.BadArgs).wire(a, inst.ms.store());
         var ch = try inst.chain();
-        const got = try ch.ingest(bytes);
+        const got = ch.ingest(bytes) catch |e| {
+            self.refused = @errorName(e);
+            return e;
+        };
         inst.chain_root = try ch.save();
         try self.ingested.append(self.a, got.txid);
         // skein-sdk 0.21.0: what the linkage settles is the chain app's own `proof` step, later
@@ -257,7 +232,7 @@ const FakeWire = struct {
         return self.inst.?.chain_root;
     }
     fn wire(self: *FakeWire) submit.Wire {
-        return .{ .ctx = self, .sendFn = send, .answerFn = answer, .emitFn = emit, .restFn = rest, .subscribeFn = subscribe, .ingestFn = ingestCall, .ingestErrorFn = ingestError, .chainHeadFn = chainHead };
+        return .{ .ctx = self, .emitFn = emit, .subscribeFn = subscribe, .launchFn = launch, .ingestFn = ingestCall, .ingestErrorFn = ingestError, .chainHeadFn = chainHead };
     }
     /// The facts emitted under `name` (each fact's record).
     fn factsNamed(self: *FakeWire, name: []const u8) []const Value {
@@ -271,32 +246,6 @@ const FakeWire = struct {
         var out: std.ArrayList([]const u8) = .empty;
         for (self.factsNamed(name)) |f| out.append(self.a, f.getText("verdict").?) catch unreachable;
         return out.items;
-    }
-    /// The messages sent in `box` with this `fn`.
-    fn sentFn(self: *FakeWire, func: []const u8) usize {
-        var n: usize = 0;
-        for (self.sent.items) |m| if (std.mem.eql(u8, m.body.getText("fn") orelse "", func)) {
-            n += 1;
-        };
-        return n;
-    }
-    fn last(self: *FakeWire) Sent {
-        return self.sent.items[self.sent.items.len - 1];
-    }
-};
-
-/// The gossip out (#74) as the engine sees it: the publishes, recorded (topic, body).
-const FakeOut = struct {
-    a: Allocator,
-    sent: std.ArrayList(Pub) = .empty,
-    const Pub = struct { topic: []const u8, body: []const u8 };
-
-    fn publish(ctx: *anyopaque, _: Allocator, t: []const u8, body: []const u8) anyerror!void {
-        const self: *FakeOut = @ptrCast(@alignCast(ctx));
-        try self.sent.append(self.a, .{ .topic = try self.a.dupe(u8, t), .body = try self.a.dupe(u8, body) });
-    }
-    fn out(self: *FakeOut) gossip.Out {
-        return .{ .ctx = self, .publishFn = publish };
     }
 };
 
@@ -324,11 +273,8 @@ const Instance = struct {
     /// The arguments of the lookup's `rejected` hook calls, in order (0.26.0: `givenBack`).
     rejected_args: std.ArrayList(Value) = .empty,
     wire_: *FakeWire,
-    out_: *FakeOut,
-    /// The submission threads' events, by item txid.
-    threads: std.AutoHashMapUnmanaged([32]u8, struct { ev: Value }) = .empty,
-    /// What the last submission thread's first step did.
-    begun: submit.Begun = .{},
+    /// What the last intake did.
+    taken: ?submit.Taken = null,
     /// The view changes (0.12.0) and lookup beats of the last thread or watch step.
     view_changes: []const state.BeatChange = &.{},
     lookup_beats: []const state.LookupBeat = &.{},
@@ -357,9 +303,7 @@ const Instance = struct {
         }) };
         const wire_ = try a.create(FakeWire);
         wire_.* = .{ .a = a };
-        const out_ = try a.create(FakeOut);
-        out_.* = .{ .a = a };
-        return .{ .a = a, .ms = ms, .current = ms.store(), .in = in, .topic_prog = tp, .lookup_prog = lp, .wire_ = wire_, .out_ = out_ };
+        return .{ .a = a, .ms = ms, .current = ms.store(), .in = in, .topic_prog = tp, .lookup_prog = lp, .wire_ = wire_ };
     }
 
     fn callImpl(ctx: *anyopaque, a: Allocator, program: []const u8, func: []const u8, arg: Value) anyerror!Value {
@@ -461,19 +405,12 @@ const Instance = struct {
 
     // ------------------------------------------------ the overlay
 
-    /// POST /submit's handler: a call over a write cache of its own, dropped afterwards.
-    fn route(self: *Instance, bytes: []const u8) !submit.Routed {
-        return self.routeFrom(bytes, null);
+    /// The public row's check `overlay.admits` (a call over a write cache of its own, dropped
+    /// afterwards): null when a served topic admits the BEEF now, else why not.
+    fn admits(self: *Instance, bytes: []const u8) !?[]const u8 {
+        return self.admitsWith(.{ .bytes = bytes });
     }
-    fn routeFrom(self: *Instance, bytes: []const u8, source: ?Value) !submit.Routed {
-        return self.routeWith(.{ .bytes = bytes }, source);
-    }
-    /// The kernel's door wrote the BEEF's pointer record and put its envelope where the bytes were
-    /// (skein #121, #146): the handler gets the envelope.
-    fn routeEnvelope(self: *Instance, env: Value) !submit.Routed {
-        return self.routeWith(.{ .envelope = env }, null);
-    }
-    fn routeWith(self: *Instance, input: submit.Input, source: ?Value) !submit.Routed {
+    fn admitsWith(self: *Instance, input: submit.Input) !?[]const u8 {
         var ovl = Overlay{ .inner = self.ms.store(), .arena = self.a };
         self.current = ovl.store();
         defer self.current = self.ms.store();
@@ -481,13 +418,25 @@ const Instance = struct {
         ch.* = try c.open(self.a, ovl.store(), self.chain_root, .regtest);
         var st = try state.State.load(self.a, ovl.store(), self.ov_root, ch);
         st.now = self.now;
-        return submit.route(self.a, self.caller(), &st, self.in, input, self.topics, null, source);
+        return submit.admits(self.a, self.caller(), &st, self.in, input);
+    }
+    /// The served topics' judgement of a BEEF against the state as it stands (read only, as the check).
+    fn judgeOf(self: *Instance, bytes: []const u8) !submit.Walked {
+        var ovl = Overlay{ .inner = self.ms.store(), .arena = self.a };
+        self.current = ovl.store();
+        defer self.current = self.ms.store();
+        const ch = try self.a.create(state.Chain);
+        ch.* = try c.open(self.a, ovl.store(), self.chain_root, .regtest);
+        var st = try state.State.load(self.a, ovl.store(), self.ov_root, ch);
+        st.now = self.now;
+        const d = try submit.decodeInput(self.a, &st, .{ .bytes = bytes });
+        return submit.judge(self.a, self.caller(), &st, self.in, d, self.topics, null);
     }
 
     /// A step: the context over the store as it stands, then the state saved.
-    fn cx(self: *Instance, st: *state.State, with_out: bool) !submit.Ctx {
+    fn cx(self: *Instance, st: *state.State) !submit.Ctx {
         self.wire_.inst = self;
-        return .{ .a = self.a, .caller = self.caller(), .wire = self.wire_.wire(), .out = if (with_out) self.out_.out() else null, .st = st, .in = self.in };
+        return .{ .a = self.a, .caller = self.caller(), .wire = self.wire_.wire(), .st = st, .in = self.in };
     }
     fn load(self: *Instance) !state.State {
         self.current = self.ms.store();
@@ -498,27 +447,39 @@ const Instance = struct {
         return st;
     }
 
-    /// The submission's thread, first step (the event read back as the host stores it): each item
-    /// handed to the chain app by its `ingest` call (0.26.0), then the state read. → what it did.
-    fn begin(self: *Instance, event: Value) !submit.Stepped {
-        const ev = try cbor.decode(self.a, try cbor.encode(self.a, event));
+    /// The intake step (`/overlay/sync`'s handler, or `/overlay/submit`'s once its checks passed):
+    /// the chain app records the BEEF, the overlay judges. → what it did.
+    fn take(self: *Instance, bytes: []const u8) !submit.Taken {
+        return self.takeWith(.{ .bytes = bytes });
+    }
+    fn takeWith(self: *Instance, input: submit.Input) !submit.Taken {
         var st = try self.load();
-        const b = try submit.begin((try self.cx(&st, true)), ev);
+        const t = try submit.take(try self.cx(&st), input, self.topics, null);
         self.view_changes = try st.beatChanges();
         self.lookup_beats = st.lookup_beats.items;
         self.ov_root = try st.save();
-        self.begun = b;
-        try self.note(b);
-        return b.stepped orelse .{ .txid = try submit.txidOf(ev) };
+        self.taken = t;
+        return t;
     }
 
-    /// What a thread began (its first step, or a paused one taken whole in its own thread, 0.25.0):
-    /// its event, by each item's txid.
-    fn note(self: *Instance, b: submit.Begun) !void {
-        const sc = b.submission orelse return;
-        const ev = try self.ms.store().getValue(self.a, sc);
-        if (ev.get("waiting") != null) return;
-        for (try submit.itemsOf(self.a, ev)) |it| try self.threads.put(self.a, it.txid, .{ .ev = ev });
+    /// A launched re-judge step of `txid` (skein next, SPEC 7).
+    fn rejudge(self: *Instance, txid: [32]u8) !submit.Stepped {
+        var st = try self.load();
+        const done = try submit.rejudge(try self.cx(&st), txid);
+        self.view_changes = try st.beatChanges();
+        self.ov_root = try st.save();
+        return done;
+    }
+
+    /// Run every launched re-judge step, one per step, oldest first, until none is left. → how many ran.
+    fn runLaunched(self: *Instance) !usize {
+        var n: usize = 0;
+        while (self.wire_.launches.items.len > 0) {
+            const t = self.wire_.launches.orderedRemove(0);
+            _ = try self.rejudge(t);
+            n += 1;
+        }
+        return n;
     }
 
     /// The engine's `chainTx` subscription stepped by the chain app's fact about `txid` (0.28.0: no
@@ -529,7 +490,7 @@ const Instance = struct {
         var st = try self.load();
         const rec = (try st.pendingRecord(txid)).?;
         const ev = try self.ms.store().getValue(self.a, rec.getCid("event").?);
-        const done = try submit.heard(try self.cx(&st, true), ev, txid, ans);
+        const done = try submit.heard(try self.cx(&st), ev, txid, ans);
         self.view_changes = try st.beatChanges();
         self.lookup_beats = st.lookup_beats.items;
         self.ov_root = try st.save();
@@ -541,113 +502,23 @@ const Instance = struct {
         return self.answer(txid, ans);
     }
 
-    const Woken = struct { txid: [32]u8, outcome: submit.Resumed };
-
-    /// The threads resting on a parent's verdict woken by it (0.24.0, `wokeOn`; 0.25.0: each paused
-    /// submission's own thread, its event the pause's — found here by a scan, a test's stand-in for
-    /// the kernel waking each thread resting on the name).
-    fn wokeOn(self: *Instance, parent: [32]u8) ![]const Woken {
-        var st = try self.load();
-        var out: std.ArrayList(Woken) = .empty;
-        const hex = hdr.toHex(parent);
-        var subjects: std.ArrayList(struct { [32]u8, []const u8 }) = .empty;
-        for (try st.map("pending").prefixed("")) |kv| {
-            const rec = try st.record(kv.value.cid);
-            const ws = rec.getArray("waiting") orelse continue;
-            for (ws) |w| if (std.mem.eql(u8, w.text, &hex)) {
-                try subjects.append(self.a, .{ kv.key[0..32].*, rec.getCid("event").? });
-                break;
-            };
-        }
-        for (subjects.items) |sx| {
-            var st2 = try self.load();
-            const ev = try self.ms.store().getValue(self.a, sx[1]);
-            const r = try submit.wokeOn((try self.cx(&st2, true)), ev, parent);
-            self.ov_root = try st2.save();
-            switch (r) {
-                .begun, .paused => |b| {
-                    try self.note(b);
-                    self.begun = b;
-                },
-                else => {},
-            }
-            try out.append(self.a, .{ .txid = sx[0], .outcome = r });
-        }
-        _ = &st;
-        return out.items;
-    }
-
-    /// A submission by message (shruggr/skein#112): the step on `{fn: "submit", args}` from `source`.
-    fn received(self: *Instance, args: Value, source: Value) !submit.Resumed {
-        var st = try self.load();
-        const r = try submit.received((try self.cx(&st, true)), args, source);
-        self.ov_root = try st.save();
-        switch (r) {
-            .begun, .paused => |b| {
-                try self.note(b);
-                self.begun = b;
-            },
-            else => {},
-        }
-        return r;
-    }
-
-    /// A `resume` step (skein-overlay#1): the paused submission of this subject routed again.
-    fn resumed(self: *Instance, txid: [32]u8) !submit.Resumed {
-        var st = try self.load();
-        const r = try submit.resumed((try self.cx(&st, true)), txid);
-        self.ov_root = try st.save();
-        switch (r) {
-            .begun, .paused => |b| {
-                try self.note(b);
-                self.begun = b;
-            },
-            else => {},
-        }
-        return r;
-    }
-
-    /// POST /submit's handler (0.9.1): the first call, or a call again (`again`). 0.28.0: an in-VM
-    /// call from the front door's step — it admits, and its state is saved.
-    fn http(self: *Instance, req: Value, again: bool) !routes.HttpNext {
-        var st = try self.load();
-        const sub = (try routes.httpRequest(self.a, req)).ok;
-        const source = try mapOf(self.a, &.{
-            .{ .key = "transport", .value = .{ .text = "http" } },
-            .{ .key = "request", .value = .{ .cid = req.getCid("request").? } },
-        });
-        const cxv = try self.cx(&st, true);
-        const r = if (again) try routes.httpAgain(cxv, sub, source) else try routes.httpFirst(cxv, sub, source);
-        self.ov_root = try st.save();
-        return r;
-    }
-
     /// The in-VM `intake` (0.28.0): a program of the instance's submission in its own step → the verdict.
     fn intake(self: *Instance, args: Value) !Value {
         var st = try self.load();
-        const got = try submit.intake(try self.cx(&st, true), args);
+        const got = try submit.intake(try self.cx(&st), args);
         self.view_changes = try st.beatChanges();
         self.ov_root = try st.save();
         return got.result;
     }
 
-    /// A `wait` message's step (0.9.1): `w` about `txid`.
-    fn waitOn(self: *Instance, txid: [32]u8, w: []const u8) !@typeInfo(@typeInfo(@TypeOf(submit.waitOn)).@"fn".return_type.?).error_union.payload {
-        var st = try self.load();
-        const r = try submit.waitOn((try self.cx(&st, true)), txid, w);
-        self.ov_root = try st.save();
-        return r;
-    }
-
-    /// Whether the overlay keeps a `pending` record of `txid` (0.28.0: an item's context for its
-    /// subscription, or a pause).
+    /// Whether the overlay keeps a `pending` record of `txid` (an item's context for its subscription).
     fn pending(self: *Instance, txid: [32]u8) !bool {
         var st = try self.load();
         return (try st.pendingRecord(txid)) != null;
     }
-    fn paused(self: *Instance, txid: [32]u8) !bool {
+    fn undecided(self: *Instance, txid: [32]u8) !bool {
         var st = try self.load();
-        return st.isPaused(txid);
+        return st.isUndecided(txid);
     }
     fn applied(self: *Instance, txid: [32]u8) !bool {
         var st = try self.load();
@@ -655,17 +526,17 @@ const Instance = struct {
         return false;
     }
 
-    /// Route, then the intake (the chain app called, the admission in that step): → what it did.
+    /// The public row: its check passes (a served topic admits it now), then the intake: → what the
+    /// intake step did.
     fn submitted(self: *Instance, bytes: []const u8) !submit.Stepped {
-        const r = try self.route(bytes);
-        if (r != .admit) {
-            std.debug.print("not admitted: {any}\n", .{r});
+        if (try self.admits(bytes)) |why| {
+            std.debug.print("not admitted: {s}\n", .{why});
             return error.NotAdmitted;
         }
-        return self.begin(r.admit.event);
+        return (try self.take(bytes)).stepped;
     }
 
-    /// Submitted and admitted in its intake step (0.28.0: no status awaited).
+    /// Submitted and admitted in its intake step.
     fn admitted(self: *Instance, bytes: []const u8, txid: [32]u8) !submit.Stepped {
         const done = try self.submitted(bytes);
         try std.testing.expect(try self.applied(txid));
@@ -742,43 +613,38 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
     const f = try fund(a, 0x11, 2, &k.p2pkh);
     try inst.headers(&.{&f.h1});
 
-    // ------------------------------------------------ tm_demo takes nothing: the route (a call) writes nothing; 0.25.0
-    // (D6): every transaction it walks is an item all the same (ingested by the thread, its verdict a fact)
+    // ------------------------------------------------ tm_demo takes nothing: the check (a call) refuses it and writes nothing
+    // (skein next, SPEC 7: a public submission no topic admits now is refused, nothing persisted)
     {
         const plain = try spend(a, &f.tx, 1, &.{.{ 9_000, &k.p2pkh }}, k.priv);
         const bytes = try withFund(a, f, plain);
         const before = try inst.snapshot();
         const parses = beef.parses;
-        const r = try inst.route(bytes);
-        try std.testing.expect(r == .admit and !submit.subjectTaken(r.admit.event));
-        try std.testing.expectEqual(@as(usize, 2), (try submit.itemsOf(a, r.admit.event)).len);
+        const why = (try inst.admits(bytes)).?;
+        try std.testing.expect(std.mem.startsWith(u8, why, "NotAdmitted"));
         try std.testing.expectEqual(parses + 1, beef.parses);
         try std.testing.expectEqual(@as(usize, 2), inst.count("identify")); // the funding transaction, then the subject (oldest first, skein-overlay#1)
         try std.testing.expectEqual(before.count(), ms.count());
         var it = before.iterator();
         while (it.next()) |e| try std.testing.expectEqualSlices(u8, e.value_ptr.*, ms.blocks.get(e.key_ptr.*).?);
-        const bad = try inst.route(&.{ 1, 2, 3 });
-        try std.testing.expectEqualStrings("InvalidBeef", bad.refused);
+        try std.testing.expectEqualStrings("InvalidBeef", (try inst.admits(&.{ 1, 2, 3 })).?);
         try std.testing.expectEqual(before.count(), ms.count());
-        try std.testing.expectEqual(@as(usize, 0), inst.wire_.sent.items.len);
+        try std.testing.expectEqual(@as(usize, 0), inst.wire_.ingested.items.len);
     }
 
     // ------------------------------------------------ T1 admits a token: the BEEF to the chain app and admitted in that step (0.28.0)
     const t1 = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
     const t1_beef = try withFund(a, f, t1);
     {
-        const parses = beef.parses;
-        const r = try inst.route(t1_beef);
-        try std.testing.expectEqual(parses + 1, beef.parses);
-        const ev = r.admit.event;
+        try std.testing.expect((try inst.admits(t1_beef)) == null);
+        const t = try inst.take(t1_beef);
+        const done = t.stepped;
+        try std.testing.expectEqual(submit.Outcome.admitted, t.outcome);
+        const ev = try ms.store().getValue(a, t.submission.?);
         try std.testing.expectEqualSlices(u8, t1_beef, ev.getBytes("beef").?);
         try std.testing.expect(ev.get("txs") == null);
-        const sent0 = inst.wire_.sent.items.len;
-        const done = try inst.begin(ev);
-        // 0.26.0: the chain app's `ingest` called in this step (no message to box `chain`): it holds
-        // the transaction, unproven (its broadcast emitted). 0.28.0: admitted in this same step —
-        // no status awaited.
-        try std.testing.expectEqual(sent0, inst.wire_.sent.items.len);
+        // The chain app's `ingest` called in this step, FIRST (SPEC 7): it holds the transaction,
+        // unproven (its broadcast emitted); admitted in this same step.
         try std.testing.expectEqualSlices(u8, &t1.txid, &inst.wire_.ingested.items[inst.wire_.ingested.items.len - 1]);
         var ch1 = try inst.chain();
         try std.testing.expect(try ch1.holds(t1.txid));
@@ -791,12 +657,10 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         // its `chain/tx`: the engine's app subscribes `chainTx` to it.
         var st = try inst.load();
         const rec = (try st.pendingRecord(t1.txid)).?;
-        try std.testing.expect(rec.get("ingested") == null and rec.get("waiting") == null);
-        try std.testing.expectEqualSlices(u8, begunEvent_cid(inst.begun), rec.getCid("event").?);
+        try std.testing.expect(rec.get("undecided") == null);
+        try std.testing.expectEqualSlices(u8, t.submission.?, rec.getCid("event").?);
         try std.testing.expect(inst.wire_.subscribed(try submit.chainTxName(a, t1.txid)));
-        try std.testing.expect(!inst.wire_.restedOnChainTx());
         // The facts — the transaction admitted, its output admitted.
-        try std.testing.expectEqual(@as(usize, 0), inst.wire_.sentFn("watch"));
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(t1.txid));
         const of = inst.wire_.factsNamed(try submit.topicOutputName(a, "overlay", t1.txid, 0));
         try std.testing.expectEqual(@as(usize, 1), of.len);
@@ -804,9 +668,10 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         // The records are in the overlay's state; the transaction is the chain app's.
         for (done.records) |rc| try std.testing.expect(ms.blocks.contains(rc));
         try std.testing.expect(ms.blocks.contains(&c.store.hashCid(.tx, t1.txid)));
-        // A dupe: nothing new, nothing called.
+        // A dupe: admitted before (the check passes), nothing judged again.
         const calls_before = inst.count("identify");
-        try std.testing.expect((try inst.route(t1_beef)) == .unchanged);
+        try std.testing.expect((try inst.admits(t1_beef)) == null);
+        try std.testing.expect((try inst.judgeOf(t1_beef)).unchanged);
         try std.testing.expectEqual(calls_before, inst.count("identify"));
     }
 
@@ -877,8 +742,8 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         // The view digest: T2's token out, T1's back in — the same view as before T2.
         try std.testing.expect((try st.view("tm_demo")).eql(viewOf(&.{.{ t1.txid, 0 }})));
         try std.testing.expectEqual(@as(usize, 1), inst.view_changes.len);
-        // Resubmitting it admits nothing (200, empty STEAK).
-        try std.testing.expectEqualStrings("TransactionRejected", (try inst.route(try atomic(a, t2))).nothing);
+        // Resubmitting it admits nothing: refused at the check.
+        try std.testing.expectEqualStrings("TransactionRejected", (try inst.admits(try atomic(a, t2))).?);
     }
 
     // ------------------------------------------------ T3 spends the token and admits none: the coin removed
@@ -896,11 +761,6 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         try std.testing.expectEqual(@as(u64, 0), v.count);
         try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &v.digest);
     }
-}
-
-/// The submit event CID a step began on.
-fn begunEvent_cid(b: submit.Begun) []const u8 {
-    return b.submission.?;
 }
 
 /// The view (0.12.0) of a topic holding exactly `ops` (txid, vout), folded in that order.
@@ -928,37 +788,34 @@ test "the intake (0.28.0, David 2026-11-11): admitted in the step that hands it 
         const bytes = try withFund(a, f, ta);
         const calls0 = inst.wire_.ingested.items.len;
         const ok = try inst.submitted(bytes);
-        // One step: the chain app's ingest called (it records the transaction and registers its
-        // broadcast — skein-chain emits it in that call), and the admission, with no status delivered.
-        try std.testing.expectEqual(calls0 + 2, inst.wire_.ingested.items.len); // the funding (an item, D6) and ta
+        // One step: the chain app's ingest called ONCE, first, with the whole BEEF (SPEC 7: it records
+        // every transaction and registers the broadcast), then the admission, no status delivered.
+        try std.testing.expectEqual(calls0 + 1, inst.wire_.ingested.items.len);
         var ch = try inst.chain();
         try std.testing.expect((try ch.broadcastRecord(ta.txid)) != null);
         try std.testing.expectEqual(c.state.Status.unproven, try ch.status(ta.txid));
         try std.testing.expect(ok.admitted);
         try std.testing.expectEqual(@as(usize, 1), try inst.lookTopic());
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(ta.txid));
-        // No thread rests on its `chain/tx`; the engine's app subscribed `chainTx` to it.
-        try std.testing.expect(!inst.wire_.restedOnChainTx());
+        // The engine's app subscribed `chainTx` to it.
         try std.testing.expect(inst.wire_.subscribed(try submit.chainTxName(a, ta.txid)));
-        // Gossip on tm_demo (0.20.0: announce, then fetch): the verdict as an `admit` message, never
-        // the BEEF; no proof.
-        try std.testing.expectEqual(@as(usize, 1), ok.published);
-        try std.testing.expectEqualStrings("tm_demo", inst.out_.sent.items[0].topic);
-        try std.testing.expectEqualSlices(u8, try gossip.admitBody(a, ta.txid, "tm_demo", &.{0}, &.{}), inst.out_.sent.items[0].body);
-        try std.testing.expectEqualSlices(u8, &ta.txid, &(try gossip.parseAdmit(a, inst.out_.sent.items[0].body, "tm_demo")).txid);
-        // A copy: judged before, nothing run again (0.28.0: nothing is in flight).
-        try std.testing.expect((try inst.route(bytes)) == .unchanged);
+        // skein next (SPEC 7): nothing published by the instance; the `admitted` fact carries what
+        // the host announces — per topic its outputsToAdmit and coinsToRetain.
+        const fa = inst.wire_.factsNamed(try submit.topicTxName(a, "overlay", ta.txid))[0];
+        const per = fa.get("topics").?.get("tm_demo").?;
+        try expectUints(&.{0}, per.get("outputsToAdmit"));
+        try expectUints(&.{}, per.get("coinsToRetain"));
+        try std.testing.expectEqual(@as(usize, 1), fa.get("topics").?.map.len);
+        // A copy: judged before, nothing run again.
+        try std.testing.expect((try inst.judgeOf(bytes)).unchanged);
         // A status that is neither a rejection nor a proof changes nothing (skein-sdk 0.22.0); the
         // intake fact `pending` delivered to the subscription: nothing.
         try std.testing.expectEqual(Chain.Outcome.pending, try inst.chainStatus(ta.txid, "RECEIVED", null));
         const again = try inst.watched(ta.txid, .pending);
-        try std.testing.expect(!again.admitted and again.published == 0);
+        try std.testing.expect(!again.admitted);
         try inst.headers(&.{&h2});
         try std.testing.expectEqual(Chain.Outcome.proven, try inst.chainStatus(ta.txid, "MINED", try soloPath(a, 2, ta.txid)));
-        const mined = try inst.watched(ta.txid, .{ .mined = .{} });
-        // 0.25.0: no proof by gossip (never published).
-        try std.testing.expectEqual(@as(usize, 0), mined.published);
-        try std.testing.expectEqual(@as(usize, 1), inst.out_.sent.items.len);
+        _ = try inst.watched(ta.txid, .{ .mined = .{} });
         try std.testing.expectEqual(@as(usize, 1), inst.count("admitted"));
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(ta.txid));
     }
@@ -979,9 +836,8 @@ test "the intake (0.28.0, David 2026-11-11): admitted in the step that hands it 
         try std.testing.expect(!(try inst.applied(tb.txid)));
         try std.testing.expectEqual(live - 1, try inst.lookTopic());
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "admitted", "reverted" }), inst.wire_.verdicts(tb.txid));
-        try std.testing.expect(!inst.wire_.restedOnChainTx());
         // A copy now: the chain state refuses it (rejected), nothing admitted.
-        try std.testing.expectEqualStrings("TransactionRejected", (try inst.route(bytes)).nothing);
+        try std.testing.expectEqualStrings("TransactionRejected", (try inst.admits(bytes)).?);
         // Mined after all (a proof overrides a rejection): the subscription's step admits it again,
         // from the context its record keeps.
         try inst.headers(&.{&h3});
@@ -994,17 +850,19 @@ test "the intake (0.28.0, David 2026-11-11): admitted in the step that hands it 
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "admitted", "reverted", "admitted" }), inst.wire_.verdicts(tb.txid));
         // Heard again: nothing more.
         const twice = try inst.watched(tb.txid, .{ .mined = .{} });
-        try std.testing.expect(!twice.admitted and twice.published == 0);
+        try std.testing.expect(!twice.admitted);
     }
 
     // ------------------------------------------------ (e) an ingest call that fails: not admitted, its verdict `rejected`, no record; submitted again, admitted
     {
         const te = try spend(a, &f.tx, 4, &.{.{ 1, &k.token }}, k.priv);
         const bytes = try withFund(a, f, te);
-        // 0.26.0: the chain app's `ingest` call refuses it (as an error answer to the message did).
+        // The chain app's `ingest` call refuses it (records first: nothing judged, nothing kept).
         inst.wire_.refuse = "ingest: UnknownHeader";
-        const done = try inst.submitted(bytes);
-        try std.testing.expect(!done.admitted);
+        const tk = try inst.take(bytes);
+        try std.testing.expect(!tk.stepped.admitted);
+        try std.testing.expectEqual(submit.Outcome.rejected, tk.outcome);
+        try std.testing.expectEqualStrings("ingest: UnknownHeader", tk.reason.?);
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(te.txid));
         // The chain app does not hold it: no context, no subscription.
         try std.testing.expect(!(try inst.pending(te.txid)));
@@ -1059,28 +917,23 @@ test "every proof places it (0.25.0: none published, no -proof gossip): a reorg'
     const h2 = mine(hdr.hash(&f.h1), ta.txid, 1_700_001_200);
     try inst.headers(&.{&h2});
     _ = try inst.chainStatus(ta.txid, "MINED", try soloPath(a, 2, ta.txid));
-    var pubs = inst.out_.sent.items.len;
-    const first = try inst.watched(ta.txid, .{ .mined = .{} });
-    // 0.25.0: no proof by gossip — placed, nothing published.
-    try std.testing.expectEqual(@as(usize, 0), first.published);
-    try std.testing.expectEqual(pubs, inst.out_.sent.items.len);
-    try std.testing.expectEqual(@as(usize, 0), (try inst.watched(ta.txid, .{ .mined = .{} })).published);
+    // Placed; nothing published (skein next: the instance publishes nothing).
+    _ = try inst.watched(ta.txid, .{ .mined = .{} });
+    _ = try inst.watched(ta.txid, .{ .mined = .{} });
 
     // A reorg: a longer chain without h2 — reorged: back in the tail, nothing published; ta mined at
     // height 3 in it, the chain app takes the new proof — published.
     const h2x = mine(hdr.hash(&f.h1), .{0x5a} ** 32, 1_700_001_250);
     const h3x = mine(hdr.hash(&h2x), ta.txid, 1_700_001_850);
     try inst.headers(&.{ &h2x, &h3x });
-    try std.testing.expectEqual(@as(usize, 0), (try inst.watched(ta.txid, .seen)).published);
+    _ = try inst.watched(ta.txid, .seen);
     {
         var st = try inst.load();
         try std.testing.expect((try st.tipsOf("tm_demo")).span == null); // nothing mined in the topic now
         try std.testing.expectEqual(@as(u64, 1), (try st.tipsOf("tm_demo")).tail.count);
     }
     _ = try inst.chainStatus(ta.txid, "MINED", try soloPath(a, 3, ta.txid));
-    pubs = inst.out_.sent.items.len;
-    const again = try inst.watched(ta.txid, .{ .mined = .{} });
-    try std.testing.expectEqual(@as(usize, 0), again.published);
+    _ = try inst.watched(ta.txid, .{ .mined = .{} });
     {
         var st = try inst.load();
         const at3 = try st.minedAt("tm_demo", 3);
@@ -1161,10 +1014,9 @@ test "ancillary txids (skein-overlay#4): kept on the admittance with mentions re
     {
         const t3 = try spend(a, &f.tx, 1, &.{.{ 1, &k.token }}, k.priv);
         const before = ms.count();
-        const r = try inst.route(try withFund(a, f, t3));
-        // 0.25.0 (D6): taken by no topic, an item all the same (the route writes nothing); why on its event.
-        try std.testing.expect(r == .admit and !submit.subjectTaken(r.admit.event));
-        try std.testing.expect(std.mem.indexOf(u8, r.admit.event.getText("reason").?, "UnknownAncillary") != null);
+        // Taken by no topic: refused at the check (it writes nothing); why named.
+        const why = (try inst.admits(try withFund(a, f, t3))).?;
+        try std.testing.expect(std.mem.indexOf(u8, why, "UnknownAncillary") != null);
         try std.testing.expectEqual(before, ms.count());
         var st = try inst.load();
         try std.testing.expect((try st.holds(topics, t3.txid)) == null);
@@ -1275,122 +1127,10 @@ test "metadata and documentation: the program's own, else the default" {
     try std.testing.expectError(error.UnknownFunction, lookup.describe(a, ls, "nope", la));
 }
 
-/// The config with `defaults.<key>` set to `value`.
-/// `in` with its default `key` set to `value` (in place of the one it has).
-fn replaceDefault(a: Allocator, in: Value, key: []const u8, value: []const u8) !Value {
-    const es = try a.dupe(cbor.Entry, in.map);
-    for (es) |*e| if (std.mem.eql(u8, e.key, "defaults")) {
-        const ds = try a.dupe(cbor.Entry, e.value.map);
-        for (ds) |*d| if (std.mem.eql(u8, d.key, key)) {
-            d.value = .{ .text = value };
-        };
-        e.value = .{ .map = ds };
-    };
-    return .{ .map = es };
-}
 
-fn withDefault(a: Allocator, in: Value, key: []const u8, value: []const u8) !Value {
-    const es = try a.dupe(cbor.Entry, in.map);
-    for (es) |*e| if (std.mem.eql(u8, e.key, "defaults")) {
-        e.value = .{ .map = try std.mem.concat(a, cbor.Entry, &.{ e.value.map, &.{.{ .key = key, .value = .{ .text = value } }} }) };
-    };
-    return .{ .map = es };
-}
 
-test "gossip (#74; 0.20.0; 0.25.0 no -proof): the admit on <topic> — its shape; what an admission publishes (the verdict only, never a proof); a late duplicate judged once" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const k = try keys(0x42);
-    const f = try fund(a, 0x33, 2, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
 
-    // ------------------------------------------------ the shapes (dag-cbor), exactly
-    {
-        const txid: [32]u8 = .{0xab} ** 32;
-        const ad = try cbor.decode(a, try gossip.admitBody(a, txid, "tm_demo", &.{ 0, 2 }, &.{1}));
-        try std.testing.expectEqual(@as(usize, 3), ad.map.len);
-        try std.testing.expectEqualStrings("admit", ad.getText("kind").?);
-        try std.testing.expectEqualStrings(&hdr.toHex(txid), ad.getText("txid").?);
-        // An `admit` body read for a topic (the host reads it, skein src/host/sync.ts; a body with no
-        // kind reads the same).
-        const old = try cbor.encode(a, try mapOf(a, &.{
-            .{ .key = "txid", .value = .{ .text = &hdr.toHex(txid) } },
-            .{ .key = "topics", .value = try mapOf(a, &.{.{ .key = "tm_demo", .value = try mapOf(a, &.{
-                .{ .key = "outputsToAdmit", .value = .{ .array = &.{.{ .uint = 1 }} } },
-                .{ .key = "coinsToRetain", .value = .{ .array = &.{} } },
-            }) }}) },
-        }));
-        try std.testing.expectEqualSlices(u32, &.{1}, (try gossip.parseAdmit(a, old, "tm_demo")).outputs_to_admit);
-        const e = ad.get("topics").?.get("tm_demo").?;
-        try std.testing.expectEqual(@as(usize, 2), e.map.len);
-        const back = try gossip.parseAdmit(a, try gossip.admitBody(a, txid, "tm_demo", &.{ 0, 2 }, &.{1}), "tm_demo");
-        try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, back.outputs_to_admit);
-        try std.testing.expectError(error.NotThisTopic, gossip.parseAdmit(a, try gossip.admitBody(a, txid, "tm_demo", &.{}, &.{}), "tm_other"));
-        try std.testing.expectError(error.BadMessage, gossip.parseAdmit(a, "not cbor", "tm_demo"));
-    }
 
-    // ------------------------------------------------ gossip off for a topic: nothing published
-    {
-        const off_in = try withDefault(a, inst.in, "overlayGossip", "{\"tm_demo\":false}");
-        try std.testing.expect(!(try gossip.enabled(a, off_in, "tm_demo")));
-        try std.testing.expect(try gossip.enabled(a, inst.in, "tm_demo"));
-        try std.testing.expectError(error.BadConfig, gossip.enabled(a, try withDefault(a, inst.in, "overlayGossip", "{\"tm_demo\":\"no\"}"), "tm_demo"));
-    }
-
-    // ------------------------------------------------ a submission the host fetched on a peer's admit (0.25.1: its
-    // submit message from the instance itself): only the verdict
-    const tb = try spend(a, &f.tx, 1, &.{.{ 1, &k.token }}, k.priv);
-    const tb_beef = try withFund(a, f, tb);
-    const h2 = mine(hdr.hash(&f.h1), tb.txid, 1_700_001_800);
-    {
-        const source = try fromHost(a, "fetch tb");
-        const r = try inst.routeFrom(tb_beef, source);
-        // 0.28.0: admitted in its intake step — the verdict published there.
-        const ok = try inst.begin(r.admit.event);
-        try std.testing.expect(ok.admitted);
-        // The verdict (an `admit` message on `tm_demo`), never the BEEF; 0.25.0: never a proof.
-        try std.testing.expectEqual(@as(usize, 1), ok.published);
-        try std.testing.expectEqualStrings("tm_demo", inst.out_.sent.items[inst.out_.sent.items.len - 1].topic);
-        try std.testing.expectEqualSlices(u8, try gossip.admitBody(a, tb.txid, "tm_demo", &.{0}, &.{}), inst.out_.sent.items[inst.out_.sent.items.len - 1].body);
-        // The chain app records its proof (the host's: Arcade's, or its pull's, skein src/host/sync.ts): its fact `mined` — placed, nothing published.
-        try inst.headers(&.{&h2});
-        _ = try inst.chainStatus(tb.txid, "MINED", try soloPath(a, 2, tb.txid));
-        const pubs = inst.out_.sent.items.len;
-        _ = try inst.answer(tb.txid, .{ .mined = .{} });
-        try std.testing.expectEqual(pubs, inst.out_.sent.items.len);
-
-        // A late duplicate on `tm_demo`: one decode, "already judged" (`unchanged`) — no topic manager runs.
-        const identifies = inst.count("identify");
-        const parses = beef.parses;
-        try std.testing.expect((try inst.routeFrom(tb_beef, source)) == .unchanged);
-        try std.testing.expectEqual(identifies, inst.count("identify"));
-        try std.testing.expectEqual(parses + 1, beef.parses);
-    }
-}
-
-/// Whether a paused submission waits on `txid` (a test's scan of the pending records; 0.25.0: the
-/// engine keeps no such scan — each paused submission's own thread rests on its parents' verdicts).
-fn waitedOn(st: *state.State, txid: [32]u8) !bool {
-    return (try pausedOnScan(st, txid)).len > 0;
-}
-
-fn pausedOnScan(st: *state.State, txid: [32]u8) ![][32]u8 {
-    const hex = hdr.toHex(txid);
-    var out: std.ArrayList([32]u8) = .empty;
-    for (try st.map("pending").prefixed("")) |kv| {
-        const rec = try st.record(kv.value.cid);
-        const ws = rec.getArray("waiting") orelse continue;
-        for (ws) |w| if (std.mem.eql(u8, w.text, &hex)) {
-            try out.append(st.arena, kv.key[0..32].*);
-            break;
-        };
-    }
-    return out.items;
-}
 
 /// Heads by name, for config.zig.
 const HeadMap = struct {
@@ -1489,8 +1229,6 @@ test "the configuration (skein #72, #79): an installed engine's config.overlay f
     try std.testing.expectEqual(@as(usize, 1), ls_.len);
     try std.testing.expectEqualStrings("ls_demo", ls_[0].service);
     try std.testing.expectEqual(@as(usize, 0), (try calls.listeners(a, step, "tm_two")).len);
-    try std.testing.expect(try gossip.enabled(a, step, "tm_demo"));
-    try std.testing.expect(!try gossip.enabled(a, step, "tm_two"));
     try std.testing.expectEqualSlices(u8, engine, step.getCid("engine").?);
     try std.testing.expectEqualStrings("overlay/ls_demo", try lookup.headName(a, calls.appOf(step), "ls_demo"));
 
@@ -1535,8 +1273,10 @@ test "the configuration (skein #72, #79): an installed engine's config.overlay f
     const f = try fund(a, 0x72, 1, &k.p2pkh);
     try inst.headers(&.{&f.h1});
     const tok = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
-    try std.testing.expect((try inst.route(try withFund(a, f, tok))) == .admit);
-    try std.testing.expectEqual(@as(usize, 2), inst.count("identify")); // the funding transaction, then the subject (oldest first, skein-overlay#1)
+    try std.testing.expect((try inst.admits(try withFund(a, f, tok))) == null);
+    // skein next: every served topic judges it (no topics handed in): tm_demo and tm_two, the
+    // funding transaction then the subject each (oldest first, skein-overlay#1).
+    try std.testing.expectEqual(@as(usize, 4), inst.count("identify"));
 
     // A reinstall (a new app record under `overlay/app`, tm_demo gone): read at the next call.
     try hm.m.put(a, "overlay/app", try appRecordOf(a, s, "overlay", engine, inst.topic_prog, inst.lookup_prog, two[1..], &.{}));
@@ -1610,13 +1350,13 @@ test "a submission by the door's envelope (skein #121, #146): read, not parsed o
     const env = try pointerOf(a, ms.store(), wire);
     const rc = env.getCid("beef").?;
     const parses = beef.parses;
-    const r = try inst.routeEnvelope(env);
+    try std.testing.expect((try inst.admitsWith(.{ .envelope = env })) == null);
     try std.testing.expectEqual(parses, beef.parses);
-    const ev = r.admit.event;
+    const t = try inst.takeWith(.{ .envelope = env });
+    const ev = try ms.store().getValue(a, t.submission.?);
     try std.testing.expectEqualSlices(u8, rc, ev.get("beef").?.getCid("beef").?);
     try std.testing.expectEqualStrings("beef", ev.get("beef").?.getText("form").?);
     try std.testing.expect(ev.getBytes("beef") == null);
-    _ = try inst.begin(ev);
     // 0.26.0: the chain app's `ingest` call carries the envelope.
     const arg = inst.wire_.ingest_args.items[inst.wire_.ingest_args.items.len - 1];
     try std.testing.expectEqualSlices(u8, rc, arg.get("beef").?.getCid("beef").?);
@@ -1626,7 +1366,7 @@ test "a submission by the door's envelope (skein #121, #146): read, not parsed o
     try std.testing.expectEqualSlices(u8, wire, try c.record.beefOf(a, ms.store(), rc));
     // An envelope over a record of something else: refused.
     const junk = try ms.store().putValue(a, .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "kind", .value = .{ .text = "other" } }}) });
-    try std.testing.expectEqualStrings("InvalidBeef", (try inst.routeEnvelope(try mapOf(a, &.{ .{ .key = "form", .value = .{ .text = "beef" } }, .{ .key = "beef", .value = .{ .cid = junk } } }))).refused);
+    try std.testing.expectEqualStrings("InvalidBeef", (try inst.admitsWith(.{ .envelope = try mapOf(a, &.{ .{ .key = "form", .value = .{ .text = "beef" } }, .{ .key = "beef", .value = .{ .cid = junk } } }) })).?);
 }
 
 test "the applied record names the submission's BEEF as handed (#3): the door's envelope as a block, or the raw block of the bytes" {
@@ -1644,8 +1384,7 @@ test "the applied record names the submission's BEEF as handed (#3): the door's 
     const w1 = try withFund(a, f, t1);
     const env = try pointerOf(a, ms.store(), w1);
     {
-        const r = try inst.routeEnvelope(env);
-        const done = try inst.begin(r.admit.event);
+        const done = (try inst.takeWith(.{ .envelope = env })).stepped;
         try std.testing.expect(done.admitted);
         var st = try inst.load();
         const ec = (try st.appliedRecord("tm_demo", t1.txid)).?.getCid("beef").?;
@@ -1716,16 +1455,15 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     try std.testing.expectEqualStrings("topic-demo", reg.list.?[0].program);
     try std.testing.expect(reg.answer.get("active").?.boolean);
     try std.testing.expectEqualStrings("tm_reg", reg.answer.getText("topic").?);
-    // 0.25.0: one subscribe, `<topic>` (no `<topic>-proof`).
+    // 0.25.0: one subscribe, `<topic>` (no `<topic>-proof`); skein next: `{topic}` only, membership.
     const want = [_][2][]const u8{.{ "tm_reg", "submit" }};
     try std.testing.expectEqual(@as(usize, 1), reg.events.len);
     for (reg.events, want) |ev, w| {
-        try std.testing.expectEqual(@as(usize, 4), ev.map.len);
+        try std.testing.expectEqual(@as(usize, 2), ev.map.len);
         try std.testing.expect(ev.get("filter") == null);
         try std.testing.expectEqualStrings("subscribe", ev.getText("event").?);
         try std.testing.expectEqualStrings(w[0], ev.getText("topic").?);
-        try std.testing.expectEqualStrings("engine", ev.getText("program").?);
-        try std.testing.expectEqualStrings(w[1], ev.getText("fn").?);
+        try std.testing.expect(ev.get("program") == null and ev.get("fn") == null);
     }
     // Idempotent: again, nothing written, nothing emitted.
     const again = (try topics_mod.register(a, reg.list.?, try args(a, "tm_reg", "topic-demo"), programs, self)).done;
@@ -1747,7 +1485,6 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     const ls_ = try calls.listeners(a, now, "tm_reg");
     try std.testing.expectEqual(@as(usize, 1), ls_.len);
     try std.testing.expectEqualStrings("ls_demo", ls_[0].service);
-    try std.testing.expect(try gossip.enabled(a, now, "tm_reg"));
 
     // A submission to the registered topic: judged by its program, admitted, and the lookup sees it.
     inst.in = now;
@@ -1758,7 +1495,9 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     const tok = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
     const done = try inst.admitted(try withFund(a, f, tok), tok.txid);
     try std.testing.expect(done.admitted);
-    try std.testing.expectEqual(@as(usize, 2), inst.count("identify")); // the funding transaction, then the subject (oldest first, skein-overlay#1)
+    // The funding transaction, then the subject (oldest first, skein-overlay#1) — at the check, and
+    // again in the step (skein next: the chain app records first, then the overlay judges; plan B16).
+    try std.testing.expectEqual(@as(usize, 4), inst.count("identify"));
     var st = try inst.load();
     try std.testing.expect(try st.isApplied("tm_reg", tok.txid));
     try std.testing.expectEqual(@as(usize, 1), (try inst.look(&.{.{ .key = "topic", .value = .{ .text = "tm_reg" } }})).len);
@@ -1791,49 +1530,6 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     try std.testing.expectEqualStrings("topic-demo", wt.get("tm_demo").?.string);
 }
 
-test "register / deregister (skein #128): the set is the step's app's, the answer in the box it came in" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    const s = ms.store();
-    const prog = try s.putValue(a, try mapOf(a, &.{.{ .key = "kind", .value = .{ .text = "program" } }}));
-    const programs = try mapOf(a, &.{.{ .key = "topic-demo", .value = .{ .cid = prog } }});
-    const app = "amm";
-
-    for ([_][]const u8{ "amm/register", "amm" }) |box| {
-        const args = try mapOf(a, &.{.{ .key = "box", .value = .{ .text = box } }});
-        const reg = try mapOf(a, &.{
-            .{ .key = "fn", .value = .{ .text = "register" } },
-            .{ .key = "args", .value = try mapOf(a, &.{
-                .{ .key = "topic", .value = .{ .text = "tm_x" } },
-                .{ .key = "program", .value = .{ .text = "topic-demo" } },
-            }) },
-        });
-        try std.testing.expectEqual(topics_mod.Asked.register, topics_mod.asked(reg));
-        try std.testing.expectEqualStrings(box, topics_mod.answerBox(args, app));
-        // The set is the step's app's, whatever the box.
-        try std.testing.expectEqualStrings("amm/topics", try topics_mod.headName(a, app));
-        const done = (try topics_mod.register(a, &.{}, reg.get("args").?, programs, "overlay")).done;
-        try std.testing.expectEqual(@as(usize, 1), done.list.?.len);
-        try std.testing.expect(done.answer.get("active").?.boolean);
-
-        const dereg = try mapOf(a, &.{
-            .{ .key = "fn", .value = .{ .text = "deregister" } },
-            .{ .key = "args", .value = try mapOf(a, &.{.{ .key = "topic", .value = .{ .text = "tm_x" } }}) },
-        });
-        try std.testing.expectEqual(topics_mod.Asked.deregister, topics_mod.asked(dereg));
-        const gone = (try topics_mod.deregister(a, done.list.?, dereg.get("args").?)).done;
-        try std.testing.expectEqual(@as(usize, 0), gone.list.?.len);
-        try std.testing.expect(!gone.answer.get("active").?.boolean);
-
-        // Anything else is not a registration (the engine's watch path: the instance itself only).
-        try std.testing.expectEqual(topics_mod.Asked.other, topics_mod.asked(try mapOf(a, &.{.{ .key = "fn", .value = .{ .text = "watch" } }})));
-    }
-    // No box on the step: the answer goes to the app's own.
-    try std.testing.expectEqualStrings(app, topics_mod.answerBox(try mapOf(a, &.{}), app));
-}
 
 
 test "market and validator, always (0.12.0, David 2026-10-09): liveness and beacon on <topic>-live at every register, unliveness and unbeacon at deregister; config.overlay's ms, else the defaults; no switch" {
@@ -1934,8 +1630,7 @@ test "market and validator, always (0.12.0, David 2026-10-09): liveness and beac
 
     // No switch: `market` and `validator` are no function of the engine (0.9.2's switch is gone), and
     // a set's record carries the topics alone.
-    try std.testing.expectEqual(topics_mod.Asked.other, topics_mod.asked(try mapOf(a, &.{.{ .key = "fn", .value = .{ .text = "market" } }})));
-    try std.testing.expectEqual(topics_mod.Asked.other, topics_mod.asked(try mapOf(a, &.{.{ .key = "fn", .value = .{ .text = "validator" } }})));
+    try std.testing.expect(!registry.isRegistration("market") and !registry.isRegistration("validator"));
     const rec = try topics_mod.recordOf(a, &.{.{ .topic = "tm_a", .program = "topic-demo" }});
     try std.testing.expectEqual(@as(usize, 2), rec.map.len);
 }
@@ -2358,7 +2053,7 @@ fn expectUints(want: []const u64, v: ?Value) !void {
     try std.testing.expectEqualSlices(u64, want, got);
 }
 
-test "oldest first (skein-overlay#1): a two-transaction BEEF judged in order, each ingested on its own, admitted in order in the intake step (0.28.0)" {
+test "oldest first (skein-overlay#1): a two-transaction BEEF recorded first, whole, then judged in order and admitted in order in the intake step (SPEC 7)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2372,46 +2067,36 @@ test "oldest first (skein-overlay#1): a two-transaction BEEF judged in order, ea
         .{ .txid = x.t2.txid, .format = .raw, .raw = x.t2.raw, .tx = x.t2.tx },
     }) });
 
-    // The route: fund, t1, t2 judged in that order; t2's previous coins count t1's token, which the
+    // The check: fund, t1, t2 judged in that order; t2's previous coins count t1's token, which the
     // walk took before it (not admitted yet).
-    const r = try inst.route(two);
+    try std.testing.expect((try inst.admits(two)) == null);
     try std.testing.expectEqual(@as(usize, 3), inst.count("identify"));
-    const ev = r.admit.event;
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &r.admit.txid);
+
+    // The intake: the chain app records the submission's BEEF first, once, as handed (SPEC 7).
+    const calls0 = inst.wire_.ingest_args.items.len;
+    const t = try inst.take(two);
+    const both = t.stepped;
+    try std.testing.expectEqual(calls0 + 1, inst.wire_.ingest_args.items.len);
+    try std.testing.expectEqualSlices(u8, two, inst.wire_.ingest_args.items[calls0].getBytes("beef").?);
+    const ev = try ms.store().getValue(a, t.submission.?);
     const earlier = ev.getArray("earlier").?;
-    // 0.25.0 (D6): fund, taken by no topic and not held, an item too (its verdict a fact).
-    try std.testing.expectEqual(@as(usize, 2), earlier.len);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.f.txid), earlier[0].getText("txid").?);
-    try std.testing.expectEqual(@as(usize, 0), earlier[0].getArray("topics").?.len);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), earlier[1].getText("txid").?);
-    try expectUints(&.{0}, earlier[1].getArray("topics").?[0].get("outputsToAdmit"));
-    try expectUints(&.{}, earlier[1].getArray("topics").?[0].get("previousCoins"));
+    // The items: t1 (taken), then the subject; fund (taken by no topic) is no item.
+    try std.testing.expectEqual(@as(usize, 1), earlier.len);
+    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), earlier[0].getText("txid").?);
+    try expectUints(&.{0}, earlier[0].getArray("topics").?[0].get("outputsToAdmit"));
+    try expectUints(&.{}, earlier[0].getArray("topics").?[0].get("previousCoins"));
     const subj = ev.getArray("topics").?[0];
     try expectUints(&.{0}, subj.get("previousCoins"));
     try expectUints(&.{0}, subj.get("coinsToRetain"));
     try expectUints(&.{0}, subj.get("outputsToAdmit"));
-
-    // The intake: one ingest each, oldest first — fund's and t1's Atomic BEEFs cut from the
-    // submission, then the submission's BEEF as handed for the subject.
-    // 0.26.0: each by the chain app's `ingest` call in this step.
-    const calls0 = inst.wire_.ingest_args.items.len;
-    const both = try inst.begin(ev);
-    try std.testing.expectEqual(@as(usize, 3), inst.begun.ingested.len);
-    try std.testing.expectEqual(calls0 + 3, inst.wire_.ingest_args.items.len);
-    const m1 = inst.wire_.ingest_args.items[calls0 + 1];
-    const cut = try beef.parse(a, m1.getBytes("beef").?);
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &cut.atomic.?);
-    try std.testing.expectEqual(@as(usize, 2), cut.entries.len);
-    try std.testing.expectEqual(@as(usize, 1), cut.bumps.len);
-    try std.testing.expectEqualSlices(u8, two, inst.wire_.ingest_args.items[calls0 + 2].getBytes("beef").?);
     // The chain app took both (the Atomic BEEF verifies as a BEEF of its own): unproven. Each item
     // the chain app holds: its context and its subscription.
     var chb = try inst.chain();
     try std.testing.expectEqual(c.state.Status.unproven, try chb.status(x.t1.txid));
     try std.testing.expectEqual(c.state.Status.unproven, try chb.status(x.t2.txid));
-    for ([_][32]u8{ x.f.txid, x.t1.txid, x.t2.txid }) |t| {
-        try std.testing.expect(try inst.pending(t));
-        try std.testing.expect(inst.wire_.subscribed(try submit.chainTxName(a, t)));
+    for ([_][32]u8{ x.f.txid, x.t1.txid, x.t2.txid }) |tt| {
+        try std.testing.expect(try inst.pending(tt));
+        try std.testing.expect(inst.wire_.subscribed(try submit.chainTxName(a, tt)));
     }
     // fund (proven, taken by no topic): its verdict `rejected` at its intake.
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(x.f.txid));
@@ -2430,8 +2115,6 @@ test "oldest first (skein-overlay#1): a two-transaction BEEF judged in order, ea
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(x.t2.txid));
     try std.testing.expectEqual(@as(usize, 2), inst.count("admitted"));
     try std.testing.expectEqual(@as(usize, 1), inst.count("spent"));
-    // Gossip: t1's verdict and t2's verdict (0.20.0: never the BEEF).
-    try std.testing.expectEqual(@as(usize, 2), both.published);
     var st = try inst.load();
     try std.testing.expect(try st.isApplied("tm_demo", x.t1.txid));
     try std.testing.expect(try st.isApplied("tm_demo", x.t2.txid));
@@ -2439,335 +2122,29 @@ test "oldest first (skein-overlay#1): a two-transaction BEEF judged in order, ea
     try std.testing.expect(sp.retained and std.mem.eql(u8, &sp.txid, &x.t2.txid));
     try std.testing.expectEqual(@as(usize, 1), (try st.inTopic("tm_demo", false)).len);
     // Resubmitted: judged before.
-    try std.testing.expect((try inst.route(two)) == .unchanged);
+    try std.testing.expect((try inst.judgeOf(two)).unchanged);
     // The intake facts delivered to the subscriptions (each item's `pending`, fund's `mined`): nothing more.
     const n = inst.count("admitted");
-    for ([_][32]u8{ x.t1.txid, x.t2.txid }) |t| try std.testing.expect(!(try inst.answer(t, .pending)).admitted);
+    for ([_][32]u8{ x.t1.txid, x.t2.txid }) |tt| try std.testing.expect(!(try inst.answer(tt, .pending)).admitted);
     try std.testing.expect(!(try inst.answer(x.f.txid, .{ .mined = .{} })).admitted);
     try std.testing.expectEqual(n, inst.count("admitted"));
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(x.f.txid));
 }
 
-test "out of order (skein-sdk 0.11.1, David 2026-10-22): a BEEF with children before parents is sorted, not refused — by bytes and by the door's envelope; judged and ingested oldest first" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    // Wire order t2, t1, fund (the subject first, its proven grandparent last): Atomic for t2.
-    const back = try beef.serialize(a, .{ .version = beef.V2, .atomic = x.t2.txid, .bumps = x.f.bumps, .entries = try a.dupe(beef.Entry, &.{
-        .{ .txid = x.t2.txid, .format = .raw, .raw = x.t2.raw, .tx = x.t2.tx },
-        .{ .txid = x.t1.txid, .format = .raw, .raw = x.t1.raw, .tx = x.t1.tx },
-        x.f.entry,
-    }) });
-    try std.testing.expect(!beef.parentsFirst(try beef.parse(a, back)));
-    var ch_now = try inst.chain();
-    const d = try state.decode(a, ms.store(), &ch_now, back);
-    try std.testing.expectEqualSlices(u8, &x.f.txid, &d.txs[0].txid);
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &d.txs[1].txid);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &d.txs[2].txid);
-    // The door's envelope over the same wire: the record keeps the wire's order, the decoding sorts.
-    const env = try pointerOf(a, ms.store(), back);
-    const dr = try state.decodeRecord(a, ms.store(), &ch_now, env);
-    try std.testing.expectEqualSlices(u8, &x.f.txid, &dr.txs[0].txid);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &dr.txs[2].txid);
-    try std.testing.expectEqualSlices(u8, back, try c.record.wireOf(a, ms.store(), env));
-    const re = try inst.routeEnvelope(env);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &re.admit.txid);
 
-    const r = try inst.route(back);
-    const ev = r.admit.event;
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &r.admit.txid);
-    const earlier = ev.getArray("earlier").?;
-    // 0.25.0 (D6): fund (taken by none, not held) an item too, then t1.
-    try std.testing.expectEqual(@as(usize, 2), earlier.len);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.f.txid), earlier[0].getText("txid").?);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), earlier[1].getText("txid").?);
-    // t1's Atomic BEEF cut from it is parents-first; the chain app takes both.
-    const calls0 = inst.wire_.ingest_args.items.len;
-    _ = try inst.begin(ev);
-    const cut_bytes = inst.wire_.ingest_args.items[calls0 + 1].getBytes("beef").?;
-    const cut = try beef.parse(a, cut_bytes);
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &cut.atomic.?);
-    try std.testing.expectEqual(@as(usize, 2), cut.entries.len);
-    try std.testing.expect(beef.parentsFirst(cut));
-    try std.testing.expectEqual(c.state.Status.unproven, try inst.ingest(cut_bytes));
-    try std.testing.expectEqual(c.state.Status.unproven, try inst.ingest(back));
 
-    // A cycle is the one order refused (a transaction named as its own input's source).
-    const loop = [_]state.DecodedTx{.{ .txid = x.t1.tx.inputs[0].previous_outpoint.txid.bytes, .raw = x.t1.raw }};
-    try std.testing.expectError(error.NotParentsFirst, state.parentsFirst(a, &loop));
-}
 
-/// A libp2p peer (its peer ID's multihash, as a gossip message's `from` carries it), by a letter.
-fn peerId(comptime letter: u8) []const u8 {
-    return &([_]u8{ 0x00, 0x25, 0x08, 0x02, 0x12, 0x21, 0x02 } ++ [_]u8{letter} ** 32);
-}
 
-/// A gossip message's source (routes.zig `sourceOf`): published on tm_demo by `peer`.
-fn fromGossip(a: Allocator, peer: []const u8) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "transport", .value = .{ .text = "libp2p" } },
-        .{ .key = "topic", .value = .{ .text = "tm_demo" } },
-        .{ .key = "from", .value = .{ .bytes = peer } },
-    }) };
-}
 
-/// A BEEF the host fetched (0.25.1): submitted as the submit message from the instance itself, in
-/// `<app>/submit` (skein src/host/router.ts, Router.signMessage + appendLocal) — the message step's
-/// source (engine.zig `messageSource`). `name` names the message.
-fn fromHost(a: Allocator, name: []const u8) !Value {
-    return mapOf(a, &.{
-        .{ .key = "transport", .value = .{ .text = "mailbox" } },
-        .{ .key = "box", .value = .{ .text = "overlay/submit" } },
-        .{ .key = "sender", .value = .{ .bytes = &(.{0x02} ++ .{0x11} ** 32) } },
-        .{ .key = "request", .value = .{ .cid = try a.dupe(u8, &cbor.cidOf(name)) } },
-    });
-}
 
-/// An Atomic BEEF of `t` with its funding transaction (mined, its BUMP) — what a holder sends for a want.
-fn atomicWithFund(a: Allocator, f: Fund, t: Spent) ![]const u8 {
-    return beef.serialize(a, .{ .version = beef.V2, .atomic = t.txid, .bumps = f.bumps, .entries = try a.dupe(beef.Entry, &.{ f.entry, .{ .txid = t.txid, .format = .raw, .raw = t.raw, .tx = t.tx } }) });
-}
 
-/// The submit event a thread now works on (0.25.0: `Begun.submission`).
-fn begunEvent(inst: *Instance, b: submit.Begun) !Value {
-    return inst.ms.store().getValue(inst.a, b.submission.?);
-}
 
-/// The pause and its resume, recorded: the messages, the state.
-const PauseRun = struct { root: []const u8, sent: []const []const u8 };
 
-fn pauseAndResume(a: Allocator, ms: *c.store.MemStore) !PauseRun {
-    var inst = try Instance.init(a, ms);
-    const x = try chain3(a, &inst);
-    const child = try atomic(a, x.t2);
 
-    // ------------------------------------------------ t2 alone: its parent t1 is neither in the BEEF nor held — paused
-    const peer_a = peerId('A');
-    const r = try inst.routeFrom(child, try fromGossip(a, peer_a));
-    try std.testing.expect(r == .paused);
-    try std.testing.expectEqual(@as(usize, 1), r.paused.waiting.len);
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &r.paused.waiting[0]);
-    try std.testing.expectEqual(@as(usize, 0), inst.count("identify")); // judged by nothing yet
-    const ev = r.paused.event;
-    try std.testing.expectEqualStrings("tm_demo", ev.getArray("requested").?[0].text);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), ev.getArray("waiting").?[0].text);
-    const sent0 = inst.wire_.sent.items.len;
-    _ = try inst.begin(ev);
-    try std.testing.expect(inst.begun.paused);
-    try std.testing.expectEqual(sent0, inst.wire_.sent.items.len); // nothing to the chain app, nothing asked of anyone
-    // The pending record: the submission, waiting on t1, its event to route again; no ingest.
-    var st = try inst.load();
-    const rec = (try st.pendingRecord(x.t2.txid)).?;
-    try std.testing.expectEqualStrings("submission", rec.getText("kind").?);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), rec.getArray("waiting").?[0].text);
-    try std.testing.expect(rec.getCid("event") != null and rec.getCid("ingest") == null);
-    try std.testing.expect(try st.isPaused(x.t2.txid));
-    try std.testing.expect(try waitedOn(&st, x.t1.txid));
-    // 0.24.0: the thread rests on t1's verdict; t2's verdict the fact `undecided`.
-    try std.testing.expectEqualStrings(try submit.topicTxName(a, "overlay", x.t1.txid), inst.wire_.rests.items[inst.wire_.rests.items.len - 1]);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"undecided"}), inst.wire_.verdicts(x.t2.txid));
-    // Resubmitted as it was (0.25.0, case c): in flight — a duplicate, ignored; the one pause, the
-    // one thread, no second `undecided`.
-    const again = try inst.routeFrom(child, try fromGossip(a, peer_a));
-    try std.testing.expect(again == .pending);
-    st = try inst.load();
-    try std.testing.expectEqual(@as(usize, 1), (try pausedOnScan(&st, x.t1.txid)).len);
-    try std.testing.expectEqual(@as(usize, 1), inst.wire_.verdicts(x.t2.txid).len);
 
-    // ------------------------------------------------ t1 arrives by a later submission: admitted, and the paused t2 resumed
-    const parent = try withFund(a, x.f, x.t1);
-    const rp = try inst.route(parent);
-    const got = try inst.begin(rp.admit.event);
-    try std.testing.expect(got.admitted);
-    // Its verdict, the fact the paused thread rests on (0.24.0: no resume message).
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(x.t1.txid));
-    try std.testing.expectEqual(@as(usize, 0), inst.wire_.sentFn("resume"));
-
-    // The wake: t2 routed again — whole now (t1 held), judged with t1's token live — in its own
-    // thread (0.25.0): begun, in flight; the pause over.
-    const woken = try inst.wokeOn(x.t1.txid);
-    try std.testing.expectEqual(@as(usize, 1), woken.len);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &woken[0].txid);
-    const res = woken[0].outcome;
-    try std.testing.expect(res == .begun);
-    st = try inst.load();
-    try std.testing.expect(!(try waitedOn(&st, x.t1.txid)));
-    try std.testing.expect(!(try st.isPaused(x.t2.txid)) and try st.isApplied("tm_demo", x.t2.txid));
-    try expectUints(&.{0}, (try begunEvent(&inst, res.begun)).getArray("topics").?[0].get("previousCoins"));
-    const done = inst.begun.stepped.?; // 0.28.0: admitted in the step that took it whole
-    try std.testing.expect(done.admitted);
-    try std.testing.expectEqualSlices(u32, &.{0}, done.applied[0].coins_to_retain);
-    // Woken again (t1's later fact: mined): not paused any more, nothing to do.
-    try std.testing.expectEqual(@as(usize, 0), (try inst.wokeOn(x.t1.txid)).len);
-    try std.testing.expect((try inst.resumed(x.t2.txid)) == .none);
-
-    var sent: std.ArrayList([]const u8) = .empty;
-    for (inst.wire_.sent.items) |m| try sent.append(a, try cbor.encode(a, .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "box", .value = .{ .text = m.box } },
-        .{ .key = "body", .value = m.body },
-    }) }));
-    for (inst.wire_.facts.items) |f| try sent.append(a, try cbor.encode(a, f));
-    for (inst.wire_.rests.items) |n| try sent.append(a, n);
-    return .{ .root = inst.ov_root.?, .sent = sent.items };
-}
-
-test "a missing parent pauses (skein-overlay#1; 0.20.0 no want; 0.24.0 the thread rests on its verdict): the pending record; the parent by a later submission wakes it; replayed, identical" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms1 = c.store.MemStore.init(std.testing.allocator);
-    defer ms1.deinit();
-    var ms2 = c.store.MemStore.init(std.testing.allocator);
-    defer ms2.deinit();
-    const one = try pauseAndResume(a, &ms1);
-    const two = try pauseAndResume(a, &ms2);
-    // The same inputs, the same records: the state and the messages.
-    try std.testing.expectEqualSlices(u8, one.root, two.root);
-    try std.testing.expectEqual(one.sent.len, two.sent.len);
-    for (one.sent, two.sent) |x, y| try std.testing.expectEqualSlices(u8, x, y);
-    try std.testing.expectEqual(ms1.count(), ms2.count());
-}
-
-test "a parent no topic takes, a child paused on it (case d; 0.25.0, D6: an item always, no scan for waiters): ingested, its verdict wakes the child, routed again in its own thread" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const k = try keys(0x42);
-    const f = try fund(a, 0x44, 1, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
-    const plain = try spend(a, &f.tx, 0, &.{.{ 9_500, &k.p2pkh }}, k.priv);
-    const mint = try spend(a, &plain.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    const child = try atomic(a, mint);
-    _ = try inst.begin((try inst.routeFrom(child, try fromGossip(a, peerId('A')))).paused.event);
-    var st = try inst.load();
-    try std.testing.expect(try waitedOn(&st, plain.txid));
-    // The parent's own BEEF: no topic takes it, but a pause waits on it — the subject, ingested.
-    const pb = try withFund(a, f, plain);
-    const rp = try inst.route(pb);
-    try std.testing.expect(rp.admit.event.getBool("wanted").?);
-    try std.testing.expectEqual(@as(usize, 0), rp.admit.event.getArray("topics").?.len);
-    _ = try inst.begin(rp.admit.event);
-    try std.testing.expectEqual(@as(usize, 2), inst.begun.ingested.len); // fund and plain (0.25.0, D6: fund an item too)
-    try std.testing.expect(!(try inst.applied(plain.txid)));
-    // Taken by no topic: its verdict `rejected` (0.24.0) — the fact the paused child rests on.
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(plain.txid));
-    const woken = try inst.wokeOn(plain.txid);
-    try std.testing.expectEqual(@as(usize, 1), woken.len);
-    const res = woken[0].outcome;
-    try std.testing.expect(res == .begun); // 0.25.0: in its own thread
-    try expectUints(&.{0}, (try begunEvent(&inst, res.begun)).getArray("topics").?[0].get("outputsToAdmit"));
-}
-
-test "a BEEF the host fetched (0.25.1: the submit message from the instance itself, no receive row) — fetched twice, resumes the pause; nothing wanted, no peer recorded" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const child = try atomic(a, x.t2);
-
-    // Fetched from one peer, then again from another (two submit messages): one pause on t1 (no peer
-    // anywhere in the state); the second copy is in flight already — a duplicate, ignored, no second thread (0.25.0, case c).
-    _ = try inst.begin((try inst.routeFrom(child, try fromHost(a, "fetch pa"))).paused.event);
-    try std.testing.expect((try inst.routeFrom(child, try fromHost(a, "fetch pb"))) == .pending);
-    var st = try inst.load();
-    const ws = try pausedOnScan(&st, x.t1.txid);
-    try std.testing.expectEqual(@as(usize, 1), ws.len);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &ws[0]);
-
-    // An early routing (t1 not here yet): paused again on t1, the one pause.
-    const early = try inst.resumed(x.t2.txid);
-    try std.testing.expect(early == .paused);
-    st = try inst.load();
-    try std.testing.expectEqual(@as(usize, 1), (try pausedOnScan(&st, x.t1.txid)).len);
-
-    // 0.25.1: no receive row in the manifest; the host's submit message takes the box `submit`'s
-    // route (kernel.beef, then overlay.submit), as any submission by message.
-    try std.testing.expect((try manifestRoute(a, "libp2p", "/skein/overlay/beef/1.0.0")) == null);
-    const sub_route = (try manifestRoute(a, "mailbox", "submit")).?;
-    try std.testing.expectEqualStrings("overlay.submit", sub_route.get("handler").?.string);
-    try expectFilters(sub_route, &.{"kernel.beef"});
-
-    // The host fetches t1 (a peer's admit named it): routed with the served topics, from the instance itself.
-    const pbeef = try atomicWithFund(a, x.f, x.t1);
-    const rp = try inst.routeFrom(pbeef, try fromHost(a, "fetch pb"));
-    try std.testing.expect(rp == .admit);
-    const got = try inst.begin(rp.admit.event);
-    try std.testing.expect(got.admitted);
-    // Its verdict (an `admit` message on tm_demo), never the BEEF; and its fact, which wakes t2's thread.
-    try std.testing.expectEqual(@as(usize, 1), got.published);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(x.t1.txid));
-    const woken = try inst.wokeOn(x.t1.txid);
-    try std.testing.expect(woken.len == 1 and woken[0].outcome == .begun);
-    st = try inst.load();
-    try std.testing.expect(!(try st.isPaused(x.t2.txid)) and try st.isApplied("tm_demo", x.t2.txid));
-    try std.testing.expectEqual(@as(usize, 0), (try pausedOnScan(&st, x.t1.txid)).len);
-}
-
-test "a fetched BEEF that lacks a parent itself (skein-overlay#1): paused, waiting on it; the chain resumes in order as each arrives" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-
-    // t2 fetched from A, lacking t1: waiting on t1.
-    _ = try inst.begin((try inst.routeFrom(try atomic(a, x.t2), try fromHost(a, "fetch pa"))).paused.event);
-    // t1 alone fetched from R: it lacks the funding transaction — paused, waiting on it.
-    const t1_only = try atomic(a, x.t1);
-    const r1 = try inst.routeFrom(t1_only, try fromHost(a, "fetch pr"));
-    try std.testing.expect(r1 == .paused);
-    _ = try inst.begin(r1.paused.event);
-    var st = try inst.load();
-    try std.testing.expect(try waitedOn(&st, x.f.txid) and try waitedOn(&st, x.t1.txid));
-
-    // The funding transaction (mined) fetched from A: waited on, no topic takes it — ingested; t1 resumed.
-    const fbeef = try beef.serialize(a, .{ .version = beef.V2, .atomic = x.f.txid, .bumps = x.f.bumps, .entries = try a.dupe(beef.Entry, &.{x.f.entry}) });
-    const rf = try inst.routeFrom(fbeef, try fromHost(a, "fetch pa"));
-    try std.testing.expect(rf == .admit);
-    _ = try inst.begin(rf.admit.event);
-    _ = try inst.ingest(fbeef);
-    _ = try inst.answer(x.f.txid, .{ .mined = .{} });
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(x.f.txid)); // taken by no topic
-    const wf = try inst.wokeOn(x.f.txid);
-    try std.testing.expectEqual(@as(usize, 1), wf.len);
-    const r1b = wf[0].outcome;
-    try std.testing.expect(r1b == .begun); // 0.25.0: in t1's own thread
-    st = try inst.load();
-    try std.testing.expect(!(try waitedOn(&st, x.f.txid)));
-    try std.testing.expect(try waitedOn(&st, x.t1.txid)); // t2's pause stands until t1 comes
-
-    // t1 admitted: t2 resumed, whole.
-    const g1 = inst.begun.stepped.?; // 0.28.0: admitted in the step that took it whole
-    try std.testing.expect(g1.admitted);
-    const w1 = try inst.wokeOn(x.t1.txid);
-    try std.testing.expect(w1.len == 1 and w1[0].outcome == .begun);
-    st = try inst.load();
-    try std.testing.expectEqual(@as(usize, 0), (try pausedOnScan(&st, x.t1.txid)).len);
-}
 
 // ---------------------------------------------------------------- 0.7.2 (shruggr/skein#112)
 
-/// A submission's source by message: from `sender` in box `overlay`, about the message `request`.
-fn byMessage(a: Allocator, sender: []const u8, request: []const u8) !Value {
-    return mapOf(a, &.{
-        .{ .key = "transport", .value = .{ .text = "mailbox" } },
-        .{ .key = "box", .value = .{ .text = "overlay" } },
-        .{ .key = "sender", .value = .{ .bytes = sender } },
-        .{ .key = "request", .value = .{ .cid = request } },
-    });
-}
 
 /// The submission message's args: `{beef, topics: ["tm_demo"]}`.
 fn submitArgs(a: Allocator, bytes: []const u8) !Value {
@@ -2777,41 +2154,8 @@ fn submitArgs(a: Allocator, bytes: []const u8) !Value {
     });
 }
 
-/// A POST /submit request as the front door hands it: X-Topics `tm_demo`, the BEEF, the request record.
-fn httpReq(a: Allocator, bytes: []const u8, name: []const u8) !Value {
-    return mapOf(a, &.{
-        .{ .key = "headers", .value = try mapOf(a, &.{.{ .key = "x-topics", .value = .{ .text = "tm_demo" } }}) },
-        .{ .key = "body", .value = .{ .bytes = bytes } },
-        .{ .key = "request", .value = .{ .cid = try a.dupe(u8, &cbor.cidOf(name)) } },
-    });
-}
 
-/// The answer's status and its JSON body.
-fn httpAnswer(a: Allocator, next: routes.HttpNext) !struct { status: u64, json: std.json.Value, v: Value } {
-    const v = switch (next) {
-        .answer => |x| x,
-        .admitted => |x| x.answer,
-        else => return error.NotAnAnswer,
-    };
-    return .{ .status = v.getUint("status").?, .json = try std.json.parseFromSliceLeaky(std.json.Value, a, v.getBytes("body").?, .{}), .v = v };
-}
 
-/// A spend of two outputs (`src0:vout0`, `src1:vout1`), each signed with `priv`.
-fn spend2(a: Allocator, src0: *const bsvz.transaction.Transaction, vout0: u32, src1: *const bsvz.transaction.Transaction, vout1: u32, outs: []const struct { u64, []const u8 }, priv: [32]u8) !Spent {
-    var b = bsvz.transaction.Builder.init(a);
-    try b.addInputFromTx(src0, vout0);
-    try b.addInputFromTx(src1, vout1);
-    for (outs) |o| try b.addOutput(.{ .satoshis = @intCast(o[0]), .locking_script = bsvz.script.Script.init(try a.dupe(u8, o[1])) });
-    var tx = try b.build();
-    const sp = bsvz.transaction.templates.p2pkh_spend;
-    const key = try bsvz.crypto.PrivateKey.fromBytes(priv);
-    for ([_]struct { *const bsvz.transaction.Transaction, u32 }{ .{ src0, vout0 }, .{ src1, vout1 } }, 0..) |s_, i| {
-        const prev = s_[0].outputs[s_[1]];
-        @constCast(tx.inputs)[i].unlocking_script = try sp.signAndBuildUnlockingScript(a, &tx, i, prev.locking_script, prev.satoshis, key, sp.default_scope);
-    }
-    const raw = try tx.serialize(a);
-    return .{ .tx = tx, .raw = raw, .txid = beef.txidOf(raw) };
-}
 
 /// fund, t1, t2 in one BEEF (the puller's shape: a block's transactions back to back).
 fn chainBeef(a: Allocator, x: Chain3) ![]const u8 {
@@ -2834,667 +2178,97 @@ test "a parent admitted at its intake (0.28.0: nothing in flight, skein-overlay#
     // t1 submitted: ingested and admitted in that step.
     const parent = try withFund(a, x.f, x.t1);
     try std.testing.expect((try inst.submitted(parent)).admitted);
-    try std.testing.expect(!(try inst.paused(x.t1.txid)));
+    try std.testing.expect(!(try inst.undecided(x.t1.txid)));
 
-    // t2 arrives with t1 in its BEEF: no pause — t1 is admitted, not an item again; t2 judged with
-    // t1's token live and admitted in its own intake step.
+    // t2 arrives with t1 in its BEEF: t1 is held (read as txid-only), not an item again; t2 judged
+    // with t1's token live and admitted in its own intake step.
     const two = try chainBeef(a, x);
-    const r = try inst.routeFrom(two, try fromGossip(a, peerId('A')));
-    try std.testing.expect(r == .admit);
-    try std.testing.expect(r.admit.event.get("earlier") == null);
-    try expectUints(&.{0}, r.admit.event.getArray("topics").?[0].get("previousCoins"));
-    const done = try inst.begin(r.admit.event);
+    const t = try inst.take(two);
+    const ev = try ms.store().getValue(a, t.submission.?);
+    try std.testing.expect(ev.get("earlier") == null);
+    try expectUints(&.{0}, ev.getArray("topics").?[0].get("previousCoins"));
+    const done = t.stepped;
     try std.testing.expect(done.admitted);
     try std.testing.expectEqualSlices(u32, &.{0}, done.applied[0].coins_to_retain);
     try std.testing.expect(try inst.applied(x.t2.txid));
-    try std.testing.expect(!inst.wire_.restedOnChainTx());
     // A copy of t1 alone: judged before.
-    try std.testing.expect((try inst.route(parent)) == .unchanged);
+    try std.testing.expect((try inst.judgeOf(parent)).unchanged);
 }
 
-test "a parent held and a parent missing (0.28.0): waits on the missing one only; when it comes, the child is taken whole" {
+
+
+
+
+
+
+
+
+
+
+
+test "the manifest (skein next, SPEC 3 and 7): the two content-proven request rows with their checks and recheck, the commands with role root, the reads with role anyone; no row of the old forms" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const k = try keys(0x42);
-    const f = try fund(a, 0x55, 2, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
-    const t1 = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
-    const u = try spend(a, &f.tx, 1, &.{.{ 9_500, &k.p2pkh }}, k.priv); // not submitted yet: missing
-    const child = try spend2(a, &t1.tx, 0, &u.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-
-    try std.testing.expect((try inst.submitted(try withFund(a, f, t1))).admitted);
-    const r = try inst.routeFrom(try atomic(a, child), try fromGossip(a, peerId('A')));
-    try std.testing.expect(r == .paused);
-    try std.testing.expectEqual(@as(usize, 1), r.paused.waiting.len);
-    try std.testing.expectEqualSlices(u8, &u.txid, &r.paused.waiting[0]);
-    try std.testing.expect(r.paused.event.get("held") == null);
-    const rests0 = inst.wire_.rests.items.len;
-    _ = try inst.begin(r.paused.event);
-    var st = try inst.load();
-    try std.testing.expect(try waitedOn(&st, u.txid));
-    try std.testing.expect(!(try waitedOn(&st, t1.txid)));
-    try std.testing.expectEqual(rests0 + 1, inst.wire_.rests.items.len); // u's verdict only
-
-    // u arrives (no topic takes it: its verdict `rejected` at intake) — the child woken, taken whole.
-    _ = try inst.submitted(try withFund(a, f, u));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(u.txid));
-    const woken = try inst.wokeOn(u.txid);
-    try std.testing.expectEqual(@as(usize, 1), woken.len);
-    try std.testing.expect(woken[0].outcome == .begun);
-    try std.testing.expect(try inst.applied(child.txid));
-    try std.testing.expect(!inst.wire_.restedOnChainTx());
-}
-
-test "POST /submit is BRC-22 and synchronous (0.9.1, shruggr/skein#112; 0.28.0: admitted in its own call and answered at admission): the STEAK at once, no wait, no thread; a resubmission judged before answered from the state, nothing run again; a failed ingest 400; called again after a rejection 400; undecided 503 with Retry-After; no topic 200 with the empty STEAK" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const parent = try withFund(a, x.f, x.t1);
-
-    // Not a submission, or not a BEEF: 400 at once.
-    const no_topics = try mapOf(a, &.{.{ .key = "body", .value = .{ .bytes = parent } }});
-    try std.testing.expectEqual(@as(u64, 400), (try routes.httpRequest(a, no_topics)).refused.getUint("status").?);
-    const junk = try inst.http(try httpReq(a, "junk", "r0"), false);
-    try std.testing.expectEqual(@as(u64, 400), (try httpAnswer(a, junk)).status);
-
-    // Whole: ingested and admitted in this call; the STEAK at once — no wait message, nothing
-    // launched, no thread resting on its `chain/tx`; its subscription made.
-    const sent0 = inst.wire_.sent.items.len;
-    const first = try inst.http(try httpReq(a, parent, "r1"), false);
-    try std.testing.expect(first == .admitted);
-    try std.testing.expect(first.admitted.done.?.admitted);
-    const ans = try httpAnswer(a, first);
-    try std.testing.expectEqual(@as(u64, 200), ans.status);
-    const steak = ans.json.object.get("tm_demo").?.object;
-    try std.testing.expectEqual(@as(usize, 1), steak.get("outputsToAdmit").?.array.items.len);
-    try std.testing.expectEqual(@as(i64, 0), steak.get("outputsToAdmit").?.array.items[0].integer);
-    try std.testing.expectEqual(sent0, inst.wire_.sent.items.len);
-    try std.testing.expect(!inst.wire_.restedOnChainTx());
-    try std.testing.expect(inst.wire_.subscribed(try submit.chainTxName(a, x.t1.txid)));
-    var chf = try inst.chain();
-    try std.testing.expect((try chf.broadcastRecord(x.t1.txid)) != null);
-    const judged = inst.count("identify");
-    // A resubmission: answered from the state with the first submission's STEAK, nothing re-run.
-    const again = try httpAnswer(a, try inst.http(try httpReq(a, parent, "r3"), false));
-    try std.testing.expectEqual(@as(u64, 200), again.status);
-    try std.testing.expectEqual(@as(usize, 1), again.json.object.get("tm_demo").?.object.get("outputsToAdmit").?.array.items.len);
-    try std.testing.expectEqual(judged, inst.count("identify"));
-
-    // The chain app's ingest call fails: 400 at once, nothing admitted.
-    const child = try spend(a, &x.t1.tx, 0, &.{.{ 1, &x.k.token }}, x.k.priv);
-    const child_beef = try atomic(a, child);
-    inst.wire_.refuse = "ingest: the chain app could not take it";
-    const failed = try httpAnswer(a, try inst.http(try httpReq(a, child_beef, "r4"), false));
-    try std.testing.expectEqual(@as(u64, 400), failed.status);
-    try std.testing.expect(!(try inst.applied(child.txid)));
-    // Called again (a request's wait answered) with nothing decided and nothing paused: 503.
-    const undecided = try httpAnswer(a, try inst.http(try httpReq(a, child_beef, "r4"), true));
-    try std.testing.expectEqual(@as(u64, 503), undecided.status);
-    try std.testing.expectEqualStrings("30", undecided.v.get("headers").?.getText("retry-after").?);
-
-    // Admitted, then rejected by the chain app: called again, 400.
-    try std.testing.expectEqual(@as(u64, 200), (try httpAnswer(a, try inst.http(try httpReq(a, child_beef, "r5"), false))).status);
-    _ = try inst.chainStatus(child.txid, "REJECTED", null);
-    _ = try inst.answer(child.txid, .{ .rejected = "REJECTED" });
-    const rejected = try httpAnswer(a, try inst.http(try httpReq(a, child_beef, "r5"), true));
-    try std.testing.expectEqual(@as(u64, 400), rejected.status);
-
-    // Valid, taken by no topic (a plain payment): 200 with the empty STEAK (BRC-22).
-    const pay = try spend(a, &x.t1.tx, 1, &.{.{ 500, &x.k.p2pkh }}, x.k.priv);
-    const none = try httpAnswer(a, try inst.http(try httpReq(a, try atomic(a, pay), "r6"), false));
-    try std.testing.expectEqual(@as(u64, 200), none.status);
-    try std.testing.expectEqual(@as(usize, 0), none.json.object.get("tm_demo").?.object.get("outputsToAdmit").?.array.items.len);
-}
-
-test "POST /submit whose subject no topic takes, only a transaction before it (0.9.1; 0.28.0: begun in its own call): 200 with the empty STEAK at once; t1 before it admitted, every item ingested" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const pay = try spend(a, &x.t1.tx, 1, &.{.{ 500, &x.k.p2pkh }}, x.k.priv);
-    const both = try beef.serialize(a, .{ .version = beef.V2, .bumps = x.f.bumps, .entries = try a.dupe(beef.Entry, &.{
-        x.f.entry,
-        .{ .txid = x.t1.txid, .format = .raw, .raw = x.t1.raw, .tx = x.t1.tx },
-        .{ .txid = pay.txid, .format = .raw, .raw = pay.raw, .tx = pay.tx },
-    }) });
-    const calls0 = inst.wire_.ingested.items.len;
-    const next = try inst.http(try httpReq(a, both, "r1"), false);
-    try std.testing.expect(next == .admitted);
-    const ans = try httpAnswer(a, next);
-    try std.testing.expectEqual(@as(u64, 200), ans.status);
-    try std.testing.expectEqual(@as(usize, 0), ans.json.object.get("tm_demo").?.object.get("outputsToAdmit").?.array.items.len);
-    try std.testing.expect(ans.v.get("admit") == null);
-    // 0.25.0 (D6): fund and t1 before it, and the subject itself, are items (fund and the subject
-    // taken by no topic, not held: ingested all the same) — in this call.
-    try std.testing.expectEqual(calls0 + 3, inst.wire_.ingested.items.len);
-    try std.testing.expect(try inst.applied(x.t1.txid));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(pay.txid));
-}
-
-test "POST /submit on a paused submission (0.9.1): the pause recorded by its thread, the request waits for it (`wait`), several waiters; paused again they wait on; the parent comes, the child taken whole and admitted in that step (0.28.0), its waiters answered there, each answers the STEAK" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const child = try atomic(a, x.t2);
-
-    // t2 lacks t1: no 400 — the paused event's thread launched (it records the pause; nothing is asked of anyone).
-    const first = try inst.http(try httpReq(a, child, "r1"), false);
-    try std.testing.expect(first == .launch);
-    try std.testing.expect(first.launch.get("waiting") != null);
-    _ = try inst.begin(first.launch);
-    try std.testing.expect(inst.begun.paused);
-    {
-        var ws_ = try inst.load();
-        try std.testing.expect(try waitedOn(&ws_, x.t1.txid));
-    }
-    // That thread resting, the request waits for the pause to end; so does a second request.
-    const r1 = try inst.http(try httpReq(a, child, "r1"), true);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &r1.wait);
-    const r2 = try inst.http(try httpReq(a, child, "r2"), false);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &r2.wait);
-    // Their `wait` messages: each joins the pause's waiters (once).
-    const w1 = try a.dupe(u8, &cbor.cidOf("wait 1"));
-    const w2 = try a.dupe(u8, &cbor.cidOf("wait 2"));
-    try std.testing.expectEqualStrings("waiting", @tagName(try inst.waitOn(x.t2.txid, w1)));
-    try std.testing.expectEqualStrings("waiting", @tagName(try inst.waitOn(x.t2.txid, w2)));
-    try std.testing.expectEqualStrings("waiting", @tagName(try inst.waitOn(x.t2.txid, w2)));
-    var st = try inst.load();
-    try std.testing.expectEqual(@as(usize, 2), (try submit.wakesOf(a, (try st.pendingRecord(x.t2.txid)).?)).len);
-    try std.testing.expect(try st.isPaused(x.t2.txid));
-    const waits = submit.waitBody;
-    try std.testing.expectEqualStrings("wait", (try waits(a, x.t2.txid)).getText("fn").?);
-
-    // Routed again while t1 is still missing: paused again, the waiters kept, none answered.
-    const sent0 = inst.wire_.sent.items.len;
-    try std.testing.expect((try inst.resumed(x.t2.txid)) == .paused);
-    st = try inst.load();
-    try std.testing.expectEqual(@as(usize, 2), (try submit.wakesOf(a, (try st.pendingRecord(x.t2.txid)).?)).len);
-    try std.testing.expectEqual(sent0, inst.wire_.sent.items.len);
-
-    // t1 comes: its verdict wakes the paused thread; t2 routed whole and admitted in that step
-    // (0.28.0), the pause over — its waiters answered there.
-    const parent = try withFund(a, x.f, x.t1);
-    try std.testing.expect((try inst.begin((try inst.route(parent)).admit.event)).admitted);
-    const before = inst.wire_.sent.items.len;
-    const wk = try inst.wokeOn(x.t1.txid);
-    try std.testing.expectEqual(@as(usize, 1), wk.len);
-    const res = wk[0].outcome;
-    try std.testing.expect(res == .begun);
-    try std.testing.expect(try inst.applied(x.t2.txid));
-    st = try inst.load();
-    try std.testing.expect(!(try st.isPaused(x.t2.txid)));
-    var woken: usize = 0;
-    for (inst.wire_.sent.items[before..]) |m| {
-        if (!std.mem.eql(u8, m.body.getText("fn") orelse "", "wait")) continue;
-        try std.testing.expectEqualStrings("overlay", m.box);
-        const to = m.body.getCid("replyTo").?;
-        try std.testing.expect(std.mem.eql(u8, to, w1) or std.mem.eql(u8, to, w2));
-        try std.testing.expectEqualStrings(&hdr.toHex(x.t2.txid), m.body.get("result").?.getText("txid").?);
-        woken += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 2), woken);
-    for ([_][]const u8{ "r1", "r2" }) |r| {
-        const ans = try httpAnswer(a, try inst.http(try httpReq(a, child, r), true));
-        try std.testing.expectEqual(@as(u64, 200), ans.status);
-        try std.testing.expectEqual(@as(usize, 1), ans.json.object.get("tm_demo").?.object.get("outputsToAdmit").?.array.items.len);
-    }
-    // A `wait` once the pause is over is answered at once.
-    const late = try a.dupe(u8, &cbor.cidOf("wait 3"));
-    try std.testing.expectEqualStrings("answered", @tagName(try inst.waitOn(x.t2.txid, late)));
-    try std.testing.expectEqualSlices(u8, late, inst.wire_.last().body.getCid("replyTo").?);
-}
-
-test "a submission by message is unchanged by the synchronous route (0.9.1): `<app>/submit` routes it, answered by messages; 0.7.3–0.9.0's POST /submit `submission` event (a log written then) is still stepped as one" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const child = try atomic(a, x.t2);
-    const request = try a.dupe(u8, &cbor.cidOf("the request"));
-    const ev = try mapOf(a, &.{
-        .{ .key = "kind", .value = .{ .text = "submission" } },
-        .{ .key = "body", .value = try mapOf(a, &.{
-            .{ .key = "fn", .value = .{ .text = "submit" } },
-            .{ .key = "args", .value = try submitArgs(a, child) },
-        }) },
-        .{ .key = "request", .value = .{ .cid = request } },
-        .{ .key = "transport", .value = .{ .text = "http" } },
-    });
-    const m = try submit.submissionOf(a, ev, "overlay/submit");
-    try std.testing.expectEqualStrings("overlay/submit", m.source.getText("box").?);
-    try std.testing.expectEqualSlices(u8, request, m.source.getCid("request").?);
-    // t2 lacks t1 — paused, no 400; one wait; a pause is internal.
-    const r = try inst.received(m.body.get("args").?, m.source);
-    try std.testing.expect(r == .paused);
-    {
-        var ws_ = try inst.load();
-        try std.testing.expect(try waitedOn(&ws_, x.t1.txid));
-    }
-    try std.testing.expectEqual(@as(usize, 0), inst.wire_.answers.items.len);
-    // t1 comes: its verdict wakes the message's thread; t2 routed again and launched.
-    const parent = try withFund(a, x.f, x.t1);
-    _ = try inst.begin((try inst.route(parent)).admit.event);
-    const wk = try inst.wokeOn(x.t1.txid);
-    try std.testing.expect(wk.len == 1 and wk[0].outcome == .begun); // 0.25.0: in the message's own thread
-    {
-        var ws_ = try inst.load();
-        try std.testing.expect(!(try waitedOn(&ws_, x.t1.txid)));
-    }
-}
-
-test "answers to the submitter's box (shruggr/skein#112): admitted with status pending and the STEAK; a proof; a reorg's proof; rejected; a dupe; a refusal; bad args" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const alice: [33]u8 = .{0x03} ++ .{0xa1} ** 32;
-    const m1 = try a.dupe(u8, &cbor.cidOf("message 1"));
-    const src1 = try byMessage(a, &alice, m1);
-
-    // ------------------------------------------------ t1 by message: launched; accepted → admitted, pending, its STEAK
-    const parent = try withFund(a, x.f, x.t1);
-    const r = try inst.received(try submitArgs(a, parent), src1);
-    try std.testing.expect(r == .begun); // 0.28.0: admitted in the message step
-    try std.testing.expectEqualSlices(u8, &alice, (try begunEvent(&inst, r.begun)).get("source").?.getBytes("sender").?);
-    const got = r.begun.stepped.?;
-    try std.testing.expect(got.admitted);
-    try std.testing.expectEqual(@as(usize, 1), inst.wire_.answers.items.len);
-    const ans = inst.wire_.answers.items[0];
-    try std.testing.expectEqualSlices(u8, &alice, ans.to);
-    try std.testing.expectEqualStrings("overlay", ans.box);
-    try std.testing.expectEqualStrings("submit", ans.body.getText("fn").?);
-    try std.testing.expectEqualSlices(u8, m1, ans.body.getCid("request").?);
-    try std.testing.expectEqualSlices(u8, m1, ans.body.getCid("replyTo").?);
-    const adm = ans.body.get("result").?;
-    try std.testing.expectEqualStrings("admitted", adm.getText("state").?);
-    try std.testing.expectEqualStrings("pending", adm.getText("status").?);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), adm.getText("txid").?);
-    try expectUints(&.{0}, adm.get("steak").?.get("tm_demo").?.get("outputsToAdmit"));
-
-    // No watch message; no thread rests on t1's fact (0.28.0: the app's subscription).
-    try std.testing.expectEqual(@as(usize, 0), inst.wire_.sentFn("watch"));
-    try std.testing.expect(!inst.wire_.restedOnChainTx());
-
-    // ------------------------------------------------ a proof: relayed, with its block from the chain state
-    const h2 = mine(hdr.hash(&x.f.h1), x.t1.txid, 1_700_001_200);
-    try inst.headers(&.{&h2});
-    _ = try inst.chainStatus(x.t1.txid, "MINED", try soloPath(a, 2, x.t1.txid));
-    const p1 = try mapOf(a, &.{.{ .key = "height", .value = .{ .uint = 2 } }});
-    _ = try inst.watched(x.t1.txid, .{ .mined = .{ .result = p1 } });
-    var pr = inst.wire_.lastAnswer();
-    try std.testing.expectEqualStrings("proven", pr.getText("state").?);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), pr.getText("txid").?);
-    try std.testing.expectEqualSlices(u8, &c.store.hashCid(.block, hdr.hash(&h2)), pr.getCid("block").?);
-    try std.testing.expectEqual(@as(u64, 2), pr.getUint("height").?);
-    // The same proof heard again (another ingest of it): not relayed again.
-    const n_answers = inst.wire_.answers.items.len;
-    _ = try inst.watched(x.t1.txid, .{ .mined = .{ .result = p1 } });
-    try std.testing.expectEqual(n_answers, inst.wire_.answers.items.len);
-
-    // ------------------------------------------------ a reorg: reorged (nothing relayed), then another proof, a different block — relayed too
-    const h2x = mine(hdr.hash(&x.f.h1), .{0x5b} ** 32, 1_700_001_250);
-    const h3x = mine(hdr.hash(&h2x), x.t1.txid, 1_700_001_850);
-    try inst.headers(&.{ &h2x, &h3x });
-    _ = try inst.watched(x.t1.txid, .seen);
-    try std.testing.expectEqual(n_answers, inst.wire_.answers.items.len);
-    _ = try inst.chainStatus(x.t1.txid, "MINED", try soloPath(a, 3, x.t1.txid));
-    _ = try inst.watched(x.t1.txid, .{ .mined = .{ .result = try mapOf(a, &.{.{ .key = "height", .value = .{ .uint = 3 } }}) } });
-    pr = inst.wire_.lastAnswer();
-    try std.testing.expectEqualStrings("proven", pr.getText("state").?);
-    try std.testing.expectEqualSlices(u8, &c.store.hashCid(.block, hdr.hash(&h3x)), pr.getCid("block").?);
-    try std.testing.expectEqual(@as(u64, 3), pr.getUint("height").?);
-    try std.testing.expectEqual(n_answers + 1, inst.wire_.answers.items.len);
-
-    // ------------------------------------------------ the same t1 again: judged before — admitted, from the state
-    const m2 = try a.dupe(u8, &cbor.cidOf("message 2"));
-    try std.testing.expect((try inst.received(try submitArgs(a, parent), try byMessage(a, &alice, m2))) == .dropped);
-    // (t1 is proven now: admitted, status proven, then its proof.)
-    const dup = inst.wire_.answers.items[inst.wire_.answers.items.len - 2].body.get("result").?;
-    try std.testing.expectEqualStrings("admitted", dup.getText("state").?);
-    try std.testing.expectEqualStrings("proven", dup.getText("status").?);
-    try expectUints(&.{0}, dup.get("steak").?.get("tm_demo").?.get("outputsToAdmit"));
-
-    // ------------------------------------------------ t2 by message, rejected by the chain app: rejected, with the reason
-    const m3 = try a.dupe(u8, &cbor.cidOf("message 3"));
-    const r2 = try inst.received(try submitArgs(a, try atomic(a, x.t2)), try byMessage(a, &alice, m3));
-    try std.testing.expect(r2 == .begun); // 0.28.0: admitted in the message step (answered admitted)
-    try std.testing.expectEqualStrings("admitted", inst.wire_.lastAnswer().getText("state").?);
-    _ = try inst.chainStatus(x.t2.txid, "REJECTED", null);
-    _ = try inst.answer(x.t2.txid, .{ .rejected = "REJECTED" });
-    const rej = inst.wire_.answers.items[inst.wire_.answers.items.len - 1];
-    try std.testing.expectEqualSlices(u8, m3, rej.body.getCid("request").?);
-    try std.testing.expectEqualStrings("rejected", rej.body.get("result").?.getText("state").?);
-    try std.testing.expectEqualStrings("REJECTED", rej.body.get("result").?.getText("reason").?);
-    try std.testing.expectEqualStrings(&hdr.toHex(x.t2.txid), rej.body.get("result").?.getText("txid").?);
-
-    // ------------------------------------------------ a BEEF that does not decode: rejected at once; not that shape: bad-args
-    const m4 = try a.dupe(u8, &cbor.cidOf("message 4"));
-    _ = try inst.received(try submitArgs(a, "not a beef"), try byMessage(a, &alice, m4));
-    const ref = inst.wire_.lastAnswer();
-    try std.testing.expectEqualStrings("rejected", ref.getText("state").?);
-    try std.testing.expect(ref.get("txid") == null);
-    _ = try inst.received(try mapOf(a, &.{}), try byMessage(a, &alice, m4));
-    try std.testing.expectEqualStrings("bad-args", inst.wire_.lastAnswer().getText("code").?);
-
-    // A submission with no sender (an open HTTP route) is answered nowhere: the log only.
-    const before = inst.wire_.answers.items.len;
-    const anon = try mapOf(a, &.{ .{ .key = "transport", .value = .{ .text = "http" } }, .{ .key = "box", .value = .{ .text = "overlay" } }, .{ .key = "request", .value = .{ .cid = m4 } } });
-    _ = try inst.received(try submitArgs(a, "not a beef"), anon);
-    try std.testing.expectEqual(before, inst.wire_.answers.items.len);
-}
-
-test "a submission by message is answered once (0.7.4): one `admitted`; the step's wake at its thread's end answers nothing" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const alice: [33]u8 = .{0x03} ++ .{0xa1} ** 32;
-    const m1 = try a.dupe(u8, &cbor.cidOf("message 1"));
-    const src1 = try byMessage(a, &alice, m1);
-    const parent = try withFund(a, x.f, x.t1);
-    const args = try submitArgs(a, parent);
-
-    // The message step: the submission's thread launched, nobody answered yet.
-    const r = try inst.received(args, src1);
-    try std.testing.expect(r == .begun); // 0.28.0: admitted in the message step
-    // The thread: begun, ingested, accepted → admitted, answered once.
-    try std.testing.expect(r.begun.stepped.?.admitted);
-    // The message step again, woken at that thread's end (`resolved`): nothing routed, nothing answered.
-    const first = inst.in;
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, first.map);
-    try es.append(a, .{ .key = "resolved", .value = .{ .array = try a.dupe(Value, &.{try mapOf(a, &.{
-        .{ .key = "thread", .value = .{ .cid = try a.dupe(u8, &cbor.cidOf("the submission's thread")) } },
-        .{ .key = "state", .value = .{ .text = "finished" } },
-    })}) } });
-    inst.in = .{ .map = es.items };
-    try std.testing.expect((try inst.received(args, src1)) == .woke);
-    inst.in = first;
-
-    var admitted: usize = 0;
-    for (inst.wire_.answers.items) |ans| {
-        if (ans.body.get("result")) |res| {
-            if (std.mem.eql(u8, res.getText("state") orelse "", "admitted")) admitted += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 1), admitted);
-    try std.testing.expectEqual(@as(usize, 1), inst.wire_.answers.items.len);
-}
-
-test "one box per function class (skein #128, 0.7.5, 0.7.7): register only in `<app>/register`, refused in `<app>` and `<app>/submit`; submit in any box, `<app>/submit` too" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const me: [33]u8 = .{0x02} ++ .{0x01} ** 32;
-    const other: [33]u8 = .{0x02} ++ .{0x02} ** 32;
-    // Accepted in `<app>/register` (0.7.7; was `<app>/overlay`), from whoever its row admits.
-    const owner_box = try mapOf(a, &.{ .{ .key = "box", .value = .{ .text = "amm/register" } }, .{ .key = "sender", .value = .{ .bytes = &other } } });
-    try std.testing.expect(topics_mod.mayRegister(owner_box, "amm"));
-    // Refused in the app's own box, even from the instance itself, and in `<app>/submit`.
-    for ([_][]const u8{ "amm", "amm/submit", "amm/overlay", "amm/registerx", "ammx/register", "register" }) |box| {
-        for ([_][]const u8{ &me, &other }) |sender| {
-            const args = try mapOf(a, &.{ .{ .key = "box", .value = .{ .text = box } }, .{ .key = "sender", .value = .{ .bytes = sender } } });
-            try std.testing.expect(!topics_mod.mayRegister(args, "amm"));
-        }
-    }
-    // An app named `overlay` (why 0.7.7 renamed the box): `overlay/register` accepted, its own box `overlay` refused.
-    try std.testing.expect(topics_mod.mayRegister(try mapOf(a, &.{.{ .key = "box", .value = .{ .text = "overlay/register" } }}), "overlay"));
-    try std.testing.expect(!topics_mod.mayRegister(try mapOf(a, &.{.{ .key = "box", .value = .{ .text = "overlay" } }}), "overlay"));
-    // No box: the app's own, refused.
-    try std.testing.expect(!topics_mod.mayRegister(try mapOf(a, &.{}), "amm"));
-    const why = try topics_mod.notHere(a, "register", try mapOf(a, &.{.{ .key = "box", .value = .{ .text = "amm/submit" } }}), "amm");
-    try std.testing.expectEqualStrings("register: not taken in box amm/submit; send it in amm/register", why);
-    // The manifest's routes (shruggr/skein#143): registrations in `register`, the handler
-    // overlay.register gated by root (with the switches); submissions in `submit` (0.7.6), anyone
-    // whose BEEF validates (kernel.beef); no route of its own on the app's box (the derived ones).
-    const reg = (try manifestRoute(a, "mailbox", "register")).?;
-    try std.testing.expectEqualStrings("overlay.register", reg.get("handler").?.string);
-    try std.testing.expect(reg.get("filters") == null);
-    const sub = (try manifestRoute(a, "mailbox", "submit")).?;
+    // The two BEEF rows: role anyone, content-proven, the body just the BEEF.
+    const sub = (try manifestRow(a, "/overlay/submit")).?;
+    try std.testing.expectEqualStrings("request", sub.get("kind").?.string);
+    try std.testing.expectEqualStrings("anyone", sub.get("role").?.string);
+    try expectStrings(sub.get("checks").?, &.{ "chain.beef", "overlay.admits" });
+    try std.testing.expectEqualStrings("chain.unspent", sub.get("recheck").?.string);
     try std.testing.expectEqualStrings("overlay.submit", sub.get("handler").?.string);
-    try expectFilters(sub, &.{"kernel.beef"});
-    try std.testing.expect((try manifestRoute(a, "mailbox", "")) == null);
-    const mj = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
-    const gated = mj.object.get("roles").?.object.get("root").?.array.items;
-    // The lookup registrations (0.11.0) listed beside register: the same route, the same gate; no
-    // `market` / `validator` (0.12.0: always both, no switch).
-    try std.testing.expectEqual(@as(usize, 3), gated.len);
-    for ([_][]const u8{ "register", "registerLookup", "deregisterLookup" }, gated) |w, g| try std.testing.expectEqualStrings(w, g.string);
-    try std.testing.expect(mj.object.get("dispatch") == null and mj.object.get("reads") == null);
-
-    // Submit accepted in `<app>/submit`: launched, the submitter answered in that box.
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const alice: [33]u8 = .{0x03} ++ .{0xa1} ** 32;
-    const m1 = try a.dupe(u8, &cbor.cidOf("message in submit"));
-    const src = try mapOf(a, &.{
-        .{ .key = "transport", .value = .{ .text = "mailbox" } },
-        .{ .key = "box", .value = .{ .text = "overlay/submit" } },
-        .{ .key = "sender", .value = .{ .bytes = &alice } },
-        .{ .key = "request", .value = .{ .cid = m1 } },
-    });
-    const parent = try withFund(a, x.f, x.t1);
-    const r = try inst.received(try submitArgs(a, parent), src);
-    try std.testing.expect(r == .begun); // 0.28.0: admitted in the message step
-    try std.testing.expect(r.begun.stepped.?.admitted);
-    const ans = inst.wire_.answers.items[0];
-    try std.testing.expectEqualStrings("overlay/submit", ans.box);
-    try std.testing.expectEqualStrings("admitted", ans.body.get("result").?.getText("state").?);
-}
-
-test "one box per function class (skein #128, 0.7.6): a message submission comes in `<app>/submit`; the step there launches, the sender answered in that box" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try chain3(a, &inst);
-    const parent = try withFund(a, x.f, x.t1);
-    const bob: [33]u8 = .{0x03} ++ .{0xb0} ** 32;
-    // An app whose own box is another program's (skein-amm): the HTTP submission still lands in `amm/submit`.
-    const request = try a.dupe(u8, &cbor.cidOf("an http submission"));
-    const req = try mapOf(a, &.{
-        .{ .key = "headers", .value = try mapOf(a, &.{.{ .key = "x-topics", .value = .{ .text = "tm_demo" } }}) },
-        .{ .key = "body", .value = .{ .bytes = parent } },
-        .{ .key = "request", .value = .{ .cid = request } },
-        .{ .key = "caller", .value = .{ .bytes = &bob } },
-    });
-    try std.testing.expectEqualStrings("amm/submit", try routes.submitBox(a, "amm"));
-    _ = req;
-    // A submission by message from bob in `amm/submit` (the source a message step builds).
-    const m = .{ .body = try mapOf(a, &.{ .{ .key = "fn", .value = .{ .text = "submit" } }, .{ .key = "args", .value = try submitArgs(a, parent) } }), .source = try mapOf(a, &.{
-        .{ .key = "transport", .value = .{ .text = "mailbox" } },
-        .{ .key = "box", .value = .{ .text = "amm/submit" } },
-        .{ .key = "sender", .value = .{ .bytes = &bob } },
-        .{ .key = "request", .value = .{ .cid = request } },
-    }) };
-    try std.testing.expectEqualStrings("amm/submit", m.source.getText("box").?);
-    const r = try inst.received(m.body.get("args").?, m.source);
-    try std.testing.expect(r == .begun); // 0.28.0: admitted in the message step
-    try std.testing.expect(r.begun.stepped.?.admitted);
-    const ans = inst.wire_.answers.items[0];
-    try std.testing.expectEqualSlices(u8, &bob, ans.to);
-    try std.testing.expectEqualStrings("amm/submit", ans.box);
-    try std.testing.expectEqualStrings("admitted", ans.body.get("result").?.getText("state").?);
-    try std.testing.expectEqualSlices(u8, request, ans.body.getCid("request").?);
-}
-
-test "seeding a registered topic (0.25.0, D7): the seed is the deploy's BEEF, submitted as an ordinary submission — a message into <app>/submit; refused when not a BEEF" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const programs = inst.in.get("programs").?;
-    const x = try chain3(a, &inst);
-    const both = try beef.serialize(a, .{ .version = beef.V2, .bumps = x.f.bumps, .entries = try a.dupe(beef.Entry, &.{
-        x.f.entry,
-        .{ .txid = x.t1.txid, .format = .raw, .raw = x.t1.raw, .tx = x.t1.tx },
-    }) });
-    const reg = (try topics_mod.register(a, &.{}, try mapOf(a, &.{
-        .{ .key = "topic", .value = .{ .text = "tm_seed" } },
-        .{ .key = "program", .value = .{ .text = "topic-demo" } },
-        .{ .key = "seed", .value = .{ .bytes = both } },
-    }), programs, "overlay")).done;
-    try std.testing.expectEqualSlices(u8, both, reg.seed.?.bytes);
-    // A seed that is not a BEEF (0.24.0's txid list): refused, nothing written.
-    try std.testing.expect(try topics_mod.register(a, &.{}, try mapOf(a, &.{
-        .{ .key = "topic", .value = .{ .text = "tm_seed" } },
-        .{ .key = "program", .value = .{ .text = "topic-demo" } },
-        .{ .key = "seed", .value = .{ .array = try a.dupe(Value, &.{.{ .text = try a.dupe(u8, &hdr.toHex(x.t1.txid)) }}) } },
-    }), programs, "overlay") == .refused);
-    // No seed: none.
-    try std.testing.expect((try topics_mod.register(a, &.{}, try mapOf(a, &.{
-        .{ .key = "topic", .value = .{ .text = "tm_seed" } },
-        .{ .key = "program", .value = .{ .text = "topic-demo" } },
-    }), programs, "overlay")).done.seed == null);
-}
-
-test "register by call with seed (0.25.0, D7, case e): the deploy's BEEF submitted — the submission's thread admits it on the chain app's fact; a later `mined` places it; the answer {topic, active}" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const s = ms.store();
-    var hm = HeadMap{};
-    const app = try callApp(a, s, &hm, &inst);
-    var f = FakeFx{ .inst = &inst, .hm = &hm };
-
-    // The deploy: t1 (mints a token) over a mined funding, never held by the chain app before.
-    const x = try chain3(a, &inst);
-    const deploy = try beef.serialize(a, .{ .version = beef.V2, .atomic = x.t1.txid, .bumps = x.f.bumps, .entries = try a.dupe(beef.Entry, &.{
-        x.f.entry,
-        .{ .txid = x.t1.txid, .format = .raw, .raw = x.t1.raw, .tx = x.t1.tx },
-    }) });
-    const identifies = inst.count("identify");
-    const ans = try byCall(a, &f, "register", try mapOf(a, &.{
-        .{ .key = "topic", .value = .{ .text = "tm_seed" } },
-        .{ .key = "program", .value = .{ .text = "topic-demo" } },
-        .{ .key = "seed", .value = .{ .bytes = deploy } },
-    }), app.thread);
-    const result = ans.get("result").?;
-    try std.testing.expect(result.get("active").?.boolean);
-    try std.testing.expectEqual(@as(usize, 2), result.map.len); // {topic, active}: no seeded / missing / untaken
-    // Nothing judged in the registration: the seed is a message into overlay/submit.
-    try std.testing.expectEqual(identifies, inst.count("identify"));
-    const m = inst.wire_.last();
-    try std.testing.expectEqualStrings("overlay/submit", m.box);
-    try std.testing.expectEqualStrings("submit", m.body.getText("fn").?);
-    const margs = m.body.get("args").?;
-    try std.testing.expectEqualStrings("tm_seed", margs.getArray("topics").?[0].text);
-
-    // That message stepped as any submission (the instance itself its sender): its thread launched.
-    var list = try topics_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/topics").?));
-    inst.in = try config.withTopics(a, inst.in, list);
-    _ = &list;
-    const source = try mapOf(a, &.{
-        .{ .key = "transport", .value = .{ .text = "mailbox" } },
-        .{ .key = "box", .value = .{ .text = "overlay/submit" } },
-        .{ .key = "request", .value = .{ .cid = m.cid } },
-    });
-    const r = try inst.received(margs, source);
-    try std.testing.expect(r == .begun); // 0.28.0: admitted in the message step
-    // 0.26.0: the chain app's `ingest` called in the thread's first step.
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &inst.wire_.ingested.items[inst.wire_.ingested.items.len - 1]);
-    const done = inst.begun.stepped.?; // 0.28.0: admitted at intake
-    try std.testing.expect(done.admitted);
-    var st = try inst.load();
-    try std.testing.expect(try st.isApplied("tm_seed", x.t1.txid));
-    try std.testing.expect(!(try st.isPaused(x.t1.txid)));
-    // Later mined at 2: placed (the topic's mined list at 2 names it).
-    const h2 = mine(hdr.hash(&x.f.h1), x.t1.txid, 1_700_001_200);
-    try inst.headers(&.{&h2});
-    _ = try inst.chainStatus(x.t1.txid, "MINED", try soloPath(a, 2, x.t1.txid));
-    _ = try inst.answer(x.t1.txid, .{ .mined = .{} });
-    st = try inst.load();
-    const at2 = try st.minedAt("tm_seed", 2);
-    try std.testing.expectEqual(@as(usize, 1), at2.len);
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &at2[0]);
-}
-
-test "the listings and documentation are read routes (shruggr/skein#143, 0.10.0): an http route with no handler, its filter the engine's function" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
-    const want = [_][2][]const u8{
-        .{ "/listTopicManagers", "listTopicManagers" },
-        .{ "/listLookupServiceProviders", "listLookupServiceProviders" },
-        .{ "/getDocumentationForTopicManager", "topicDocumentation" },
-        .{ "/getDocumentationForLookupServiceProvider", "lookupDocumentation" },
-        .{ "/holds", "holds" },
-        .{ "/anchors", "anchors" },
-        .{ "/admitted", "admitted" },
-    };
-    const filters = j.object.get("filters").?.object;
-    for (want) |w| {
-        const r = (try manifestRoute(a, "http", w[0])).?;
-        try std.testing.expect(r.get("handler") == null);
-        try expectFilters(r, &.{w[1]});
-        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{w[1]}), filters.get(w[1]).?.string);
+    const syn = (try manifestRow(a, "/overlay/sync")).?;
+    try std.testing.expectEqualStrings("anyone", syn.get("role").?.string);
+    try expectStrings(syn.get("checks").?, &.{"chain.beef"});
+    try std.testing.expectEqualStrings("chain.unspent", syn.get("recheck").?.string);
+    try std.testing.expectEqualStrings("overlay.syncIntake", syn.get("handler").?.string);
+    // The commands: role root; register checks the seed with chain.beef.
+    for ([_][]const u8{ "register", "deregister", "registerLookup", "deregisterLookup" }) |f| {
+        const r = (try manifestRow(a, try std.fmt.allocPrint(a, "/overlay/{s}", .{f}))).?;
+        try std.testing.expectEqualStrings("request", r.get("kind").?.string);
+        try std.testing.expectEqualStrings("root", r.get("role").?.string);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{f}), r.get("handler").?.string);
     }
-    // /submit and /lookup are derived (config.overlay), not the manifest's; `lookup` the derived filter.
-    try std.testing.expect((try manifestRoute(a, "http", "/submit")) == null);
-    try std.testing.expect((try manifestRoute(a, "http", "/lookup")) == null);
-    try std.testing.expect(filters.get("lookup") == null);
+    try expectStrings((try manifestRow(a, "/overlay/register")).?.get("checks").?, &.{"chain.beef"});
+    // The reads: role anyone, no checks, the engine's function the handler.
+    const want = [_][2][]const u8{
+        .{ "/overlay/lookup", "lookup" },
+        .{ "/overlay/listTopicManagers", "listTopicManagers" },
+        .{ "/overlay/listLookupServiceProviders", "listLookupServiceProviders" },
+        .{ "/overlay/getDocumentationForTopicManager", "topicDocumentation" },
+        .{ "/overlay/getDocumentationForLookupServiceProvider", "lookupDocumentation" },
+        .{ "/overlay/holds", "holds" },
+        .{ "/overlay/anchors", "anchors" },
+        .{ "/overlay/admitted", "admitted" },
+        .{ "/overlay/syncFrame", "sync" },
+    };
+    for (want) |w| {
+        const r = (try manifestRow(a, w[0])).?;
+        try std.testing.expectEqualStrings("read", r.get("kind").?.string);
+        try std.testing.expectEqualStrings("anyone", r.get("role").?.string);
+        try std.testing.expect(r.get("checks") == null and r.get("recheck") == null);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{w[1]}), r.get("handler").?.string);
+    }
+    // No config.overlay.gossip, no filters map.
+    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
+    try std.testing.expect(j.object.get("filters") == null);
+    try std.testing.expect(j.object.get("config").?.object.get("overlay").?.object.get("gossip") == null);
 }
 
-test "a read called as a filter answers {answer: <the http answer>}; a plain call the http answer (shruggr/skein#143)" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const http = try mapOf(a, &.{ .{ .key = "status", .value = .{ .uint = 200 } }, .{ .key = "type", .value = .{ .text = "application/json" } }, .{ .key = "body", .value = .{ .bytes = "{}" } } });
-    try std.testing.expect(routes.isFilter(try mapOf(a, &.{ .{ .key = "kind", .value = .{ .text = "call" } }, .{ .key = "filter", .value = .{ .boolean = true } } })));
-    try std.testing.expect(!routes.isFilter(try mapOf(a, &.{.{ .key = "kind", .value = .{ .text = "call" } }})));
-    const ans = try routes.asFilterAnswer(a, http);
-    try std.testing.expectEqual(@as(usize, 1), ans.map.len);
-    try std.testing.expectEqual(@as(u64, 200), ans.get("answer").?.getUint("status").?);
-    try std.testing.expectEqualStrings("{}", ans.get("answer").?.getBytes("body").?);
-}
 
 /// The manifest's route at (transport, address) — transport absent is mailbox — or null.
-fn manifestRoute(a: Allocator, transport: []const u8, address: []const u8) !?std.json.ObjectMap {
+/// The manifest's row at `path` (skein next: rows in the new format — no transport, address, filters).
+fn manifestRow(a: Allocator, path: []const u8) !?std.json.ObjectMap {
     const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
     for (j.object.get("routes").?.array.items) |r| {
-        try std.testing.expect(r.object.get("sender") == null and r.object.get("program") == null);
-        const t = if (r.object.get("transport")) |x| x.string else "mailbox";
-        if (std.mem.eql(u8, t, transport) and std.mem.eql(u8, r.object.get("address").?.string, address)) return r.object;
+        try std.testing.expect(r.object.get("transport") == null and r.object.get("address") == null and r.object.get("filters") == null);
+        if (r.object.get("path")) |p| if (std.mem.eql(u8, p.string, path)) return r.object;
     }
     return null;
 }
 
-fn expectFilters(r: std.json.ObjectMap, want: []const []const u8) !void {
-    const fs = r.get("filters").?.array.items;
+fn expectStrings(v: std.json.Value, want: []const []const u8) !void {
+    const fs = v.array.items;
     try std.testing.expectEqual(want.len, fs.len);
     for (want, fs) |w, f| try std.testing.expectEqualStrings(w, f.string);
 }
@@ -3527,14 +2301,9 @@ test "registerLookup / deregisterLookup (0.11.0, David 2026-10-08): the set unde
     }.of;
 
     // The calls, by `fn`: their own pair, apart from register / deregister.
-    for ([_][2][]const u8{ .{ "registerLookup", "registerLookup" }, .{ "deregisterLookup", "deregisterLookup" }, .{ "register", "register" }, .{ "lookup", "other" } }) |x| {
-        const got = topics_mod.asked(try mapOf(a, &.{.{ .key = "fn", .value = .{ .text = x[0] } }}));
-        try std.testing.expectEqualStrings(x[1], @tagName(got));
-    }
+    for ([_][]const u8{ "registerLookup", "deregisterLookup", "register" }) |x| try std.testing.expect(registry.isRegistration(x));
+    try std.testing.expect(!registry.isRegistration("lookup"));
     try std.testing.expectEqualStrings("amm/lookups", try lookups_mod.headName(a, "amm"));
-    // Taken only in `<app>/register`, as register is.
-    try std.testing.expect(topics_mod.mayRegister(try mapOf(a, &.{.{ .key = "box", .value = .{ .text = "amm/register" } }}), "amm"));
-    try std.testing.expect(!topics_mod.mayRegister(try mapOf(a, &.{.{ .key = "box", .value = .{ .text = "amm/submit" } }}), "amm"));
 
     // Register: the set, answered {service, active}.
     const reg = (try lookups_mod.register(a, &.{}, try args(a, "ls_x", "lookup-demo", &.{"tm_x"}), programs)).done;
@@ -3727,75 +2496,6 @@ test "a lookup program's index (0.11.0): Spec.index, else ls_<role> after the ro
     try std.testing.expectError(error.BadState, lookup.handle(a, Shared.spec, s, .regtest, st, null, "lookup", try call(a, "lookup-call", "ls_q", "other-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }})));
 }
 
-test "root routes (0.11.0): a read route at the origin's root names its app by its filter <app>.lookup; POST /submit at the root by its handler's program record" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    const inst = try Instance.init(a, &ms);
-    const s = ms.store();
-    var hm = HeadMap{};
-    const engine = try s.putValue(a, try mapOf(a, &.{
-        .{ .key = "kind", .value = .{ .text = "program" } },
-        .{ .key = "name", .value = .{ .text = "overlay" } },
-        .{ .key = "app", .value = .{ .text = "mandala" } },
-    }));
-    // The install derives the filter `lookup` → `overlay.lookup` into the record's `filters`.
-    const app_rec = try mapOf(a, &.{
-        .{ .key = "kind", .value = .{ .text = "app" } },
-        .{ .key = "name", .value = .{ .text = "mandala" } },
-        .{ .key = "programs", .value = try mapOf(a, &.{
-            .{ .key = "overlay", .value = .{ .cid = engine } },
-            .{ .key = "topic-demo", .value = .{ .cid = inst.topic_prog } },
-            .{ .key = "lookup-demo", .value = .{ .cid = inst.lookup_prog } },
-        }) },
-        .{ .key = "filters", .value = try mapOf(a, &.{.{ .key = "lookup", .value = .{ .text = "overlay.lookup" } }}) },
-        .{ .key = "config", .value = try mapOf(a, &.{.{ .key = "overlay", .value = try mapOf(a, &.{
-            .{ .key = "lookups", .value = try mapOf(a, &.{.{ .key = "ls_demo", .value = .{ .text = "lookup-demo" } }}) },
-        }) }}) },
-    });
-    try hm.m.put(a, "mandala/app", try s.putValue(a, app_rec));
-    const call_in = try mapOf(a, &.{ .{ .key = "kind", .value = .{ .text = "call" } }, .{ .key = "filter", .value = .{ .boolean = true } } });
-    const route = struct {
-        fn of(al: Allocator, filters: []const []const u8, program: ?[]const u8, app: ?[]const u8) !Value {
-            const fs = try al.alloc(Value, filters.len);
-            for (filters, fs) |f, *x| x.* = .{ .text = f };
-            var m: std.ArrayList(cbor.Entry) = .empty;
-            try m.appendSlice(al, &.{
-                .{ .key = "transport", .value = .{ .text = "http" } },
-                .{ .key = "address", .value = .{ .text = "/lookup" } },
-                .{ .key = "filters", .value = .{ .array = fs } },
-            });
-            if (program) |p| try m.append(al, .{ .key = "program", .value = .{ .cid = p } });
-            if (app) |x| try m.append(al, .{ .key = "app", .value = .{ .text = x } });
-            return .{ .map = try al.dupe(cbor.Entry, &.{.{ .key = "match", .value = .{ .map = m.items } }}) };
-        }
-    }.of;
-
-    // Root's read route `/lookup` (no app): the app is the filter's, `mandala`.
-    const m = (try config.matchedApp(a, hm.heads(), s, call_in, try route(a, &.{"mandala.lookup"}, null, null))).?;
-    try std.testing.expectEqualStrings("mandala", m.name);
-    try std.testing.expectEqualSlices(u8, engine, m.engine.?);
-    const resolved = try config.resolve(a, s, hm.heads(), call_in, try route(a, &.{"mandala.lookup"}, null, null));
-    try std.testing.expectEqualStrings("mandala", calls.appOf(resolved));
-    try std.testing.expect((try calls.configObject(a, resolved, "overlayLookups")).contains("ls_demo"));
-    // The app's own derived read route (`app` on it) as before.
-    try std.testing.expectEqualStrings("mandala", (try config.matchedApp(a, hm.heads(), s, call_in, try route(a, &.{"mandala.lookup"}, null, "mandala"))).?.name);
-    // kernel filters are skipped; a filter its app does not list, or no app record, names nothing.
-    try std.testing.expectEqualStrings("mandala", (try config.matchedApp(a, hm.heads(), s, call_in, try route(a, &.{ "kernel.brc104", "mandala.lookup" }, null, null))).?.name);
-    try std.testing.expect((try config.matchedApp(a, hm.heads(), s, call_in, try route(a, &.{"mandala.nope"}, null, null))) == null);
-    try std.testing.expect((try config.matchedApp(a, hm.heads(), s, call_in, try route(a, &.{"amm.lookup"}, null, null))) == null);
-    try std.testing.expect((try config.matchedApp(a, hm.heads(), s, call_in, try route(a, &.{"kernel.beef"}, null, null))) == null);
-
-    // Root's `POST /submit` (a handler: the app's engine program record, `skein routes add … mandala.overlay`):
-    // the engine reads its app from its own record, as on the app's own `/<app>/submit`.
-    const sub = try route(a, &.{"kernel.beef"}, engine, null);
-    try std.testing.expect((try config.matchedApp(a, hm.heads(), s, call_in, sub)) == null);
-    const r2 = try config.resolve(a, s, hm.heads(), call_in, sub);
-    try std.testing.expectEqualStrings("mandala", calls.appOf(r2));
-    try std.testing.expectEqualSlices(u8, engine, r2.getCid("engine").?);
-}
 
 /// A BUMP for a block of two transactions, `x` at offset 0 and `y` at 1, both flagged (BRC-74).
 fn pairPath(a: Allocator, height: u32, x: [32]u8, y: [32]u8) ![]const u8 {
@@ -4070,15 +2770,12 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
     const a = arena_state.allocator();
     const zero: [32]u8 = .{0} ** 32;
 
-    // ------------------------------------------------ the manifest: the filter and the libp2p row, no handler (a read)
+    // ------------------------------------------------ the manifest: a read row (skein next), the frame the request body
     {
-        const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
-        try std.testing.expectEqualStrings("overlay.sync", j.object.get("filters").?.object.get("sync").?.string);
-        const r = (try manifestRoute(a, "libp2p", "/skein/overlay/sync/1.0.0")).?;
-        try std.testing.expect(r.get("handler") == null);
-        try expectFilters(r, &.{"sync"});
-        // The http reads stay.
-        for ([_][]const u8{ "/anchors", "/admitted", "/holds" }) |p| try std.testing.expect((try manifestRoute(a, "http", p)) != null);
+        const r = (try manifestRow(a, "/overlay/syncFrame")).?;
+        try std.testing.expectEqualStrings("read", r.get("kind").?.string);
+        try std.testing.expectEqualStrings("overlay.sync", r.get("handler").?.string);
+        for ([_][]const u8{ "/overlay/anchors", "/overlay/admitted", "/overlay/holds" }) |p| try std.testing.expect((try manifestRow(a, p)) != null);
     }
 
     var ms = c.store.MemStore.init(std.testing.allocator);
@@ -4272,6 +2969,7 @@ const FakeFx = struct {
     hm: *HeadMap,
     events: std.ArrayList(Value) = .empty,
     kept: std.ArrayList([]const u8) = .empty,
+    seeds: usize = 0,
 
     fn advance(ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
@@ -4296,12 +2994,26 @@ const FakeFx = struct {
         st.now = self.inst.now;
         return .{ .st = st, .head = h };
     }
-    fn wire(ctx: *anyopaque, _: Value) anyerror!submit.Wire {
+    /// A register's seed taken in (skein next): the intake over the instance, judged by `topic`.
+    fn seed(ctx: *anyopaque, a: Allocator, in: Value, topic_name: []const u8, sd: Value) anyerror!Value {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
-        return self.inst.wire_.wire();
+        const saved_in = self.inst.in;
+        const saved_topics = self.inst.topics;
+        defer {
+            self.inst.in = saved_in;
+            self.inst.topics = saved_topics;
+        }
+        self.inst.in = in;
+        self.inst.topics = try a.dupe([]const u8, &.{topic_name});
+        const t = try self.inst.takeWith(submit.Input.of(sd) orelse return error.BadSeed);
+        self.seeds += 1;
+        return .{ .map = try a.dupe(cbor.Entry, &.{
+            .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &hdr.toHex(t.txid)) } },
+            .{ .key = "outcome", .value = .{ .text = @tagName(t.outcome) } },
+        }) };
     }
     fn fx(self: *FakeFx) registry.Fx {
-        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load, .wireFn = wire };
+        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load, .seedFn = seed };
     }
     /// The events emitted since `from`, by name.
     fn names(self: *FakeFx, a: Allocator, from: usize) ![]const []const u8 {
@@ -4414,7 +3126,7 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     const evs = try f.names(a, 0);
     try std.testing.expectEqual(@as(usize, 3), evs.len); // 0.25.0: one subscribe (no -proof)
     for (evs, [_][]const u8{ "subscribe", "liveness", "beacon" }) |got, want| try std.testing.expectEqualStrings(want, got);
-    try std.testing.expectEqualStrings("overlay", f.events.items[0].getText("program").?);
+    try std.testing.expect(f.events.items[0].get("program") == null); // skein next: {topic} only
     try std.testing.expectEqualStrings("tm_call-live", f.events.items[2].getText("topic").?);
     // The record kept on the step: op register, the set, changed, and the call's caller.
     try std.testing.expectEqual(@as(usize, 1), f.kept.items.len);
@@ -4526,20 +3238,6 @@ test "a registration by call refused (0.18.0): bad args answered bad-args with t
     }), lt), "register", "register: by call, the calling thread's program is of no app with an overlay engine (role `overlay`)");
     try std.testing.expectEqual(@as(usize, 4), f.kept.items.len);
     try std.testing.expect(hm.m.get("overlay/topics") == null);
-
-    // The message form's gate (registry.zig `topic` with the box's refusal): refused, nothing written.
-    const step = (try registry.callStep(a, s, hm.heads(), try callInput(a, "register", .null, app.thread))).?;
-    const box_args = try mapOf(a, &.{.{ .key = "box", .value = .{ .text = "overlay" } }});
-    try std.testing.expect(!topics_mod.mayRegister(box_args, "overlay"));
-    const why = try topics_mod.notHere(a, "register", box_args, "overlay");
-    const gated = try registry.topic(a, f.fx(), step, try mapOf(a, &.{
-        .{ .key = "topic", .value = .{ .text = "tm_x" } },
-        .{ .key = "program", .value = .{ .text = "topic-demo" } },
-    }), "register", why);
-    try std.testing.expectEqualStrings(why, gated.refused.?);
-    try std.testing.expect(gated.result == null);
-    try std.testing.expect(hm.m.get("overlay/topics") == null);
-    try std.testing.expectEqual(@as(usize, 0), f.events.items.len);
 }
 
 test {
@@ -4579,107 +3277,9 @@ fn strictChain(a: Allocator, inst: *Instance) !Strict {
     return .{ .k = k, .f = f, .t1 = t1, .t2 = t2, .b1 = m1.beef, .b2 = m2.beef, .bf = try fundBeef(a, f) };
 }
 
-/// Nothing recorded as rejected: no submitter heard `rejected`, the chain state rejects nothing.
-fn expectNothingRejected(inst: *Instance) !void {
-    for (inst.wire_.answers.items) |x| {
-        const r = x.body.get("result") orelse continue;
-        try std.testing.expect(!std.mem.eql(u8, r.getText("state") orelse "", "rejected"));
-    }
-    var st = try inst.load();
-    try std.testing.expectEqual(@as(usize, 0), try st.ch.map("rejected").count());
-}
 
-const UndecidedRun = struct { root: []const u8 };
 
-fn undecidedRun(a: Allocator, ms: *c.store.MemStore) !UndecidedRun {
-    var inst = try Instance.init(a, ms);
-    const x = try strictChain(a, &inst);
 
-    // ------------------------------------------------ t2 alone (mined): the topic cannot read t1 — undecided, no verdict
-    const r2 = try inst.routeFrom(x.b2, try fromHost(a, "fetch pb"));
-    try std.testing.expect(r2 == .paused);
-    try std.testing.expectEqual(@as(usize, 1), inst.count("identify")); // judged: the topic said MissingParents
-    try std.testing.expectEqual(@as(usize, 1), r2.paused.waiting.len);
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &r2.paused.waiting[0]);
-    try std.testing.expect(r2.paused.event.get("held") == null);
-    _ = try inst.begin(r2.paused.event);
-    try std.testing.expect(inst.begun.paused);
-    try std.testing.expectEqual(@as(usize, 0), inst.begun.ingested.len); // nothing to the chain app, nothing asked
-    var st = try inst.load();
-    try std.testing.expect(try waitedOn(&st, x.t1.txid));
-    try std.testing.expect(!(try inst.applied(x.t2.txid)));
-    try expectNothingRejected(&inst);
-
-    // ------------------------------------------------ t1 (mined) arrives from B by another path (a pull, a peer's admit) — itself undecided (needs F)
-    const r1 = try inst.routeFrom(x.b1, try fromHost(a, "fetch pb"));
-    try std.testing.expect(r1 == .paused);
-    try std.testing.expectEqualSlices(u8, &x.f.txid, &r1.paused.waiting[0]);
-    _ = try inst.begin(r1.paused.event);
-    st = try inst.load();
-    try std.testing.expect(try waitedOn(&st, x.f.txid));
-    try std.testing.expect(try st.isPaused(x.t1.txid) and try st.isPaused(x.t2.txid));
-    try std.testing.expect(try waitedOn(&st, x.t1.txid)); // t2's wait stands: t1 is not decided
-    try expectNothingRejected(&inst);
-
-    // t2 resubmitted meanwhile (fetched from another peer): in flight already (paused) — a copy,
-    // ignored (0.25.0); not judged.
-    const judged = inst.count("identify");
-    const r2b = try inst.routeFrom(x.b2, try fromGossip(a, peerId('C')));
-    try std.testing.expect(r2b == .pending);
-    try std.testing.expectEqual(judged, inst.count("identify"));
-
-    // ------------------------------------------------ F arrives (mined; no token: takes nothing, but waited on — ingested)
-    const rf = try inst.routeFrom(x.bf, try fromHost(a, "fetch pb"));
-    try std.testing.expect(rf == .admit);
-    try std.testing.expect(rf.admit.event.getBool("wanted").?);
-    _ = try inst.begin(rf.admit.event);
-    _ = try inst.ingest(x.bf);
-    _ = try inst.answer(x.f.txid, .{ .mined = .{} });
-    try expectNothingRejected(&inst);
-
-    // t1 woken by F's verdict (never resubmitted): judged again — decided, a mint — admitted; t2 woken by its admission.
-    const wf = try inst.wokeOn(x.f.txid);
-    try std.testing.expectEqual(@as(usize, 1), wf.len);
-    const res1 = wf[0].outcome;
-    try std.testing.expect(res1 == .begun); // 0.25.0: in t1's own thread
-    try expectUints(&.{0}, (try begunEvent(&inst, res1.begun)).getArray("topics").?[0].get("outputsToAdmit"));
-    // 0.26.0: the step that took it whole called the chain app's `ingest` (t1 mined in its BEEF)
-    // and read the state: admitted in that step; its `mined` fact heard later changes nothing.
-    try std.testing.expect(res1.begun.stepped.?.admitted);
-    const g1 = try inst.answer(x.t1.txid, .{ .mined = .{} });
-    try std.testing.expect(!g1.admitted);
-    const w1 = try inst.wokeOn(x.t1.txid);
-    try std.testing.expectEqual(@as(usize, 1), w1.len);
-    const res2 = w1[0].outcome;
-    try std.testing.expect(res2 == .begun);
-    try expectUints(&.{0}, (try begunEvent(&inst, res2.begun)).getArray("topics").?[0].get("previousCoins"));
-    try std.testing.expect(res2.begun.stepped.?.admitted);
-    const g2 = try inst.answer(x.t2.txid, .{ .mined = .{} });
-    try std.testing.expect(!g2.admitted);
-    try std.testing.expect(try inst.applied(x.t1.txid) and try inst.applied(x.t2.txid));
-    st = try inst.load();
-    try std.testing.expect(!(try waitedOn(&st, x.t1.txid)) and !(try waitedOn(&st, x.f.txid)));
-    try std.testing.expect(!(try st.isPaused(x.t1.txid)) and !(try st.isPaused(x.t2.txid)));
-    try expectNothingRejected(&inst);
-    // The verdicts: t1 and t2 undecided, then admitted; F taken by no topic, rejected.
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(x.t2.txid));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(x.t1.txid));
-    return .{ .root = inst.ov_root.? };
-}
-
-test "undecided is not rejected (0.19.0, David 2026-10-30; 0.20.0 no want): a topic's MissingParents pauses the submission on the parent; each arrival resumes it, judged again; admitted at the end; nothing rejected; replayed, identical" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms1 = c.store.MemStore.init(std.testing.allocator);
-    defer ms1.deinit();
-    var ms2 = c.store.MemStore.init(std.testing.allocator);
-    defer ms2.deinit();
-    const one = try undecidedRun(a, &ms1);
-    const two = try undecidedRun(a, &ms2);
-    try std.testing.expectEqualSlices(u8, one.root, two.root);
-    try std.testing.expectEqual(ms1.count(), ms2.count());
-}
 
 test "decided with what is here (0.19.0): a mined funding-only transaction and a mint with its parent in the BEEF never want; a spend of a token that is no coin is still rejected" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -4690,12 +3290,11 @@ test "decided with what is here (0.19.0): a mined funding-only transaction and a
     var inst = try Instance.init(a, &ms);
     const x = try strictChain(a, &inst);
 
-    // F alone (mined, no token output, its own parent unknown here): taken by nothing, at once — no
-    // pause, no want (0.25.0, D6: an item all the same, its verdict a fact once ingested).
-    const rf = try inst.route(x.bf);
-    try std.testing.expect(rf == .admit and !submit.subjectTaken(rf.admit.event));
-    var st = try inst.load();
-    try std.testing.expect(!(try waitedOn(&st, x.f.txid)));
+    // F alone (mined, no token output, its own parent unknown here): taken by nothing, at once —
+    // decided (refused at the public check), never undecided.
+    const why_f = (try inst.admits(x.bf)).?;
+    try std.testing.expect(std.mem.startsWith(u8, why_f, "NotAdmitted"));
+    try std.testing.expect(!(try inst.judgeOf(x.bf)).isUndecided(x.f.txid));
 
     // A mint with its funding parent in the BEEF: decided from the BEEF alone — admitted, no want.
     const mint = try spend(a, &x.f.tx, 0, &.{ .{ 1, &x.k.token }, .{ 9_000, &x.k.p2pkh } }, x.k.priv);
@@ -4712,13 +3311,14 @@ test "decided with what is here (0.19.0): a mined funding-only transaction and a
     _ = try inst.submitted(try atomic(a, s1));
     _ = try inst.ingest(try atomic(a, s1));
     try std.testing.expect(try inst.applied(s1.txid)); // 0.28.0: admitted at intake
+    // skein next: the second spend of a held coin is the chain app's recheck's (`chain.unspent`, at
+    // COMMIT, before any entry: skein-chain's test); the topic's judgement alone (0.26.0: spent-ness
+    // is chain state) still sees the coin — decided, never undecided.
     const s2 = try spend(a, &mint.tx, 0, &.{.{ 2, &x.k.token }}, x.k.priv);
-    const r = try inst.route(try atomic(a, s2));
-    try std.testing.expect(r == .refused);
-    try std.testing.expectEqualStrings(try spentText(a, mint.txid, 0, s1.txid), r.refused);
-    st = try inst.load();
-    try std.testing.expect((try st.pendingRecord(s2.txid)) == null);
-    try std.testing.expect(!(try waitedOn(&st, x.f.txid)));
+    const w2 = try inst.judgeOf(try atomic(a, s2));
+    try std.testing.expect(w2.taken(s2.txid) and !w2.isUndecided(s2.txid));
+    const st = try inst.load();
+    _ = st;
 }
 
 test "the topic contract's MissingParents (0.19.0): the error line names every source it lacks; the engine reads it back; another error is a refusal" {
@@ -4750,9 +3350,8 @@ test "unheld (0.19.0): a parent's block in the store but neither in the BEEF nor
     const x = try strictChain(a, &inst);
     // t1's block is in the store (another instance's, or a later entry's in a replay); the chain app holds nothing.
     _ = try ms.store().putBitcoin(a, .tx, x.t1.raw);
-    const r = try inst.routeFrom(x.b2, try fromHost(a, "fetch B"));
-    try std.testing.expect(r == .paused);
-    try std.testing.expectEqualSlices(u8, &x.t1.txid, &r.paused.waiting[0]);
+    const w = try inst.judgeOf(x.b2);
+    try std.testing.expect(w.isUndecided(x.t2.txid));
     // Its topic-call named it: `unheld`.
     _ = try ms.store().putBitcoin(a, .tx, x.t2.raw);
     const st = try inst.load();
@@ -4762,101 +3361,6 @@ test "unheld (0.19.0): a parent's block in the store but neither in the BEEF nor
     try std.testing.expectError(error.MissingParents, submit.identify(a, inst.caller(), inst.topic_prog, "tm_demo", sub, &.{}, null, &.{x.t1.txid}));
 }
 
-test "one held spender per coin (0.20.5, David 2026-11-06; 0.26.0): a second unmined spender refused at intake, the input and its spender named; free again when the first is rejected; a proven spender is never refused and wins" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const k = try keys(0x42);
-    const f = try fund(a, 0x55, 1, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
-    const t1 = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
-    try std.testing.expect((try inst.admitted(try withFund(a, f, t1), t1.txid)).admitted);
-    const sa = try spend(a, &t1.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    const sb = try spend(a, &t1.tx, 0, &.{.{ 2, &k.token }}, k.priv);
-    const alice: [33]u8 = .{0x03} ++ .{0xa1} ** 32;
-
-    // (a) The incident's order: A routed and handed to the chain app (0.26.0: by the `ingest` call
-    // in its intake step, so the chain app holds it at once; 0.28.0: admitted in that step, its
-    // lookup hooks run); B routed before any network answer — refused, by the route and by
-    // message; nothing of B kept.
-    const admitted0 = inst.count("admitted");
-    const spent0 = inst.count("spent");
-    const ra = try inst.route(try atomic(a, sa));
-    const da = try inst.begin(ra.admit.event);
-    var ch = try inst.chain();
-    try std.testing.expect(try ch.holds(sa.txid));
-    const ingested0 = inst.wire_.ingested.items.len;
-    const rb = try inst.route(try atomic(a, sb));
-    const why_b = try spentText(a, t1.txid, 0, sa.txid);
-    try std.testing.expectEqualStrings(why_b, rb.refused);
-    const mb = try a.dupe(u8, &cbor.cidOf("message B"));
-    const byb = try inst.received(try submitArgs(a, try atomic(a, sb)), try byMessage(a, &alice, mb));
-    try std.testing.expectEqualStrings(why_b, byb.dropped);
-    const ans_b = inst.wire_.lastAnswer();
-    try std.testing.expectEqualStrings("rejected", ans_b.getText("state").?);
-    try std.testing.expectEqualStrings(why_b, ans_b.getText("reason").?);
-    try std.testing.expect(!(try inst.pending(sb.txid)));
-    try std.testing.expectEqual(ingested0, inst.wire_.ingested.items.len); // nothing of B to the chain app
-    ch = try inst.chain();
-    try std.testing.expect(!(try ch.holds(sb.txid)));
-    // A itself again: judged before, not a competitor.
-    try std.testing.expect((try inst.route(try atomic(a, sa))) == .unchanged);
-    try std.testing.expect(da.admitted);
-    try std.testing.expectEqualSlices(u32, &.{0}, da.applied[0].coins_to_retain);
-    try std.testing.expectEqual(admitted0 + 1, inst.count("admitted"));
-    try std.testing.expectEqual(spent0 + 1, inst.count("spent"));
-
-    // (b) B again: refused.
-    try std.testing.expectEqualStrings(why_b, (try inst.route(try atomic(a, sb))).refused);
-
-    // (c) A rejected by the chain app: the coin is free; B submitted again is admitted.
-    _ = try inst.chainStatus(sa.txid, "REJECTED", null);
-    const rej0 = inst.rejected_args.items.len;
-    try std.testing.expect((try inst.watched(sa.txid, .{ .rejected = "REJECTED" })).unapplied.len > 0);
-    // 0.26.0: the coin is given back (no other judgement consumes it): `givenBack` [0].
-    try expectUints(&.{0}, inst.rejected_args.items[rej0].get("givenBack"));
-    try std.testing.expect(!(try inst.applied(sa.txid)));
-    const rb2 = try inst.route(try atomic(a, sb));
-    const db = try inst.begin(rb2.admit.event);
-    try std.testing.expect(db.admitted);
-    try std.testing.expectEqualSlices(u32, &.{0}, db.applied[0].coins_to_retain);
-    try std.testing.expect(try inst.applied(sb.txid));
-
-    // (d) A proven spender against an unmined held one: C (unmined) admitted; D, mined at height 2,
-    // is not refused — admitted at its proof, retaining the coin; the chain state rejects C, whose
-    // watch takes its judgement out.
-    const sc = try spend(a, &sb.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    try std.testing.expect((try inst.admitted(try atomic(a, sc), sc.txid)).admitted);
-    const sd = try spend(a, &sb.tx, 0, &.{.{ 3, &k.token }}, k.priv);
-    const h2 = mine(hdr.hash(&f.h1), sd.txid, 1_700_001_200);
-    try inst.headers(&.{&h2});
-    const dbump = try a.dupe(bsvz.spv.MerklePath, &.{try bsvz.spv.MerklePath.parse(a, try soloPath(a, 2, sd.txid))});
-    const dbeef = try beef.serialize(a, .{ .version = beef.V2, .bumps = dbump, .entries = try a.dupe(beef.Entry, &.{.{ .txid = sd.txid, .format = .raw_with_bump, .bump = 0, .raw = sd.raw, .tx = sd.tx }}) });
-    const rd = try inst.route(dbeef);
-    try std.testing.expect(rd == .admit);
-    // 0.26.0: its judgement counts the coin C spends (`previousCoins` without `spentByOther`).
-    try expectUints(&.{0}, rd.admit.event.getArray("topics").?[0].get("previousCoins"));
-    // Its thread's first step: the chain app called (D mined; C rejected, double-spent by D), the
-    // state read — D admitted in that step, retaining the coin.
-    const dd = try inst.begin(rd.admit.event);
-    ch = try inst.chain();
-    try std.testing.expectEqual(c.state.Status.proven, try ch.status(sd.txid));
-    // skein-sdk 0.21.0: C is rejected by the chain app's `proof` step for D, after this one.
-    try std.testing.expectEqual(c.state.Status.unproven, try ch.status(sc.txid));
-    try inst.chainSettle();
-    ch = try inst.chain();
-    try std.testing.expectEqual(c.state.Status.rejected, try ch.status(sc.txid));
-    try std.testing.expect(dd.admitted);
-    try std.testing.expectEqualSlices(u32, &.{0}, dd.applied[0].coins_to_retain);
-    try std.testing.expect(try inst.applied(sd.txid));
-    // C's own thread hears its rejection and unwinds it, as on any rejection.
-    try std.testing.expect((try inst.watched(sc.txid, .{ .rejected = "double-spent" })).unapplied.len > 0);
-    try std.testing.expect(!(try inst.applied(sc.txid)));
-    try std.testing.expect(try inst.applied(sd.txid));
-}
 
 test "spent-ness is not the topic's (0.26.0, David 2026-11-09): a spender the chain app came to hold outside this engine's route does not change a submission's previous coins; it is admitted on its own judgement" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -4876,9 +3380,9 @@ test "spent-ness is not the topic's (0.26.0, David 2026-11-09): a spender the ch
     // E burns the token (no token output; consumes the coin): taken at the route, previous [0];
     // 0.28.0: admitted in the message step.
     const se = try spend(a, &t1.tx, 0, &.{.{ 1, &k.p2pkh }}, k.priv);
-    const r = try inst.received(try submitArgs(a, try atomic(a, se)), try byMessage(a, &alice, m1));
-    try std.testing.expect(r == .begun);
-    const done = r.begun.stepped.?;
+    _ = alice;
+    _ = m1;
+    const done = try inst.submitted(try atomic(a, se));
     // Then the chain app comes to hold another spender of the coin (not by this engine's route).
     // 0.25.x took the coin out of E's previous coins (`spentByOther`); 0.26.0: the topic's
     // judgement is the topic's, the network settles the conflict — its later fact steps E's
@@ -4927,37 +3431,6 @@ test "a proof after a rejection (0.25.0, case a, skein-sdk 0.18.0; 0.28.0): admi
     try std.testing.expectEqual(@as(usize, 1), at2.len);
 }
 
-test "a fetched BEEF's topic (0.25.0 case f; 0.25.1 through the submit message, the TaggedBEEF rule): judged only under the one topic the host names; one not served, dropped" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const two = try replaceDefault(a, inst.in, "overlayTopics", "{\"tm_demo\":\"topic-demo\",\"tm_two\":\"topic-demo\"}");
-    inst.in = two;
-    const k = try keys(0x42);
-    const f = try fund(a, 0x67, 1, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
-    const t = try spend(a, &f.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    const bytes = try withFund(a, f, t);
-    const args = struct {
-        fn of(al: Allocator, b: []const u8, topic_: []const u8) !Value {
-            return mapOf(al, &.{
-                .{ .key = "beef", .value = .{ .bytes = b } },
-                .{ .key = "topics", .value = .{ .array = try al.dupe(Value, &.{.{ .text = topic_ }}) } },
-            });
-        }
-    }.of;
-    // A topic not served here: nothing judged, dropped.
-    try std.testing.expect((try inst.received(try args(a, bytes, "tm_other"), try fromHost(a, "fetch other"))) == .dropped);
-    // Judged under the named topic alone: a BEEF tm_demo would take is not judged by tm_demo when fetched for tm_two.
-    const r = try inst.received(try args(a, bytes, "tm_two"), try fromHost(a, "fetch two"));
-    try std.testing.expect(r == .begun); // 0.28.0: admitted in the message step
-    const js = (try begunEvent(&inst, r.begun)).getArray("topics").?;
-    try std.testing.expectEqual(@as(usize, 1), js.len);
-    try std.testing.expectEqualStrings("tm_two", js[0].getText("topic").?);
-}
 
 /// A token world under the strict rule (a transfer must spend a coin of the topic): F funding (mined
 /// at 1), t1 a mint from F admitted unmined, A spending t1's token admitted unmined.
@@ -4977,7 +3450,7 @@ fn heldA(a: Allocator, inst: *Instance) !HeldA {
 
 /// Case (ii) of the 0.26.0 plan: a PROVEN B spending the coin a held unmined A spends, under a topic
 /// that counts coins (tm_demo strict). `source`: how B came (a message, or the host's sync).
-fn provenAgainstHeld(a: Allocator, source_of: enum { message, sync }) !void {
+fn provenAgainstHeld(a: Allocator) !void {
     var ms = c.store.MemStore.init(std.testing.allocator);
     defer ms.deinit();
     var inst = try Instance.init(a, &ms);
@@ -4985,20 +3458,17 @@ fn provenAgainstHeld(a: Allocator, source_of: enum { message, sync }) !void {
     const sb = try spend(a, &x.t1.tx, 0, &.{.{ 2, &x.k.token }}, x.k.priv);
     const m2 = try minedAlone(a, x.f.h1, 2, sb);
     try inst.headers(&.{&m2.header});
-    const source = switch (source_of) {
-        .message => try byMessage(a, &(.{0x03} ++ .{0xb2} ** 32), try a.dupe(u8, &cbor.cidOf("B by message"))),
-        .sync => try fromHost(a, "B fetched"),
-    };
-    // Not refused (proven), and judged WITH the coin: B's token output admitted, the coin retained.
-    const r = try inst.received(try submitArgs(a, m2.beef), source);
-    try std.testing.expect(r == .begun); // 0.28.0: admitted in the message step
-    const topics = (try begunEvent(&inst, r.begun)).getArray("topics").?;
+    // Not refused (proven: chain.unspent passes a mined one), and judged WITH the coin: B's token
+    // output admitted, the coin retained (the sync row's intake).
+    const r = try inst.take(m2.beef);
+    try std.testing.expectEqual(submit.Outcome.admitted, r.outcome);
+    const topics = (try ms.store().getValue(a, r.submission.?)).getArray("topics").?;
     try std.testing.expectEqual(@as(usize, 1), topics.len);
     try expectUints(&.{0}, topics[0].get("previousCoins"));
     try expectUints(&.{0}, topics[0].get("outputsToAdmit"));
     // Its thread's first step: the chain app's `ingest` (B mined; A rejected, double-spent by B),
     // the state read: B admitted at once.
-    const done = r.begun.stepped.?;
+    const done = r.stepped;
     try std.testing.expect(done.admitted);
     try std.testing.expectEqualSlices(u32, &.{0}, done.applied[0].coins_to_retain);
     try std.testing.expect(try inst.applied(sb.txid));
@@ -5039,70 +3509,14 @@ fn provenAgainstHeld(a: Allocator, source_of: enum { message, sync }) !void {
     try std.testing.expectEqualStrings(&hdr.toHex(sb.txid), of[of.len - 1].getText("spentBy").?);
 }
 
-test "a proven spender against a held unmined one (0.26.0, case ii): judged with the coin, admitted at its intake; the loser unwound by its own thread — by message" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    try provenAgainstHeld(arena_state.allocator(), .message);
-}
 
 test "a proven spender against a held unmined one (0.26.0, case ii): the same in the host's sync shape (the submit message from the instance itself)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    try provenAgainstHeld(arena_state.allocator(), .sync);
+    try provenAgainstHeld(arena_state.allocator());
 }
 
-test "an unproven spender against a held unmined one (0.26.0): refused, the input and its spender named; nothing to the chain app (0.28.0: the chain state alone names the spender — nothing is in flight)" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try heldA(a, &inst);
-    const sb = try spend(a, &x.t1.tx, 0, &.{.{ 2, &x.k.token }}, x.k.priv);
-    const ingested0 = inst.wire_.ingested.items.len;
-    const r = try inst.route(try atomic(a, sb));
-    try std.testing.expectEqualStrings(try spentText(a, x.t1.txid, 0, x.sa.txid), r.refused);
-    try std.testing.expect(std.mem.startsWith(u8, r.refused, submit.input_spent ++ ": input "));
-    try std.testing.expectEqual(ingested0, inst.wire_.ingested.items.len);
-    // Case (iii): A mined — an unproven B is refused the same way.
-    const ma = try minedAlone(a, x.f.h1, 2, x.sa);
-    try inst.headers(&.{&ma.header});
-    try std.testing.expectEqual(Chain.Outcome.proven, try inst.chainStatus(x.sa.txid, "MINED", try soloPath(a, 2, x.sa.txid)));
-    try std.testing.expectEqualStrings(try spentText(a, x.t1.txid, 0, x.sa.txid), (try inst.route(try atomic(a, sb))).refused);
-}
 
-test "an earlier item spending a held coin refuses the submission (0.26.0, Q1 (b)): nothing of it stored or broadcast" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    inst.identify_ = .demo;
-    const k = try keys(0x42);
-    const f = try fund(a, 0x78, 2, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
-    const t1 = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
-    try std.testing.expect((try inst.admitted(try withFund(a, f, t1), t1.txid)).admitted);
-    const sa = try spend(a, &t1.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    try std.testing.expect((try inst.admitted(try atomic(a, sa), sa.txid)).admitted);
-    // E spends t1:0 (unmined, not held); C, the subject, spends E's output: the BEEF carries E.
-    const se = try spend(a, &t1.tx, 0, &.{.{ 3, &k.token }}, k.priv);
-    const sc = try spend(a, &se.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    const both = try beef.serialize(a, .{ .version = beef.V2, .atomic = sc.txid, .bumps = &.{}, .entries = try a.dupe(beef.Entry, &.{
-        .{ .txid = se.txid, .format = .raw, .raw = se.raw, .tx = se.tx },
-        .{ .txid = sc.txid, .format = .raw, .raw = sc.raw, .tx = sc.tx },
-    }) });
-    const ingested0 = inst.wire_.ingested.items.len;
-    const r = try inst.route(both);
-    try std.testing.expect(r == .refused);
-    try std.testing.expectEqualStrings(try spentText(a, t1.txid, 0, sa.txid), r.refused);
-    try std.testing.expectEqual(ingested0, inst.wire_.ingested.items.len);
-    try std.testing.expect(!(try inst.pending(se.txid)) and !(try inst.pending(sc.txid)));
-    var ch = try inst.chain();
-    try std.testing.expect(!(try ch.holds(se.txid)) and !(try ch.holds(sc.txid)));
-}
 
 test "the proof wins (0.26.0, D4): a subject the chain state marks rejected is admitted when its BEEF carries a valid proof; without one still `TransactionRejected`" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5119,47 +3533,22 @@ test "the proof wins (0.26.0, D4): a subject the chain state marks rejected is a
     _ = try inst.submitted(bytes);
     _ = try inst.chainStatus(t.txid, "REJECTED", null);
     _ = try inst.answer(t.txid, .{ .rejected = "REJECTED" });
-    try std.testing.expectEqualStrings("TransactionRejected", (try inst.route(bytes)).nothing);
-    // Mined at 2: the BEEF with its proof, submitted again by HTTP.
+    try std.testing.expectEqualStrings("TransactionRejected", (try inst.admits(bytes)).?);
+    // Mined at 2: the BEEF with its proof, submitted again (the public row).
     const m2 = try minedAlone(a, f.h1, 2, t);
     try inst.headers(&.{&m2.header});
-    const c1 = try inst.http(try httpReq(a, m2.beef, "proved"), false);
-    try std.testing.expect(c1 == .admitted); // 0.28.0: admitted in the handler's call
-    const done = c1.admitted.done.?;
-    try std.testing.expect(done.admitted);
+    try std.testing.expect((try inst.admits(m2.beef)) == null);
+    const tk = try inst.take(m2.beef);
+    try std.testing.expect(tk.stepped.admitted);
     var ch = try inst.chain();
     try std.testing.expectEqual(c.state.Status.proven, try ch.status(t.txid));
     try std.testing.expect(try inst.applied(t.txid));
-    const ans = try httpAnswer(a, try inst.http(try httpReq(a, m2.beef, "proved"), true));
-    try std.testing.expectEqual(@as(u64, 200), ans.status);
+    // Answered BRC-22's STEAK from the state.
+    var st = try inst.load();
+    const ans = try routes.submitAnswer(a, &st, tk, inst.topics);
+    try std.testing.expectEqual(@as(u64, 200), ans.getUint("status").?);
 }
 
-test "POST /submit again after a proof overrode a rejection (0.26.1, skein-sdk 0.21.0): not answered `rejected` from the settlement the proof overrode" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const k = try keys(0x42);
-    const f = try fund(a, 0x7a, 1, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
-    // A transaction the chain app holds (taken in by another path), rejected, then proven.
-    const t = try spend(a, &f.tx, 0, &.{.{ 1, &k.p2pkh }}, k.priv);
-    const bytes = try withFund(a, f, t);
-    _ = try inst.ingest(bytes);
-    _ = try inst.chainStatus(t.txid, "REJECTED", null);
-    var ch = try inst.chain();
-    try std.testing.expectEqual(c.state.Status.rejected, try ch.status(t.txid));
-    const m2 = try minedAlone(a, f.h1, 2, t);
-    try inst.headers(&.{&m2.header});
-    try std.testing.expectEqual(Chain.Outcome.proven, try inst.chainStatus(t.txid, "MINED", try soloPath(a, 2, t.txid)));
-    ch = try inst.chain();
-    try std.testing.expectEqual(c.state.Status.proven, try ch.status(t.txid));
-    try std.testing.expect((try ch.settlementCid(t.txid)) != null); // the record the proof overrode, still read
-    const ans = try httpAnswer(a, try inst.http(try httpReq(a, bytes, "after the proof"), true));
-    try std.testing.expectEqual(@as(u64, 200), ans.status);
-}
 
 test "the in-VM intake (0.28.0, David 2026-11-11): a program of the instance hands a transaction to its overlay in its own step — the same intake, the chain app's ingest and the admission in that step, the call returns the verdict; judged before; InputSpent; undecided records nothing" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -5173,19 +3562,15 @@ test "the in-VM intake (0.28.0, David 2026-11-11): a program of the instance han
     // Admitted: the verdict with its STEAK, status pending; ingested and subscribed in the call; no
     // message, no thread resting, no submitter answered.
     const parent = try withFund(a, x.f, x.t1);
-    const sent0 = inst.wire_.sent.items.len;
     const calls0 = inst.wire_.ingested.items.len;
     const v = try inst.intake(try submitArgs(a, parent));
     try std.testing.expectEqualStrings("admitted", v.getText("state").?);
     try std.testing.expectEqualStrings("pending", v.getText("status").?);
     try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), v.getText("txid").?);
     try expectUints(&.{0}, v.get("steak").?.get("tm_demo").?.get("outputsToAdmit"));
-    try std.testing.expectEqual(calls0 + 2, inst.wire_.ingested.items.len); // the funding (an item) and t1
-    try std.testing.expectEqual(sent0, inst.wire_.sent.items.len);
-    try std.testing.expectEqual(@as(usize, 0), inst.wire_.answers.items.len);
+    try std.testing.expectEqual(calls0 + 1, inst.wire_.ingested.items.len); // the BEEF, whole, once
     try std.testing.expect(try inst.applied(x.t1.txid));
     try std.testing.expect(inst.wire_.subscribed(try submit.chainTxName(a, x.t1.txid)));
-    try std.testing.expect(!inst.wire_.restedOnChainTx());
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(x.t1.txid));
     // Its later rejection reaches it by the subscription, as any submission's.
     var ch = try inst.chain();
@@ -5197,28 +3582,24 @@ test "the in-VM intake (0.28.0, David 2026-11-11): a program of the instance han
     try std.testing.expectEqualStrings("admitted", again.getText("state").?);
     try std.testing.expectEqual(n, inst.count("identify"));
 
-    // A second spender of t1's token while t1's first spender (t2) is held: refused InputSpent, the
-    // input and its spender named; nothing to the chain app.
+    // A spend of t1's token: admitted. (skein next: a second spender of a held coin is refused by the
+    // chain app's recheck `chain.unspent` on the arrival's row, not by the intake.)
     try std.testing.expectEqualStrings("admitted", (try inst.intake(try submitArgs(a, try atomic(a, x.t2)))).getText("state").?);
-    const rival = try spend(a, &x.t1.tx, 0, &.{.{ 2, &x.k.token }}, x.k.priv);
     const calls1 = inst.wire_.ingested.items.len;
-    const refused = try inst.intake(try submitArgs(a, try atomic(a, rival)));
-    try std.testing.expectEqualStrings("rejected", refused.getText("state").?);
-    try std.testing.expectEqualStrings(try spentText(a, x.t1.txid, 0, x.t2.txid), refused.getText("reason").?);
-    try std.testing.expectEqual(calls1, inst.wire_.ingested.items.len);
 
-    // Lacking a parent: undecided, the parent named — nothing recorded, nothing rests, nothing ingested.
+    // Lacking a parent (unproven, its source nowhere): a BEEF with a missing source — the chain app
+    // refuses it (SPEC 7: never undecided), nothing recorded.
     const k2 = try keys(0x43);
     const f2 = try fund(a, 0x91, 1, &k2.p2pkh);
     const orphan_parent = try spend(a, &f2.tx, 0, &.{.{ 1, &k2.token }}, k2.priv);
     const orphan = try spend(a, &orphan_parent.tx, 0, &.{.{ 1, &k2.token }}, k2.priv);
-    const rests0 = inst.wire_.rests.items.len;
     const u = try inst.intake(try submitArgs(a, try atomic(a, orphan)));
-    try std.testing.expectEqualStrings("undecided", u.getText("state").?);
-    try std.testing.expectEqualStrings(&hdr.toHex(orphan_parent.txid), u.getArray("waiting").?[0].text);
+    try std.testing.expectEqualStrings("rejected", u.getText("state").?);
+    try std.testing.expectEqualStrings("MissingInput", u.getText("reason").?);
     try std.testing.expect(!(try inst.pending(orphan.txid)));
-    try std.testing.expectEqual(rests0, inst.wire_.rests.items.len);
-    try std.testing.expectEqual(calls1, inst.wire_.ingested.items.len);
+    var chk = try inst.chain();
+    try std.testing.expect(!(try chk.holds(orphan.txid)));
+    _ = calls1;
 
     // Not that shape, or no topic served: rejected, nothing done.
     try std.testing.expectEqualStrings("rejected", (try inst.intake(try mapOf(a, &.{}))).getText("state").?);
@@ -5266,7 +3647,7 @@ fn brokenSpend(a: Allocator, t: Spent) !Spent {
     return .{ .tx = try bsvz.transaction.Transaction.parse(a, raw), .raw = raw, .txid = beef.txidOf(raw) };
 }
 
-const HeldRun = struct { routed: std.meta.Tag(submit.Routed), items: usize, identify: usize, admitted: bool, records: usize, keeps: usize, subject_items: usize };
+const HeldRun = struct { admits: bool, items: usize, identify: usize, admitted: bool, records: usize, keeps: usize, subject_items: usize };
 
 /// The funding proven and held; N plain spends over it held unmined by the chain app alone (never
 /// judged here), each with a failing script (put straight into the chain state: never run again);
@@ -5299,29 +3680,32 @@ fn heldRun(n: usize, raw_held: bool, envelope: bool) !HeldRun {
     for (held.items) |t| try es.append(a, if (raw_held) .{ .txid = t.txid, .format = .raw, .raw = t.raw, .tx = t.tx } else .{ .txid = t.txid, .format = .txid_only });
     try es.append(a, .{ .txid = s.txid, .format = .raw, .raw = s.raw, .tx = s.tx });
     const wire = try beef.serialize(a, .{ .version = beef.V2, .atomic = s.txid, .bumps = if (raw_held) f.bumps else &.{}, .entries = es.items });
-    const r = if (envelope) try inst.routeEnvelope(try pointerOf(a, ms.store(), wire)) else try inst.route(wire);
-    var out: HeldRun = .{ .routed = r, .items = 0, .identify = inst.count("identify"), .admitted = false, .records = 0, .keeps = 0, .subject_items = 0 };
-    if (r != .admit) return out;
-    const items = try submit.itemsOf(a, r.admit.event);
+    const input: submit.Input = if (envelope) .{ .envelope = try pointerOf(a, ms.store(), wire) } else .{ .bytes = wire };
+    const ok = (try inst.admitsWith(input)) == null;
+    var out: HeldRun = .{ .admits = ok, .items = 0, .identify = inst.count("identify"), .admitted = false, .records = 0, .keeps = 0, .subject_items = 0 };
+    if (!ok) return out;
+    var kc = KeepCount{ .inner = ms.store() };
+    inst.chain_store = kc.store();
+    const t = try inst.takeWith(input);
+    const items = try submit.itemsOf(a, try ms.store().getValue(a, t.submission.?));
     out.items = items.len;
     for (items) |it| if (std.mem.eql(u8, &it.txid, &s.txid)) {
         out.subject_items += 1;
     };
-    var kc = KeepCount{ .inner = ms.store() };
-    inst.chain_store = kc.store();
-    const done = try inst.begin(r.admit.event);
+    out.identify = inst.count("identify") - out.identify;
+    const done = t.stepped;
     out.admitted = done.admitted;
     out.records = done.records.len;
     out.keeps = kc.keeps;
     var ch2 = try inst.chain();
-    for (held.items) |t| try std.testing.expectEqual(c.state.Status.unproven, try ch2.status(t.txid));
+    for (held.items) |hx| try std.testing.expectEqual(c.state.Status.unproven, try ch2.status(hx.txid));
     return out;
 }
 
 test "0.28.1 a submission carrying N held raw entries is judged as the same with them txid-only: no scripts, no identify, no item for them; counts independent of N" {
     inline for (.{ false, true }) |envelope| {
         const base = try heldRun(1, false, envelope);
-        try std.testing.expectEqual(std.meta.Tag(submit.Routed).admit, base.routed);
+        try std.testing.expect(base.admits);
         try std.testing.expectEqual(@as(usize, 1), base.items); // the subject alone
         try std.testing.expectEqual(@as(usize, 1), base.subject_items);
         try std.testing.expectEqual(@as(usize, 1), base.identify); // the subject alone
@@ -5372,21 +3756,235 @@ test "0.28.1 a held unmined entry carried raw with a BUMP we lack, beside a new 
             .{ .txid = p.txid, .format = .raw_with_bump, .bump = 1, .raw = p.raw, .tx = p.tx },
             .{ .txid = s.txid, .format = .raw, .raw = s.raw, .tx = s.tx },
         }) });
-        try std.testing.expectEqualStrings("RootMismatch", (try inst.route(bad)).refused);
+        // skein next: the chain app's (chain.beef before the entry; here its ingest, records first).
+        const tb = try inst.take(bad);
+        try std.testing.expectEqual(submit.Outcome.rejected, tb.outcome);
+        try std.testing.expectEqualStrings("RootMismatch", tb.reason.?);
     }
     const before = inst.count("identify");
-    const r = try inst.route(wire);
-    try std.testing.expect(r == .admit);
+    try std.testing.expect((try inst.admits(wire)) == null);
     try std.testing.expectEqual(before + 1, inst.count("identify")); // the subject alone
-    const items = try submit.itemsOf(a, r.admit.event);
+    const t = try inst.take(wire);
+    const items = try submit.itemsOf(a, try ms.store().getValue(a, t.submission.?));
     try std.testing.expectEqual(@as(usize, 1), items.len);
-    const done = try inst.begin(r.admit.event);
+    const done = t.stepped;
     try std.testing.expect(done.admitted);
     // The chain app's ingest linked P (its `chain/proof` fact raised by the chain app), P proven.
     var linked_p = false;
-    for (inst.unsettled.items) |t| linked_p = linked_p or std.mem.eql(u8, &t, &p.txid);
+    for (inst.unsettled.items) |ux| linked_p = linked_p or std.mem.eql(u8, &ux, &p.txid);
     try std.testing.expect(linked_p);
     var ch = try inst.chain();
     try std.testing.expectEqual(c.state.Status.proven, try ch.status(p.txid));
     try std.testing.expect(try inst.applied(s.txid));
+}
+
+// ---------------------------------------------------------------- undecided (skein next, SPEC 7)
+
+/// The facts emitted so far (their count): a step that changes nothing emits none.
+fn factCount(inst: *Instance) usize {
+    return inst.wire_.facts.items.len;
+}
+
+test "skein next: the public row refuses what a topic cannot rule on now (undecided), nothing persisted; the in-VM intake refuses a would-be-undecided swap before recording" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const x = try strictChain(a, &inst);
+    _ = try inst.take(x.bf); // F recorded (the sync row): no token, taken by none
+    const before = try inst.snapshot();
+    const why = (try inst.admits(x.b2)).?;
+    try std.testing.expect(std.mem.startsWith(u8, why, "Undecided"));
+    try std.testing.expectEqual(before.count(), ms.count());
+    // The in-VM intake (a swap is a public-kind arrival): refused before anything is recorded.
+    const calls0 = inst.wire_.ingested.items.len;
+    const u = try inst.intake(try submitArgs(a, x.b2));
+    try std.testing.expectEqualStrings("undecided", u.getText("state").?);
+    try std.testing.expectEqualStrings(&hdr.toHex(x.t1.txid), u.getArray("waiting").?[0].text);
+    try std.testing.expectEqual(calls0, inst.wire_.ingested.items.len);
+    var ch = try inst.chain();
+    try std.testing.expect(!(try ch.holds(x.t2.txid)));
+    try std.testing.expect(!(try inst.pending(x.t2.txid)));
+}
+
+test "skein next: sync leaves a child undecided before its parent (recorded first, marked); the parent's admission launches its re-judge, a separate step; a repeated delivery changes nothing; a rejected spender is not admitted" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const x = try strictChain(a, &inst);
+    _ = try inst.take(x.bf);
+
+    // t2 (mined, its parent t1 not held): recorded by the chain app, undecided here, no verdict.
+    const r2 = try inst.take(x.b2);
+    try std.testing.expectEqual(submit.Outcome.undecided, r2.outcome);
+    var ch = try inst.chain();
+    try std.testing.expect(try ch.holds(x.t2.txid));
+    try std.testing.expect(try inst.undecided(x.t2.txid));
+    try std.testing.expect(!(try inst.applied(x.t2.txid)));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"undecided"}), inst.wire_.verdicts(x.t2.txid));
+    try std.testing.expect(inst.wire_.subscribed(try submit.chainTxName(a, x.t2.txid)));
+    try std.testing.expectEqual(@as(usize, 0), inst.wire_.launches.items.len);
+    var st = try inst.load();
+    try std.testing.expectEqual(@as(usize, 0), try st.ch.map("rejected").count()); // nothing rejected
+
+    // The same delivery again: recognised, nothing changes — no judgement, no fact, the marker kept.
+    const ids = inst.count("identify");
+    const facts = factCount(&inst);
+    var st1 = try inst.load();
+    const pend = (try st1.pendingRecord(x.t2.txid)).?;
+    const again = try inst.take(x.b2);
+    try std.testing.expectEqual(submit.Outcome.repeated, again.outcome);
+    try std.testing.expectEqual(ids, inst.count("identify"));
+    try std.testing.expectEqual(facts, factCount(&inst));
+    var st2 = try inst.load();
+    try std.testing.expectEqualDeep(pend, (try st2.pendingRecord(x.t2.txid)).?);
+
+    // t1 (the parent) arrives: admitted in its own step; that step judges only t1 and launches t2's re-judge.
+    const ids1 = inst.count("identify");
+    const r1 = try inst.take(x.b1);
+    try std.testing.expectEqual(submit.Outcome.admitted, r1.outcome);
+    try std.testing.expectEqual(ids1 + 1, inst.count("identify"));
+    try std.testing.expectEqual(@as(usize, 1), r1.stepped.launched);
+    try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
+    try std.testing.expectEqualSlices(u8, &x.t2.txid, &inst.wire_.launches.items[0]);
+    try std.testing.expect(try inst.undecided(x.t2.txid)); // not judged in t1's step
+
+    // The launched step: t2 judged, admitted, the marker cleared; nothing more launched.
+    const ids2 = inst.count("identify");
+    try std.testing.expectEqual(@as(usize, 1), try inst.runLaunched());
+    try std.testing.expectEqual(ids2 + 1, inst.count("identify"));
+    try std.testing.expect(try inst.applied(x.t2.txid));
+    try std.testing.expect(!(try inst.undecided(x.t2.txid)));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(x.t2.txid));
+    // Nothing is launched for a spender already admitted: t1 seen again changes nothing.
+    try std.testing.expect((try inst.judgeOf(x.b1)).unchanged);
+
+    // A rejected spender is not admitted by its re-judge: t3 (unproven, spending the undecided t2)
+    // undecided, then rejected by the chain app before its launched step runs.
+    var ms2 = c.store.MemStore.init(std.testing.allocator);
+    defer ms2.deinit();
+    var y = try Instance.init(a, &ms2);
+    const z = try strictChain(a, &y);
+    _ = try y.take(z.bf);
+    _ = try y.take(z.b2);
+    const t3 = try spend(a, &z.t2.tx, 0, &.{.{ 1, &z.k.token }}, z.k.priv);
+    try std.testing.expectEqual(submit.Outcome.undecided, (try y.take(try atomic(a, t3))).outcome);
+    _ = try y.chainStatus(t3.txid, "REJECTED", null);
+    _ = try y.take(z.b1);
+    try std.testing.expectEqual(@as(usize, 2), try y.runLaunched()); // t2's step, then t3's (launched by t2's admission)
+    try std.testing.expect(try y.applied(z.t2.txid));
+    try std.testing.expect(!(try y.applied(t3.txid)));
+    try std.testing.expect(try y.undecided(t3.txid)); // its marker stays: nothing decided for it
+}
+
+test "skein next: a grandchild arriving after an undecided child is undecided too (a held undecided source is unheld to the topic); the root's admission releases both, one per step" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const x = try strictChain(a, &inst);
+    const t3 = try spend(a, &x.t2.tx, 0, &.{.{ 1, &x.k.token }}, x.k.priv);
+    var ch0 = try inst.chain();
+    const h3 = (try ch0.chain().at(3)).?.raw;
+    const m3 = try minedAlone(a, h3, 4, t3);
+    try inst.headers(&.{&m3.header});
+    _ = try inst.take(x.bf);
+    try std.testing.expectEqual(submit.Outcome.undecided, (try inst.take(x.b2)).outcome);
+    // t3's source t2 is held (recorded) but undecided here: named unheld — t3 undecided, not judged
+    // on t2's outputs as if t2 were decided.
+    try std.testing.expectEqual(submit.Outcome.undecided, (try inst.take(m3.beef)).outcome);
+    try std.testing.expect(try inst.undecided(t3.txid));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"undecided"}), inst.wire_.verdicts(t3.txid));
+    // The root: t1 admitted → t2's step → t3's step.
+    _ = try inst.take(x.b1);
+    try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
+    try std.testing.expectEqual(@as(usize, 2), try inst.runLaunched());
+    try std.testing.expect(try inst.applied(x.t2.txid));
+    try std.testing.expect(try inst.applied(t3.txid));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(t3.txid));
+}
+
+test "skein next: a chain of 300 undecided transactions, delivered newest first, released one per step when the root arrives — each step judges one transaction and launches at most one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    inst.identify_ = .strict;
+    const k = try keys(0x42);
+    const f = try fund(a, 0x33, 1, &k.p2pkh);
+    try inst.headers(&.{&f.h1});
+    const n = 300;
+    // t[0] a mint from F; t[i] spends t[i-1]'s token; each mined alone at its own height (BUMP only).
+    var txs: [n + 1]Spent = undefined;
+    var beefs: [n + 1][]const u8 = undefined;
+    txs[0] = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    var prev = f.h1;
+    var hs: std.ArrayList([]const u8) = .empty;
+    for (0..n + 1) |i| {
+        if (i > 0) txs[i] = try spend(a, &txs[i - 1].tx, 0, &.{.{ 1, &k.token }}, k.priv);
+        const m = try minedAlone(a, prev, @intCast(i + 2), txs[i]);
+        beefs[i] = m.beef;
+        prev = m.header;
+        try hs.append(a, try a.dupe(u8, &m.header));
+    }
+    try inst.headers(hs.items);
+    _ = try inst.take(try fundBeef(a, f));
+    // Newest first: each undecided (its parent not held, or held but undecided).
+    var i: usize = n;
+    while (i > 0) : (i -= 1) try std.testing.expectEqual(submit.Outcome.undecided, (try inst.take(beefs[i])).outcome);
+    // The root.
+    try std.testing.expectEqual(submit.Outcome.admitted, (try inst.take(beefs[0])).outcome);
+    // Each launched step: one judgement, at most one launch; 300 steps in all, every one admitted.
+    var steps: usize = 0;
+    while (inst.wire_.launches.items.len > 0) {
+        try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
+        const t = inst.wire_.launches.orderedRemove(0);
+        const ids = inst.count("identify");
+        const done = try inst.rejudge(t);
+        try std.testing.expectEqual(ids + 1, inst.count("identify"));
+        try std.testing.expect(done.admitted and done.launched <= 1);
+        steps += 1;
+    }
+    try std.testing.expectEqual(@as(usize, n), steps);
+    for (txs) |t| try std.testing.expect(try inst.applied(t.txid));
+}
+
+test "skein next: a register's seed (the deploy's BEEF) taken in in the register's own step — the chain app records it, the registered topic judges and admits it; no message to the instance" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const s = ms.store();
+    var hm = HeadMap{};
+    const app = try callApp(a, s, &hm, &inst);
+    var f = FakeFx{ .inst = &inst, .hm = &hm };
+    const k = try keys(0x44);
+    const fd = try fund(a, 0x45, 1, &k.p2pkh);
+    try inst.headers(&.{&fd.h1});
+    const mint = try spend(a, &fd.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    const calls0 = inst.wire_.ingested.items.len;
+    const reg = try byCall(a, &f, "register", try mapOf(a, &.{
+        .{ .key = "topic", .value = .{ .text = "tm_seeded" } },
+        .{ .key = "program", .value = .{ .text = "topic-demo" } },
+        .{ .key = "seed", .value = .{ .bytes = try withFund(a, fd, mint) } },
+    }), app.thread);
+    try std.testing.expect(reg.get("error") == null);
+    try std.testing.expectEqual(@as(usize, 1), f.seeds);
+    try std.testing.expectEqual(calls0 + 1, inst.wire_.ingested.items.len); // recorded by the chain app
+    var st = try inst.load();
+    try std.testing.expect(try st.isApplied("tm_seeded", mint.txid));
+    // The result record names what came of the seed.
+    const rec = try s.getValue(a, f.kept.items[f.kept.items.len - 1]);
+    try std.testing.expectEqualStrings("admitted", rec.get("seed").?.getText("outcome").?);
 }

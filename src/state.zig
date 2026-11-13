@@ -22,16 +22,15 @@
 //!                 {form, beef: <pointer record>, subject?, vout?} as a block (shruggr/skein#121,
 //!                 #146), or the raw block of the bytes — for internalizing; a
 //!                 lookup's BEEF is the chain state's, `beefFor`)
-//!   pending    txid → {kind: "submission", txid, submission, event?, wakes?, waiting?}
+//!   pending    txid → {kind: "submission", txid, submission, event?, undecided?: true}
 //!                0.28.0 (David 2026-11-11: no thread is held open per transaction): for each
 //!                transaction a submission handed to the chain app and the chain app holds, the
 //!                context its subscription's step reads (`chain/tx/<txid>` → fn `chainTx`) —
 //!                `submission` the submission's subject (hex), `event` its submit event; kept for the
-//!                transaction's life, as the resting thread was (no in-flight state: it is admitted in
-//!                its intake step). Or a submission paused on parents neither in its BEEF nor held,
-//!                or paused here (undecided: 0.19.0) — `waiting` their txids (hex), `event` the
-//!                submit event to route again, `wakes` the HTTP requests waiting on the pause; its
-//!                thread rests on each one's `<app>/topic/tx/<txid>` (0.24.0)
+//!                transaction's life. skein next (SPEC 7): `undecided: true` — a topic could not rule
+//!                on it (its `MissingParents`): recorded by the chain app, judged again (`rejudge`, a
+//!                launched step) when the overlay admits a transaction whose output it spends; `event`
+//!                the submit event whose BEEF its applied records name. No pause, no waiters.
 //!   views      tp → bytes(40): count (8 bytes, big-endian) ‖ digest (32 bytes)   the topic's VIEW
 //!                DIGEST (0.12.0, David 2026-10-09): `count` the topic's admitted-and-unspent
 //!                outputs, `digest` an order-independent running digest of them — each outpoint's
@@ -359,17 +358,12 @@ pub const State = struct {
 
     /// A pending record's fields (skein-overlay#1). A transaction the chain app holds (0.28.0):
     /// `submission` (the subject of the submission it came in) and `event` (its submit event) — what
-    /// its `chain/tx/<txid>` subscription's step reads. A paused submission: `waiting` (the parents
-    /// neither in its BEEF nor held) and `event` (the submit event, routed again when one of them
-    /// arrives). 0.28.0: no in-flight state (`ingested`, `heard`, `spends` are gone: a transaction
-    /// is admitted in the step that hands it to the chain app).
+    /// its `chain/tx/<txid>` subscription's step reads. skein next (SPEC 7 [P]): `undecided` — a
+    /// topic could not rule on it; it is judged again when a transaction it spends from is admitted.
     pub const Pending = struct {
         submission: ?[32]u8 = null,
-        waiting: []const [32]u8 = &.{},
         event: ?[]const u8 = null,
-        /// The waiters (0.9.1): the `wait` messages of the HTTP requests waiting on a paused
-        /// submission, each answered (`replyTo`) when the pause ends.
-        wakes: []const []const u8 = &.{},
+        undecided: bool = false,
     };
 
     pub fn putPending(self: *State, txid: [32]u8, p: Pending) !void {
@@ -380,17 +374,8 @@ pub const State = struct {
             .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &hdr.toHex(txid)) } },
             .{ .key = "submission", .value = .{ .text = try a.dupe(u8, &hdr.toHex(p.submission orelse txid)) } },
         });
-        if (p.waiting.len > 0) {
-            const ws = try a.alloc(Value, p.waiting.len);
-            for (p.waiting, ws) |w, *o| o.* = .{ .text = try a.dupe(u8, &hdr.toHex(w)) };
-            try fields.append(a, .{ .key = "waiting", .value = .{ .array = ws } });
-        }
         if (p.event) |e| try fields.append(a, .{ .key = "event", .value = .{ .cid = e } });
-        if (p.wakes.len > 0) {
-            const ws = try a.alloc(Value, p.wakes.len);
-            for (p.wakes, ws) |w, *o| o.* = .{ .cid = w };
-            try fields.append(a, .{ .key = "wakes", .value = .{ .array = ws } });
-        }
+        if (p.undecided) try fields.append(a, .{ .key = "undecided", .value = .{ .boolean = true } });
         try self.map("pending").putLink(&txid, try self.store.putValue(a, .{ .map = fields.items }));
     }
 
@@ -406,34 +391,14 @@ pub const State = struct {
         self.ch.now = now;
     }
 
-    /// Whether the submission of this subject is paused on parents it lacks (skein-overlay#1).
-    pub fn isPaused(self: *State, txid: [32]u8) !bool {
+    /// Whether `txid` is recorded here as undecided (skein next, SPEC 7 [P]: the marker on `pending`).
+    pub fn isUndecided(self: *State, txid: [32]u8) !bool {
         const rec = (try self.pendingRecord(txid)) orelse return false;
-        return rec.get("waiting") != null;
+        return rec.getBool("undecided") orelse false;
     }
 
     pub fn dropPending(self: *State, txid: [32]u8) !void {
         _ = try self.map("pending").remove(&txid);
-    }
-
-    /// An input of an unproven transaction already spent by a held one (0.26.0, David 2026-11-09:
-    /// "the only conflict the overlay itself rejects = unmined vs unmined"; a held spender is the
-    /// chain state's — `spendersOf`, any status but rejected; 0.28.0: nothing is in flight, the
-    /// chain state holds every transaction a submission handed it in that same step).
-    pub const Spent = struct { op: [36]u8, by: [32]u8 };
-
-    /// The first input of `tx` (`txid`) that a transaction other than it, held here and not
-    /// rejected, already spends: the outpoint and its spender; null when none.
-    pub fn spentInput(self: *State, txid: [32]u8, tx: Transaction) !?Spent {
-        for (tx.inputs) |in| {
-            const op = store_mod.outpointKey(in.previous_outpoint.txid.bytes, in.previous_outpoint.index);
-            for (try self.ch.spendersOf(op)) |other| {
-                if (std.mem.eql(u8, &other, &txid)) continue;
-                if ((try self.ch.status(other)) == .rejected) continue;
-                return .{ .op = op, .by = other };
-            }
-        }
-        return null;
     }
 
     // ------------------------------------------------------------ judgements
@@ -452,7 +417,7 @@ pub const State = struct {
     /// The input indices of `tx` that spend an output the topic admitted: BRC-22's `previousCoins`.
     /// 0.26.0 (David 2026-11-09: "spent-ness is chain state, not topic state"): the topic's judgement
     /// alone — another held spender of the output does not take it out (an unproven conflicting
-    /// transaction never gets here, refused at intake, `spentInput`; a proven one wins: its proof).
+    /// transaction never gets here, refused at COMMIT by the chain app's `chain.unspent`; a proven one wins: its proof).
     pub fn previousCoins(self: *State, t: []const u8, tx: Transaction) ![]u32 {
         return self.previousCoinsWith(t, tx, &.{});
     }
@@ -1220,119 +1185,6 @@ fn provenAt(d: Decoded, txid: [32]u8) ?u32 {
     return null;
 }
 
-fn rootAtHeight(d: Decoded, height: u32) ?[32]u8 {
-    for (d.bumps) |b| if (b.height == height) return b.root;
-    return null;
-}
-
-/// The parents a submission lacks (skein-overlay#1): for every transaction its BUMPs do not prove,
-/// each input's source that is neither a transaction decoded before it nor held by the chain app;
-/// and each txid-only entry the chain app does not hold. Each once, in BEEF order. Every input
-/// counts, not only those spending outputs live in a topic: an input whose source is missing cannot
-/// have its script verified, and the chain app's ingest refuses the BEEF (`MissingInput`) — and an
-/// output live in a topic is always held (it was admitted on the chain app's answer).
-pub fn missingParents(a: Allocator, ch: *Chain, d: Decoded) ![][32]u8 {
-    var out: std.ArrayList([32]u8) = .empty;
-    const add = struct {
-        fn f(al: Allocator, o: *std.ArrayList([32]u8), t: [32]u8) !void {
-            for (o.items) |x| if (std.mem.eql(u8, &x, &t)) return;
-            try o.append(al, t);
-        }
-    }.f;
-    for (d.txid_only) |t| if (!(try ch.holds(t))) try add(a, &out, t);
-    for (d.txs, 0..) |t, i| {
-        if (provenAt(d, t.txid) != null) continue;
-        const tx = Transaction.parse(a, t.raw) catch return error.InvalidBeef;
-        for (tx.inputs) |in| {
-            const src = in.previous_outpoint.txid.bytes;
-            const earlier = for (d.txs[0..i]) |x| {
-                if (std.mem.eql(u8, &x.txid, &src)) break true;
-            } else false;
-            if (earlier or try ch.holds(src)) continue;
-            try add(a, &out, src);
-        }
-    }
-    return out.items;
-}
-
-/// The parents a submission waits on paused here (0.19.0): for every transaction the walk would
-/// judge (the subject and each one before it not paused in a submission of its own), each input's
-/// source that is a submission paused here (`State.isPaused`). The submission pauses on them and is
-/// routed again on their verdict. Each once, in BEEF order. 0.28.0: nothing is in flight (a
-/// transaction handed to the chain app is admitted in that step), so a paused parent is the only
-/// one waited on that is not missing (skein-overlay#6's in-flight parents are gone).
-pub fn heldParents(a: Allocator, st: *State, d: Decoded) ![][32]u8 {
-    var out: std.ArrayList([32]u8) = .empty;
-    for (d.txs) |t| {
-        const is_subject = std.mem.eql(u8, &t.txid, &d.subject);
-        if (!is_subject and try st.isPaused(t.txid)) continue; // its own submission's: not judged here
-        const tx = Transaction.parse(a, t.raw) catch return error.InvalidBeef;
-        for (tx.inputs) |in| {
-            const src = in.previous_outpoint.txid.bytes;
-            if (!(try st.isPaused(src))) continue;
-            for (out.items) |x| {
-                if (std.mem.eql(u8, &x, &src)) break;
-            } else try out.append(a, src);
-        }
-        if (is_subject) break;
-    }
-    return out.items;
-}
-
-/// SPV over the decoded records (#50), against the chain state's headers (read only): every BUMP's
-/// root is our header's at its height (an unknown height is refused) and each proven transaction is
-/// reached from it through the merkle nodes; every other transaction's inputs come from a
-/// transaction decoded before it or held by the chain app, read through `get`, with their scripts
-/// verified; a txid-only entry names a transaction the chain holds. A subject the chain has
-/// rejected is refused unless the BEEF proves it (0.26.0: the proof wins). Double spends are the
-/// route's (`State.spentInput`, for every unproven transaction it would ingest). → the subject.
-/// `door`: the kernel's door proved the BUMPs (shruggr/skein#121: a pointer record, `decodeRecord`):
-/// they are not proven again.
-pub fn verifyDecoded(a: Allocator, s: Store, ch: *Chain, d: Decoded, door: bool) !Subject {
-    if (!door) {
-        for (d.bumps) |b| {
-            const want = (try ch.chain().rootAt(b.height)) orelse return error.UnknownHeader;
-            if (!std.mem.eql(u8, &want, &b.root)) return error.RootMismatch;
-        }
-        for (d.proven) |p| {
-            const root = rootAtHeight(d, p.height) orelse return error.NotInBump;
-            if ((try merkle.pathFor(a, s, root, p.height, p.txid, p.pos)) == null) return error.NotInBump;
-        }
-    }
-    for (d.txid_only) |t| if ((try ch.txRaw(t)) == null) return error.UnknownTxidOnly;
-    for (d.txs, 0..) |t, i| {
-        if (provenAt(d, t.txid) != null) continue;
-        const sub = try subjectOf(a, s, t.txid);
-        for (sub.tx.inputs, 0..) |in, k| {
-            const src_txid = in.previous_outpoint.txid.bytes;
-            const earlier = for (d.txs[0..i]) |x| {
-                if (std.mem.eql(u8, &x.txid, &src_txid)) break true;
-            } else false;
-            if (!earlier and !(try ch.holds(src_txid))) return error.MissingInput;
-            const src = try subjectOf(a, s, src_txid);
-            if (in.previous_outpoint.index >= src.tx.outputs.len) return error.MissingInput;
-            const ok = bsvz.script.interpreter.verifyPrevout(.{
-                .allocator = a,
-                .tx = &sub.tx,
-                .input_index = k,
-                .previous_output = src.tx.outputs[in.previous_outpoint.index],
-                .unlocking_script = in.unlocking_script,
-            }) catch false;
-            if (!ok) return error.ScriptFailed;
-        }
-    }
-    const subject = try subjectOf(a, s, d.subject);
-    // 0.26.0 (David 2026-11-09: "what has a valid proof is what wins"): a subject the chain state
-    // has rejected is refused only when the BEEF carries no proof of it.
-    if ((try ch.status(d.subject)) == .rejected and provenAt(d, d.subject) == null) return error.TransactionRejected;
-    return subject;
-}
-
-/// Whether the decoded BEEF's subject is proven: by a BUMP of the BEEF, or in the chain state.
-pub fn subjectProven(ch: *Chain, d: Decoded) !bool {
-    if (provenAt(d, d.subject) != null) return true;
-    return (try ch.status(d.subject)) == .proven;
-}
 
 // ---------------------------------------------------------------- a submission's bytes, kept
 
@@ -1345,54 +1197,6 @@ pub fn putRaw(a: Allocator, s: Store, bytes: []const u8) ![]const u8 {
     const out = try a.dupe(u8, &cid);
     try s.putBlock(out, bytes);
     return out;
-}
-
-/// The Atomic BEEF (V2) of one transaction a submission's BEEF carries (skein-overlay#1: each
-/// transaction judged before the subject is ingested on its own, so the chain app answers for it):
-/// the transaction and its ancestors in that BEEF, in its order, back to the ones its BUMPs prove
-/// (and txid-only entries); the BUMPs those name. Nothing is added that the BEEF did not carry.
-pub fn atomicFor(a: Allocator, bytes: []const u8, txid: [32]u8) ![]const u8 {
-    // Parents first (a writer's order sorted): the walk back from `txid` reaches every ancestor.
-    const b = beef_mod.sorted(a, beef_mod.parse(a, bytes) catch return error.InvalidBeef) catch return error.InvalidBeef;
-    const keep = try a.alloc(bool, b.entries.len);
-    @memset(keep, false);
-    const at = b.indexOf(txid) orelse return error.InvalidBeef;
-    keep[at] = true;
-    var i = at + 1;
-    while (i > 0) {
-        i -= 1;
-        if (!keep[i]) continue;
-        const e = b.entries[i];
-        if (e.format != .raw) continue; // proven by its BUMP, or txid-only: no further
-        if (provedIn(b, e.txid) != null) continue;
-        for ((e.tx orelse return error.InvalidBeef).inputs) |in| {
-            if (b.indexOf(in.previous_outpoint.txid.bytes)) |j| keep[j] = true;
-        }
-    }
-    var bumps: std.ArrayList(bsvz.spv.MerklePath) = .empty;
-    const remap = try a.alloc(?usize, b.bumps.len);
-    @memset(remap, null);
-    var entries: std.ArrayList(beef_mod.Entry) = .empty;
-    for (b.entries, keep) |e, k| {
-        if (!k) continue;
-        var out = e;
-        const bi = e.bump orelse provedIn(b, e.txid);
-        if (bi) |x| {
-            if (remap[x] == null) {
-                remap[x] = bumps.items.len;
-                try bumps.append(a, b.bumps[x]);
-            }
-            if (e.bump != null) out.bump = remap[x];
-        }
-        try entries.append(a, out);
-    }
-    return beef_mod.serialize(a, .{ .version = beef_mod.V2, .atomic = txid, .bumps = bumps.items, .entries = entries.items });
-}
-
-/// The BUMP of a BEEF that flags this txid as a transaction, if any.
-fn provedIn(b: beef_mod.Beef, txid: [32]u8) ?usize {
-    for (b.bumps, 0..) |p, i| if (flagged(p, txid)) return i;
-    return null;
 }
 
 // ---------------------------------------------------------------- BEEF out (a lookup's answer), from the chain state

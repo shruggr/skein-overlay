@@ -19,100 +19,116 @@
             "tm_demo"
           ]
         }
-      },
-      "gossip": {
-        "tm_demo": true
       }
     }
   },
   "requires": [
     "chain/1"
   ],
-  "filters": {
-    "listTopicManagers": "overlay.listTopicManagers",
-    "listLookupServiceProviders": "overlay.listLookupServiceProviders",
-    "topicDocumentation": "overlay.topicDocumentation",
-    "lookupDocumentation": "overlay.lookupDocumentation",
-    "holds": "overlay.holds",
-    "anchors": "overlay.anchors",
-    "admitted": "overlay.admitted",
-    "sync": "overlay.sync"
-  },
-  "roles": {
-    "root": [
-      "register",
-      "registerLookup",
-      "deregisterLookup"
-    ]
-  },
+  "roles": {},
   "routes": [
     {
-      "address": "register",
-      "handler": "overlay.register"
-    },
-    {
-      "address": "submit",
-      "filters": [
-        "kernel.beef"
+      "kind": "request",
+      "path": "/overlay/submit",
+      "role": "anyone",
+      "checks": [
+        "chain.beef",
+        "overlay.admits"
       ],
+      "recheck": "chain.unspent",
       "handler": "overlay.submit"
     },
     {
-      "transport": "http",
-      "address": "/listTopicManagers",
-      "filters": [
-        "listTopicManagers"
-      ]
+      "kind": "request",
+      "path": "/overlay/sync",
+      "role": "anyone",
+      "checks": [
+        "chain.beef"
+      ],
+      "recheck": "chain.unspent",
+      "handler": "overlay.syncIntake"
     },
     {
-      "transport": "http",
-      "address": "/listLookupServiceProviders",
-      "filters": [
-        "listLookupServiceProviders"
-      ]
+      "kind": "request",
+      "path": "/overlay/register",
+      "role": "root",
+      "checks": [
+        "chain.beef"
+      ],
+      "handler": "overlay.register"
     },
     {
-      "transport": "http",
-      "address": "/getDocumentationForTopicManager",
-      "filters": [
-        "topicDocumentation"
-      ]
+      "kind": "request",
+      "path": "/overlay/deregister",
+      "role": "root",
+      "handler": "overlay.deregister"
     },
     {
-      "transport": "http",
-      "address": "/getDocumentationForLookupServiceProvider",
-      "filters": [
-        "lookupDocumentation"
-      ]
+      "kind": "request",
+      "path": "/overlay/registerLookup",
+      "role": "root",
+      "handler": "overlay.registerLookup"
     },
     {
-      "transport": "http",
-      "address": "/holds",
-      "filters": [
-        "holds"
-      ]
+      "kind": "request",
+      "path": "/overlay/deregisterLookup",
+      "role": "root",
+      "handler": "overlay.deregisterLookup"
     },
     {
-      "transport": "http",
-      "address": "/anchors",
-      "filters": [
-        "anchors"
-      ]
+      "kind": "read",
+      "path": "/overlay/lookup",
+      "role": "anyone",
+      "handler": "overlay.lookup"
     },
     {
-      "transport": "http",
-      "address": "/admitted",
-      "filters": [
-        "admitted"
-      ]
+      "kind": "read",
+      "path": "/overlay/listTopicManagers",
+      "role": "anyone",
+      "handler": "overlay.listTopicManagers"
     },
     {
-      "transport": "libp2p",
-      "address": "/skein/overlay/sync/1.0.0",
-      "filters": [
-        "sync"
-      ]
+      "kind": "read",
+      "path": "/overlay/listLookupServiceProviders",
+      "role": "anyone",
+      "handler": "overlay.listLookupServiceProviders"
+    },
+    {
+      "kind": "read",
+      "path": "/overlay/getDocumentationForTopicManager",
+      "role": "anyone",
+      "handler": "overlay.topicDocumentation"
+    },
+    {
+      "kind": "read",
+      "path": "/overlay/getDocumentationForLookupServiceProvider",
+      "role": "anyone",
+      "handler": "overlay.lookupDocumentation"
+    },
+    {
+      "kind": "read",
+      "path": "/overlay/holds",
+      "role": "anyone",
+      "handler": "overlay.holds"
+    },
+    {
+      "kind": "read",
+      "path": "/overlay/anchors",
+      "role": "anyone",
+      "handler": "overlay.anchors"
+    },
+    {
+      "kind": "read",
+      "path": "/overlay/admitted",
+      "role": "anyone",
+      "handler": "overlay.admitted"
+    },
+    {
+      "kind": "read",
+      "path": "/overlay/syncFrame",
+      "role": "anyone",
+      "handler": "overlay.sync"
     }
   ],
-  "description": "Overlay services (BRC-22 submit, BRC-24 lookup; docs/OVERLAY.md): the engine judges submissions with the app's topic managers, hands each to the chain app by an in-VM call of its ingest (0.26.0; shruggr/skein-chain 0.10.0, required: chain/1) and admits it on the chain state the call left and on the chain app's fact chain/tx/<txid> (seen or mined; 0.24.0: the submission's thread rests on it for the transaction's life, skein 0.5.4 — mined places it, seen after a reorg (reason reorged) moves it back to the tail, a later rejection unwinds it; 0.26.0: an unproven transaction spending a coin a held transaction already spends is refused at intake, InputSpent, naming the spender; a proven one is never refused and is judged with the coin; 0.25.0: every wake reads the chain state, a rejection deletes nothing and a later proof admits it; no watch; no proofs by gossip); its verdicts are facts, <app>/topic/tx/<txid> {verdict: undecided | admitted | rejected | reverted} and <app>/topic/output/<txid>.<vout> {state: admitted | spent | reverted, spentBy?}, keeps what its topics admitted under <app>/state, and answers lookups, its listings, its documentation and /holds (whether its state reaches a transaction: an admitted output's, a retained coin's, or one an admittance names as ancillary; skein-overlay#4) as read routes (the engine's functions run as filters over the current state: anyone, signed or not, nothing logged; shruggr/skein#143). The overlay sync protocol, libp2p /skein/overlay/sync/1.0.0 (shruggr/skein#150), is answered through the front door by the engine's filter sync on that row (0.15.0, skein-overlay#5): one dag-cbor frame in, one out \u2014 the locator (the highest height where the peer's anchors agree with ours, our genesis and tip), the admitted lists by height range, a transaction's Atomic BEEF, and (0.20.0) the tail: the topic's admitted transactions not mined, in admission order \u2014 over the current state, nothing written, nothing logged; an app that declares no such row does not serve sync. A submission is a message {fn: \"submit\", args: {beef, topics}} into the box <app>/submit (kernel.beef: anyone whose BEEF validates), or POST /submit (BRC-22, synchronous: the STEAK); the submitter is answered by message in its box: admitted (status pending, the STEAK), then each proof, or rejected (shruggr/skein#112); a submission lacking a parent pauses on it (0.20.0: nothing is asked of anyone; the parent arrives by any path), its thread resting on the parent's verdict fact and routing it again when it comes (0.24.0); one whose parent is held but not yet admitted pauses on it the same way (0.15.1, skein-overlay#6); one a topic manager cannot decide (it fails MissingParents naming the input sources it cannot read) is never rejected: it pauses on them, and is judged again as each arrives (0.19.0); tm_demo and ls_demo are its example topic manager and lookup service (ls_demo's index under <app>/ls_demo). Its configuration is config.overlay, read from the app record <app>/app at every step; the install derives its wiring from it: the http route /submit (kernel.beef), the read route /lookup (the filter lookup, the engine's), libp2p <topic> ({kind: \"admit\", txid, topics} announcements, published once per admission and read by the host, which fetches the BEEF from the announcing peer: 0.20.0, the BEEF never travels the mesh; 0.25.1: no receive row — the host submits each BEEF it fetches as the submit message {fn: \"submit\", args: {beef, topics: [<the topic it fetched it for>]}} in <app>/submit, signed as the instance itself), and the box <app> as an event route (POST /submit's admitted submit events) and a mailbox route (its own wait and rebeat, the engine taking only the instance's own messages there). Topics may also be registered at runtime: {fn: \"register\", args: {topic, program}} / {fn: \"deregister\", args: {topic}} in the box <app>/register (refused in any other box), or (0.18.0) as a call from a program of the instance in its step, fn register / deregister / registerLookup / deregisterLookup with the args as arg, answered {fn, result} or {fn, error}: the set under <app>/topics; subscribe / unsubscribe events for <topic>, and on <topic>-live liveness (the market) and a beacon (the validator) whose body is the topic's view digest {view: {count, digest}} and the record of the head <app>/terms when the app has written one (0.16.0: opaque, copied as terms; the record null, a market only), else config.overlay.terms, the initial value (0.17.0; neither: a market only), re-declared when it changes and, on {fn: \"rebeat\"} in box <app> from the instance itself (sent by the terms' writer), for every registered topic (0.12.0: every skein is both, always; config.overlay.market {window} / .validator {every} give the ms, else 300 000 / 120 000: 0.20.0). A topic in config.overlay.topics and a lookup service in config.overlay.lookups beat likewise (0.17.0, skein-overlay#8): declared on the engine's first step that sees them (the set under <app>/configured), undeclared when the config drops them. Lookup services likewise, by their own pair of calls (0.11.0): {fn: \"registerLookup\", args: {service, program, topics?}} / {fn: \"deregisterLookup\", args: {service}} in the same box, the set under <app>/lookups, served as config.overlay.lookups is (an unregistered name is not supported); the hooks reach each lookup program once per admitted transaction and topic, whatever its names, and a program keeps one index; each registered service keeps liveness and beats on <service>-live, its body the lookup program's own (fn beat; a hook may answer a new one). The box register's route is the handler overlay.register, gated by the role root (roles: {root: [register, registerLookup, deregisterLookup]}). Root may also answer /submit and /lookup at the skein's origin root with two root routes to this app's submit handler and lookup filter (docs/OVERLAY.md \"Root routes\")."
+  "description": "Overlay services (BRC-22 submit, BRC-24 lookup; docs/OVERLAY.md). skein next (SPEC 7): every BEEF enters through the chain app (required: chain/1). Two request rows, both content-proven (role anyone), the body just the BEEF, no topics handed in — every topic this overlay serves judges it: /overlay/submit (public: checks chain.beef then overlay.admits — a served topic admits the subject now, else refused, nothing persisted; recheck chain.unspent), answered BRC-22's STEAK; /overlay/sync (what the host fetched from a peer: checks chain.beef, recheck chain.unspent; may be left undecided), answered {txid, verdict}. In the step the chain app records the BEEF first (an in-VM call of its ingest), then the overlay judges. A valid BEEF a topic cannot rule on (its MissingParents) is undecided: recorded, marked (pending undecided), the fact <app>/topic/tx/<txid> {verdict: undecided}; a source held but undecided is unheld to the topic, so its child is undecided too; a repeated delivery of an undecided transaction changes nothing. When the overlay admits a transaction it launches one re-judge step per held spender recorded as undecided (one transaction per step). Its verdicts are facts: <app>/topic/tx/<txid> {verdict: undecided | admitted | rejected | reverted; admitted carries topics: {<topic>: {outputsToAdmit, coinsToRetain}}} and <app>/topic/output/<txid>.<vout> {state: admitted | spent | reverted, spentBy?}; later chain facts (chain/tx/<txid>) step its subscription chainTx: mined places, seen (reorged) moves back to the tail, rejected unwinds. Nobody is answered by message; the host announces admissions (no publish). Topic membership: the emitted subscribe {topic} / unsubscribe {topic} events and liveness / beacon on <topic>-live (market and validator, always; config.overlay.market {window} / .validator {every}; the beat body the topic's view digest and the head <app>/terms's record, else config.overlay.terms). Commands as request rows with role root: /overlay/register {topic, program, seed?} (checks chain.beef: the seed, the deploy's BEEF, is taken in in that step, judged by the registered topic), /overlay/deregister {topic}, /overlay/registerLookup {service, program, topics?}, /overlay/deregisterLookup {service}; also by in-VM call from a program of the instance in its step (fn register | deregister | registerLookup | deregisterLookup). Read rows (role anyone, nothing written or logged): /overlay/lookup, /overlay/listTopicManagers, /overlay/listLookupServiceProviders, /overlay/getDocumentationForTopicManager, /overlay/getDocumentationForLookupServiceProvider, /overlay/holds, /overlay/anchors, /overlay/admitted, /overlay/syncFrame (one sync-protocol frame in the body, one answered). The in-VM intake (fn intake {app, beef, topics, offChainValues?}, from a program of the instance in its step: the amm-validator's swap): judged first, a would-be-undecided one refused before recording ({state: undecided, waiting}); else the chain app records it (verified in full there) and it is judged and admitted; answered the verdict. tm_demo and ls_demo are its example topic manager and lookup service."
 }

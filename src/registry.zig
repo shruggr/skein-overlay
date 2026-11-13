@@ -1,9 +1,9 @@
 //! register / deregister / registerLookup / deregisterLookup (topics.zig, lookups.zig): what a
 //! registration does, taken two ways —
 //!
-//!   a message   {fn, args} in the box `<app>/register` (engine.zig; one box per function class,
-//!               shruggr/skein#128): `gate` the refusal of any other box (topics.zig `notHere`);
-//!               answered to the sender by message, the result record the step's (`finish`).
+//!   a request   skein next (SPEC 7 [P]): a request row each (`/<app>/register`, …), `role: "root"`,
+//!               the body dag-cbor `{topic, program, seed?}` (register's row checks `chain.beef`: the
+//!               seed comes as the envelope it wrote); answered by the handler's own answer.
 //!   a call      (0.18.0, skein-overlay#10) fn "register" | "deregister" | "registerLookup" |
 //!               "deregisterLookup", `arg` what the message's `args` is, from a program of the
 //!               instance in a step (an in-VM call, skein docs/VM.md "Calls"; routes.zig `call`):
@@ -16,13 +16,13 @@
 //!               kernel call (no `step`: it writes nothing) is answered `bad-args`, nothing kept.
 //!
 //! Either way the same: the set under `<app>/topics` (`<app>/lookups`), the subscribe / liveness /
-//! beacon events (or their ends) emitted on the step, `seed` submitted (0.25.0); the effects
-//! through `Fx` (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
+//! beacon events (or their ends) emitted on the step, `seed` taken in in this step (skein next: the
+//! intake, submit.zig `take`, judged by the registered topic); the effects through `Fx`
+//! (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
 const std = @import("std");
 const c = @import("chain");
 const config = @import("config.zig");
 const calls = @import("calls.zig");
-const submit = @import("submit.zig");
 const state = @import("state.zig");
 const topics = @import("topics.zig");
 const lookups = @import("lookups.zig");
@@ -37,7 +37,7 @@ const eql = std.mem.eql;
 pub const Loaded = struct { st: state.State, head: ?[]const u8 };
 
 /// What a registration reads and writes: the store and heads, the calls of topic and lookup
-/// programs, the head moves, events, kept records, the overlay's state, messages to the instance.
+/// programs, the head moves, events, kept records, the overlay's state, a seed's intake.
 pub const Fx = struct {
     ctx: *anyopaque,
     store: Store,
@@ -47,7 +47,9 @@ pub const Fx = struct {
     emitFn: *const fn (ctx: *anyopaque, a: Allocator, ev: Value) anyerror![]const u8,
     keepFn: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!void,
     loadFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value) anyerror!Loaded,
-    wireFn: *const fn (ctx: *anyopaque, in: Value) anyerror!submit.Wire,
+    /// A register's seed taken in in this step (submit.zig `take`, judged by `topic` only; `in` the
+    /// step's input with the registered set as written) → `{txid, outcome, reason?}`.
+    seedFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value, topic: []const u8, seed: Value) anyerror!Value,
 
     pub fn advance(self: Fx, name: []const u8, cid: []const u8) !void {
         return self.advanceFn(self.ctx, name, cid);
@@ -61,8 +63,8 @@ pub const Fx = struct {
     pub fn load(self: Fx, a: Allocator, in: Value) !Loaded {
         return self.loadFn(self.ctx, a, in);
     }
-    pub fn wire(self: Fx, in: Value) !submit.Wire {
-        return self.wireFn(self.ctx, in);
+    pub fn seed(self: Fx, a: Allocator, in: Value, t: []const u8, sd: Value) !Value {
+        return self.seedFn(self.ctx, a, in, t, sd);
     }
 };
 
@@ -182,7 +184,7 @@ pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, 
                 try fields.append(a, .{ .key = "topics", .value = .{ .cid = rc } });
             }
             for (d.events) |ev| _ = try fx.emit(a, ev);
-            if (d.seed) |sd| try seeding(a, fx, step, d.answer.getText("topic").?, sd, &fields);
+            if (d.seed) |sd| try seeding(a, fx, step, d.list orelse list, d.answer.getText("topic").?, sd, &fields);
             try fields.appendSlice(a, &.{
                 .{ .key = "topic", .value = d.answer.get("topic").? },
                 .{ .key = "active", .value = d.answer.get("active").? },
@@ -238,20 +240,12 @@ pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8,
     }
 }
 
-/// A register's `seed` (0.25.0, David 2026-11-09): the deploy's BEEF submitted as an ordinary
-/// submission — the message `{fn: "submit", args: {beef: <seed>, topics: [topic]}}` to the instance
-/// itself in the box `<app>/submit` (routes.zig `submitBox`): the topic manager, the chain app's
-/// ingest, the submission's thread on `chain/tx/<txid>`. The result record names the message (`seed`).
-fn seeding(a: Allocator, fx: Fx, step: Value, t: []const u8, seed: Value, fields: *std.ArrayList(cbor.Entry)) !void {
-    const body: Value = .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "fn", .value = .{ .text = "submit" } },
-        .{ .key = "args", .value = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "beef", .value = seed },
-            .{ .key = "topics", .value = .{ .array = try a.dupe(Value, &.{.{ .text = t }}) } },
-        }) } },
-    }) };
-    const m = try (try fx.wire(step)).send(a, try std.fmt.allocPrint(a, "{s}/submit", .{calls.appOf(step)}), body);
-    try fields.append(a, .{ .key = "seed", .value = .{ .cid = m } });
+/// A register's `seed` (0.25.0, David 2026-11-09; skein next, SPEC 7 [P]): the deploy's BEEF taken
+/// in in this step — the chain app records it, the registered topic judges it (the registered set as
+/// written, `list`). The result record names what came of it (`seed`).
+fn seeding(a: Allocator, fx: Fx, step: Value, list: []const topics.Entry, t: []const u8, sd: Value, fields: *std.ArrayList(cbor.Entry)) !void {
+    const got = try fx.seed(a, try config.withTopics(a, step, list), t, sd);
+    try fields.append(a, .{ .key = "seed", .value = got });
 }
 
 // ---------------------------------------------------------------- by call (0.18.0)

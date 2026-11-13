@@ -1,64 +1,26 @@
-//! The overlay's front-door routes (#40): the overlay-express wire contract,
-//! as route handlers the front door calls (an in-VM call with the request;
-//! the app's dispatch rows name them, open (sender `*`), as overlay-express is).
-//! The addresses are the app's own (`/<app>/submit`, …: its BRC-23 base URL).
+//! The overlay's checks, reads and in-VM entries (skein next, SPEC.md section 7): calls of the
+//! engine (input kind "call"), by `fn`:
 //!
-//!   POST /submit      fn "submit"   body BEEF, X-Topics (comma list or JSON array),
-//!                                   x-includes-off-chain-values: true → VarInt(len) ‖ BEEF ‖ off-chain values
-//!                                   → the STEAK {topic: {outputsToAdmit, coinsToRetain, coinsRemoved}}: BRC-22,
-//!                                   synchronous (0.9.1, shruggr/skein#112) — 0.28.0: admitted in this
-//!                                   call and answered at admission; a paused one waits on its pause;
-//!                                   503 + Retry-After when nothing is decided
-//!   libp2p:<topic>    fn "submit"   the announcements mesh (gossip.zig): its `admit` messages are the
-//!                                   host's (0.20.0: announce, then fetch); one that reaches the engine,
-//!                                   or anything else there, is ignored, nothing admitted → {verdict: "ignore"}
-//!   POST /lookup      fn "lookup"   {service, query} (JSON) → {type: "output-list", outputs: [{beef, outputIndex, context?}]}
-//!                                   X-Aggregation: yes → the compact octet-stream form (count, [txid, index, context], one BEEF)
-//!   GET  /listTopicManagers, /listLookupServiceProviders         fn "listTopicManagers" / "listLookupServiceProviders"
-//!   GET  /getDocumentationForTopicManager?manager=…              fn "topicDocumentation"
-//!   GET  /getDocumentationForLookupServiceProvider?lookupService=…  fn "lookupDocumentation"
-//!   GET  /holds?txid=…    fn "holds"   (skein-overlay#4) → {txid, tx: <tx CID>, via: "admitted" | "retained" |
-//!                                   "ancillary" | "judged", outpoint?: {txid, vout}, beef?: hex (0.14.0: the
-//!                                   chain state's Atomic BEEF of it)}, or {} when the state reaches it not
-//!   GET  /anchors?topic=…&heights=…   fn "anchors"   (0.14.0, shruggr/skein#150) → {topic, genesisHeight?,
-//!                                   tipHeight?, anchors: [{height, anchor}]}: the topic's anchors at those
-//!                                   heights (a comma list; none named: its locator's)
-//!   GET  /admitted?topic=…&fromHeight=…&toHeight=…&limit=…   fn "admitted"   (0.14.0, shruggr/skein#150) →
-//!                                   {topic, blocks: [{height, blockHash, txids, bump}], nextHeight}
-//!   libp2p:/skein/overlay/sync/1.0.0   fn "sync"   (0.15.0, skein-overlay#5, shruggr/skein#154) a filter on
-//!                                   each frame of the sync protocol: one dag-cbor frame in, one answered
-//!                                   (`syncAnswer`), over the three reads above and the tail (0.20.0);
-//!                                   nothing written, nothing logged
+//!   admits            the check `<app>.admits` on `/<app>/submit` (read only, after chain.beef):
+//!                     {pass: {}} when a served topic admits the BEEF's subject now, else {reject:
+//!                     {status: 422, code: "ERR_NOT_ADMITTED", reason}} — undecided too; nothing persists
+//!   lookup            read row `/<app>/lookup` (POST, JSON {service, query}) → {type: "output-list",
+//!                     outputs: [{beef, outputIndex, context?}]}; X-Aggregation: yes → the compact form
+//!   listTopicManagers, listLookupServiceProviders        read rows `/<app>/listTopicManagers`, …
+//!   topicDocumentation (?manager=…), lookupDocumentation (?lookupService=…)   read rows
+//!   holds (?txid=…)   read row (skein-overlay#4) → {txid, tx, via, outpoint?, beef?} or {}
+//!   anchors (?topic=…&heights=…), admitted (?topic=…&fromHeight=…&toHeight=…&limit=…)   read rows
+//!   sync              read row `/<app>/syncFrame` (0.15.0): the request body one dag-cbor frame of the
+//!                     sync protocol, the answer one frame (`syncAnswer`)
+//!   intake            in-VM, from a program of the instance in its step (skein-amm's amm-validator):
+//!                     {app, beef, topics, offChainValues?} → the verdict (submit.zig `intake`)
+//!   register / deregister / registerLookup / deregisterLookup   in-VM, from a program of the
+//!                     instance in its step (registry.zig `byCall`) → {fn, result} | {fn, error}
 //!
-//! A call of fn "register" / "deregister" / "registerLookup" / "deregisterLookup" (0.18.0,
-//! skein-overlay#10) is no route: a program of the instance registering in its own step, the
-//! message in `<app>/register`'s work (registry.zig `byCall`) → {fn, result} | {fn, error}.
-//!
-//! A call of fn "intake" (0.28.0, David 2026-11-11) is no route either: a program of the instance
-//! (skein-amm's amm-validator) handing a transaction to its overlay in its own step, `{app, beef,
-//! topics, offChainValues?}` → the verdict (submit.zig `intake`): the same intake as every other
-//! submission, the chain app's ingest and its broadcast and the admission in the caller's step.
-//!
-//! Every request is appended, and the front door's step calls these (#68).
-//! A submit over HTTP is BRC-22 (0.9.1, shruggr/skein#112, David 2026-10-07: "the HTTP
-//! `/submit` route is BRC-22 or it does not exist"; 0.7.1's route restored). 0.28.0 (David
-//! 2026-11-11: one rule for every submission): the handler is an in-VM call from the front door's
-//! step, so it runs the intake itself — the route's half (submit.zig `route`), then `settle`: the
-//! chain app's ingest (its broadcast) and the admission in this step — and answers from the state at
-//! once: the STEAK; 400 if the chain app rejected it or its ingest failed; a valid transaction no
-//! topic took, 200 with the empty STEAK; judged before, the STEAK from the state, nothing run
-//! again. A bad BEEF answers 400. A missing parent pauses the submission: its submit event is
-//! admitted into the app's box (its thread records the pause) and the request sends the instance
-//! itself `wait {txid}` and awaits it; the engine answers it when the pause ends (submit.zig
-//! `waitOn`), and the request, called again (`reply`), reads the state again — 503 with Retry-After
-//! if nothing is decided (`httpFirst`, `httpAgain`).
-//!
-//! A lookup is a read: the service's program is called (fn "lookup", the
-//! lookup contract, lookup.zig) and its answer shaped for the wire; it
-//! writes nothing but the request's own record. Listings and documentation
-//! are the programs' own answers: each configured topic's or service's
-//! program is called (fn "metadata" / "documentation", topic.zig and
-//! lookup.zig) and its answer shaped for the wire; they read no file.
+//! A read row's call names no program of its own: the engine's app is the one its row's handler
+//! names (`<app>.<fn>`; config.zig `matchedApp`). A read writes nothing and logs nothing. Listings
+//! and documentation are the programs' own answers: each configured topic's or service's program is
+//! called (fn "metadata" / "documentation", topic.zig and lookup.zig); they read no file.
 const std = @import("std");
 const c = @import("chain");
 const vm = @import("sk");
@@ -77,7 +39,7 @@ const eql = std.mem.eql;
 
 // ---------------------------------------------------------------- answers
 
-fn respond(a: Allocator, status: u64, typ: []const u8, body: []const u8) !Value {
+pub fn respond(a: Allocator, status: u64, typ: []const u8, body: []const u8) !Value {
     return .{ .map = try a.dupe(cbor.Entry, &.{
         .{ .key = "status", .value = .{ .uint = status } },
         .{ .key = "type", .value = .{ .text = typ } },
@@ -92,8 +54,13 @@ fn jsonOf(a: Allocator, v: anytype) ![]u8 {
 }
 
 /// overlay-express's error form: {status: "error", message}.
-fn failure(a: Allocator, status: u64, message: []const u8) !Value {
+pub fn failure(a: Allocator, status: u64, message: []const u8) !Value {
     return respond(a, status, "application/json", try jsonOf(a, .{ .status = "error", .message = message }));
+}
+
+/// A dag-cbor answer: `{status, type: "application/cbor", body: <v encoded>}`.
+pub fn cborAnswer(a: Allocator, status: u64, v: Value) !Value {
+    return respond(a, status, "application/cbor", try cbor.encode(a, v));
 }
 
 /// A dag-cbor value as JSON (bytes as a number array, links as {"/": hex}).
@@ -184,45 +151,6 @@ fn param(a: Allocator, req: Value, name: []const u8) !?[]const u8 {
     return null;
 }
 
-/// X-Topics: a JSON array of names, or (the SDK's form) a comma-separated list.
-fn parseTopics(a: Allocator, text: []const u8) ![]const []const u8 {
-    const v = std.mem.trim(u8, text, " \t");
-    var out: std.ArrayList([]const u8) = .empty;
-    if (std.mem.startsWith(u8, v, "[")) {
-        const j = std.json.parseFromSliceLeaky(std.json.Value, a, v, .{}) catch return error.BadTopics;
-        if (j != .array) return error.BadTopics;
-        for (j.array.items) |t| {
-            if (t != .string or t.string.len == 0) return error.BadTopics;
-            try out.append(a, t.string);
-        }
-    } else {
-        var it = std.mem.splitScalar(u8, v, ',');
-        while (it.next()) |t| {
-            const x = std.mem.trim(u8, t, " \t");
-            if (x.len == 0) return error.BadTopics;
-            try out.append(a, x);
-        }
-    }
-    return out.items;
-}
-
-fn readVarInt(b: []const u8, pos: *usize) !u64 {
-    if (pos.* >= b.len) return error.Truncated;
-    const f = b[pos.*];
-    pos.* += 1;
-    const n: usize = switch (f) {
-        0xfd => 2,
-        0xfe => 4,
-        0xff => 8,
-        else => return f,
-    };
-    if (pos.* + n > b.len) return error.Truncated;
-    var v: u64 = 0;
-    for (0..n) |i| v |= @as(u64, b[pos.* + i]) << @intCast(8 * i);
-    pos.* += n;
-    return v;
-}
-
 fn writeVarInt(a: Allocator, out: *std.ArrayList(u8), v: u64) !void {
     if (v < 0xfd) return out.append(a, @intCast(v));
     const n: usize, const f: u8 = if (v <= 0xffff) .{ 2, 0xfd } else if (v <= 0xffff_ffff) .{ 4, 0xfe } else .{ 8, 0xff };
@@ -248,21 +176,19 @@ fn load(a: Allocator, in: Value) !State {
 
 // ---------------------------------------------------------------- the handlers
 
-/// A call of the engine (input kind "call"): the route handlers above.
+/// A call of the engine (input kind "call"): the checks, reads and in-VM entries above.
 pub fn call(a: Allocator, call_in: Value) !void {
     const func = call_in.getText("fn") orelse return error.BadInput;
     const arg = try vm.callArg(a, call_in);
-    // 0.18.0 (skein-overlay#10): a registration by a program of the instance, in its step — the
-    // message form's in the box `<app>/register` (registry.zig `byCall`).
+    // 0.18.0 (skein-overlay#10): a registration by a program of the instance, in its step.
     if (registry.isRegistration(func)) return vm.answer(a, try registry.byCall(a, ev_.effects(), call_in, func, arg));
     // 0.28.0: a program of the instance's submission in its own step (submit.zig `intake`).
     if (eql(u8, func, "intake")) return vm.answer(a, try intakeCall(a, call_in, arg));
-    // The topics, lookup services and programs: the app record's (#72, config.zig; the route names the
-    // engine's program record), else the genesis's.
+    // The topics, lookup services and programs: the app record's (#72, config.zig: the app the
+    // row's handler names), else the genesis's.
     const in = try ev_.configured(a, call_in, arg);
-    const out = if (eql(u8, func, "submit"))
-        try submit(a, in, arg)
-    else if (eql(u8, func, "lookup"))
+    if (eql(u8, func, "admits")) return vm.answer(a, try admitsCheck(a, in, arg));
+    const out = if (eql(u8, func, "lookup"))
         try lookup(a, in, arg)
     else if (eql(u8, func, "listTopicManagers"))
         try listing(a, in, "overlayTopics")
@@ -282,74 +208,53 @@ pub fn call(a: Allocator, call_in: Value) !void {
         try sync(a, in, arg)
     else
         return error.UnknownFunction;
-    // A read route's filter (shruggr/skein#143: /lookup, the listings, the documentation): the
-    // http answer as the filter's `{answer: …}` (the request ends there; nothing is logged).
-    try vm.answer(a, if (isFilter(call_in)) try asFilterAnswer(a, out) else out);
+    try vm.answer(a, out);
 }
 
-/// Whether this call is a filter's: the input's `filter: true` (skein docs/APPS.md §2 "Filters").
-pub fn isFilter(in: Value) bool {
-    const f = in.get("filter") orelse return false;
-    return f == .boolean and f.boolean;
+/// `<app>.admits` (SPEC 7, the public row's second check, after chain.beef): the package's body is
+/// the envelope chain.beef wrote (its blocks visible to this call); judged by every served topic
+/// over the state as committed (submit.zig `admits`). → {pass: {}} | {reject: {status, code, reason}}.
+pub fn admitsCheck(a: Allocator, in: Value, arg: Value) !Value {
+    const req = arg.get("request") orelse return reject(a, 400, "admits is a request row's check");
+    const body = (req.get("payload") orelse return reject(a, 400, "a request with no payload")).get("body") orelse Value.null;
+    const beef = submit_mod.Input.of(body) orelse return reject(a, 400, "the body is no BEEF envelope: chain.beef comes first on the row");
+    var st = try load(a, in);
+    if (try submit_mod.admits(a, ev_.caller(), &st, in, beef)) |why| return reject(a, 422, why);
+    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "pass", .value = .{ .map = &.{} } }}) };
 }
 
-/// An http answer `{status, type, body}` as a filter's `{answer: {status, type, body}}`.
-pub fn asFilterAnswer(a: Allocator, http: Value) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "answer", .value = http }}) };
+fn reject(a: Allocator, status: u64, reason: []const u8) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "reject", .value = .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "status", .value = .{ .uint = status } },
+        .{ .key = "code", .value = .{ .text = "ERR_NOT_ADMITTED" } },
+        .{ .key = "reason", .value = .{ .text = reason } },
+    }) } }}) };
 }
 
-/// The requested topics this instance serves, in request order, once each.
-fn served(a: Allocator, requested: []const []const u8, map: std.json.ObjectMap) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    outer: for (requested) |t| {
-        if (!map.contains(t)) continue;
-        for (out.items) |x| if (eql(u8, x, t)) continue :outer;
-        try out.append(a, t);
-    }
-    return out.items;
+/// The answer of `/<app>/submit` after the intake (BRC-22): the STEAK from the state when a served
+/// topic applied the subject; 400 when the chain app refused or rejects it; else (no topic took it)
+/// 200 with the empty STEAK.
+pub fn submitAnswer(a: Allocator, st: *State, t: submit_mod.Taken, topics: []const []const u8) !Value {
+    if (try steakAnswer(a, st, t.txid, topics)) |v| return v;
+    if (t.outcome == .rejected) if (t.reason) |why| if ((try st.ch.holds(t.txid)) == false or (try st.ch.status(t.txid)) == .rejected) return failure(a, 400, why);
+    return emptySteak(a, topics);
 }
 
-fn submit(a: Allocator, in: Value, req: Value) !Value {
-    if (eql(u8, req.getText("transport") orelse "", "libp2p")) return gossip(a, req);
-    const sub = switch (try httpRequest(a, req)) {
-        .refused => |answer| return answer,
-        .ok => |x| x,
-    };
-    var loaded = try ev_.load(a, in);
-    // The calling step's time (an in-VM call from the front door's step is replayed with it).
-    loaded.st.now = @intCast((if (in.get("step")) |sv| sv.getUint("at") else null) orelse in.getUint("now") orelse 0);
-    const cx = try callCtx(a, in, &loaded.st);
-    const source = try sourceOf(a, req, null);
-    const next = if (httpWoken(req)) try httpAgain(cx, sub, source) else try httpFirst(cx, sub, source);
-    switch (next) {
-        .answer => |v| return v,
-        // 0.28.0: admitted (or not) in this call, in the front door's step: what it wrote kept.
-        .admitted => |x| {
-            try callTail(a, in, &loaded, "submit", x.done);
-            return x.answer;
-        },
-        // A missing parent: the paused submit event is admitted into the app's box (the answer's
-        // `admit`, routed in this entry: its step there records the pause), and the request waits on
-        // the subject — the message `wait {txid}` to the instance itself, awaited; the engine answers
-        // it when the pause ends, and the request reads the state again.
-        .launch => |ev| {
-            var w = try waitFor(a, in, try submit_mod.txidOf(ev));
-            w.map = try std.mem.concat(a, cbor.Entry, &.{ w.map, &.{.{ .key = "admit", .value = try admitOne(a, ev, calls.appOf(in)) }} });
-            return w;
-        },
-        // Paused already (a copy, or the request called again while it is): the same wait.
-        .wait => |txid| return waitFor(a, in, txid),
-    }
+/// The answer of `/<app>/sync` after the intake: `{txid, verdict: admitted | undecided | repeated |
+/// rejected, reason?}` (dag-cbor).
+pub fn syncIntakeAnswer(a: Allocator, t: submit_mod.Taken) !Value {
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    try es.appendSlice(a, &.{
+        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(t.txid)) } },
+        .{ .key = "verdict", .value = .{ .text = @tagName(t.outcome) } },
+    });
+    if (t.reason) |r| try es.append(a, .{ .key = "reason", .value = .{ .text = r } });
+    return cborAnswer(a, 200, .{ .map = es.items });
 }
 
-/// The context of a call that admits (0.28.0: POST /submit's handler, the in-VM `intake`): the
-/// wire and the gossip out, as a step's.
-fn callCtx(a: Allocator, in: Value, st: *State) !submit_mod.Ctx {
-    return .{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(in), .out = try ev_.gossipOut(a), .st = st, .in = in };
-}
-
-/// A call that admitted ended (0.28.0): the records it wrote kept, the beats re-declared, the state
-/// saved (the head advanced when it changed), its result record kept — all the calling step's.
+/// A call that admitted ended (the in-VM `intake`): the records it wrote kept, the beats
+/// re-declared, the state saved (the head advanced when it changed), its result record kept — all
+/// the calling step's.
 fn callTail(a: Allocator, in: Value, loaded: anytype, op: []const u8, done: ?submit_mod.Stepped) !void {
     const engine = @import("engine.zig");
     var fields: std.ArrayList(cbor.Entry) = .empty;
@@ -364,11 +269,9 @@ fn callTail(a: Allocator, in: Value, loaded: anytype, op: []const u8, done: ?sub
 
 /// fn "intake" (0.28.0): a program of the instance's submission in its own step, run as every
 /// submission is (submit.zig `intake`) and answered with the verdict. `args.app` names the app whose
-/// overlay it is (the caller's own: skein-amm's amm-validator runs in the front door's request
-/// thread, so the calling step's thread names no app to derive it from); its configuration is that
-/// app's record, its engine the role `overlay`, as a read route's (`config.matchedApp`). The writes
-/// are the engine's own scope's (the kernel's rule for a callee): another app named writes nothing.
-/// A kernel call (no step) is refused: it writes.
+/// overlay it is; its configuration is that app's record, its engine the role `overlay`. The writes
+/// are the engine's own scope's (the kernel's rule for a callee). A kernel call (no step) is refused:
+/// it writes.
 fn intakeCall(a: Allocator, call_in: Value, arg: Value) !Value {
     const sv = call_in.get("step") orelse return error.IntakeWrites;
     const app = arg.getText("app") orelse return error.IntakeNamesNoApp;
@@ -377,7 +280,7 @@ fn intakeCall(a: Allocator, call_in: Value, arg: Value) !Value {
     const in = try ev_.configured(a, call_in, match);
     var loaded = try ev_.load(a, in);
     loaded.st.now = @intCast(sv.getUint("at") orelse 0);
-    const cx = try callCtx(a, in, &loaded.st);
+    const cx = submit_mod.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(in), .st = &loaded.st, .in = in };
     const got = try submit_mod.intake(cx, arg);
     try callTail(a, in, &loaded, "intake", got.done);
     return got.result;
@@ -385,154 +288,6 @@ fn intakeCall(a: Allocator, call_in: Value, arg: Value) !Value {
 
 fn mapOf(a: Allocator, es: []const cbor.Entry) !Value {
     return .{ .map = try a.dupe(cbor.Entry, es) };
-}
-
-/// The Retry-After (whole seconds) of a 503: a submission still undecided past the host's bound.
-pub const retry_after = 30;
-
-/// POST /submit, read: the topics requested (X-Topics) and the BEEF — the door's envelope
-/// (shruggr/skein#121, #146, the route's `kernel.beef`), or bytes (a body framed with off-chain values,
-/// the framing taken off). Not a submission: the 400 answer.
-pub const HttpSubmit = struct { beef: submit_mod.Input, requested: []const []const u8, off: ?[]const u8 = null };
-
-pub fn httpRequest(a: Allocator, req: Value) !union(enum) { refused: Value, ok: HttpSubmit } {
-    const th = header(req, "x-topics") orelse return .{ .refused = try failure(a, 400, "Missing x-topics header") };
-    const requested = parseTopics(a, th) catch return .{ .refused = try failure(a, 400, "Invalid x-topics header: expected a comma-separated list or JSON string array") };
-    if (submit_mod.Input.of(req.get("body"))) |i| if (i == .envelope) return .{ .ok = .{ .beef = i, .requested = requested } };
-    var body = req.getBytes("body") orelse "";
-    if (body.len == 0) return .{ .refused = try failure(a, 400, "Missing or empty BEEF body") };
-    var off: ?[]const u8 = null;
-    if (eql(u8, header(req, "x-includes-off-chain-values") orelse "", "true")) {
-        var pos: usize = 0;
-        const n64 = readVarInt(body, &pos) catch return .{ .refused = try failure(a, 400, "Invalid off-chain values framing") };
-        if (n64 > body.len - pos) return .{ .refused = try failure(a, 400, "Invalid off-chain values framing") };
-        const n: usize = @intCast(n64);
-        off = body[pos + n ..];
-        body = body[pos .. pos + n];
-    }
-    return .{ .ok = .{ .beef = .{ .bytes = body }, .requested = requested, .off = off } };
-}
-
-/// What POST /submit's handler does next (0.9.1, shruggr/skein#112, David 2026-10-07: BRC-22,
-/// synchronous): answer now — 0.28.0: having admitted in this call (`admitted`) — or admit the
-/// paused submit event for its thread and wait on its subject, or wait on a subject paused already.
-pub const HttpNext = union(enum) {
-    answer: Value,
-    /// Begun in this call (0.28.0): the answer, and what the step admitted (its records to keep).
-    admitted: struct { answer: Value, done: ?submit_mod.Stepped },
-    /// The paused submit event its thread is to record, admitted into the app's box; the request
-    /// then waits on its subject.
-    launch: Value,
-    /// The subject paused: wait for its pause to end (`wait`).
-    wait: [32]u8,
-};
-
-/// The request waits on `txid` being decided: `wait {txid}` to the instance itself, awaited.
-fn waitFor(a: Allocator, in: Value, txid: [32]u8) !Value {
-    const w = try (try ev_.wire(in)).send(a, calls.appOf(in), try submit_mod.waitBody(a, txid));
-    try vm.awaitRecord(w);
-    return waiting(a);
-}
-
-/// Whether the handler is called again (#66): the answer to its `wait` (`reply`), a thread it
-/// waited on come to rest (`resolved`), a deadline (`woke`).
-pub fn httpWoken(req: Value) bool {
-    return req.get("resolved") != null or req.get("reply") != null or req.get("woke") != null;
-}
-
-/// The first call: the route's half (verify, judge), then what it came to. A bad BEEF answers 400;
-/// a valid transaction no topic took, 200 with the empty STEAK (BRC-22); judged before, the STEAK
-/// from the state, nothing run again; paused already, a wait on its subject; lacking parents, the
-/// paused event admitted for its thread and a wait on its subject. Whole (0.28.0): begun in this call
-/// — ingested, admitted — and answered from the state (`httpNow`).
-pub fn httpFirst(cx: submit_mod.Ctx, sub: HttpSubmit, source: Value) !HttpNext {
-    const a = cx.a;
-    const st = cx.st;
-    const topics = try served(a, sub.requested, try configMap(a, cx.in, "overlayTopics"));
-    const r = try submit_mod.route(a, cx.caller, st, cx.in, sub.beef, topics, sub.off, source);
-    return switch (r) {
-        .refused => |why| .{ .answer = try failure(a, 400, why) },
-        .nothing => .{ .answer = try emptySteak(a, topics) },
-        .unchanged => |t| .{ .answer = (try steakAnswer(a, st, t, topics)) orelse try emptySteak(a, topics) },
-        .pending => |t| .{ .wait = t },
-        .paused => |p| if (try st.isPaused(p.txid)) .{ .wait = p.txid } else .{ .launch = p.event },
-        .admit => |x| blk: {
-            const outcome = try submit_mod.settle(cx, r, x.txid, topics, source);
-            const b = outcome.begun;
-            break :blk .{ .admitted = .{ .answer = try httpNow(cx, x.txid, topics, b.failed), .done = b.stepped } };
-        },
-    };
-}
-
-/// The answer from the state after the intake (0.28.0): the STEAK when a requested topic applied the
-/// subject; 400 when its ingest failed or the chain app rejects it; else (no topic took it) 200
-/// with the empty STEAK.
-fn httpNow(cx: submit_mod.Ctx, txid: [32]u8, topics: []const []const u8, failed: ?[]const u8) !Value {
-    const a = cx.a;
-    if (try steakAnswer(a, cx.st, txid, topics)) |v| return v;
-    if (failed) |why| return failure(a, 400, why);
-    if ((try cx.st.ch.holds(txid)) and (try cx.st.ch.status(txid)) == .rejected) {
-        const why = if (try cx.st.ch.rejectionOf(txid)) |rj| rj.reason else "rejected";
-        return failure(a, 400, try std.fmt.allocPrint(a, "Transaction rejected: {s}", .{if (why.len > 0) why else "rejected"}));
-    }
-    return emptySteak(a, topics);
-}
-
-/// Called again (#66, the answer to its `wait`: the pause ended): what the state says now. Judged →
-/// the STEAK; paused → wait on it again; rejected by the chain app → 400; held, taken by no topic →
-/// the empty STEAK; else the route's answer for what it is now (refused → 400, taken by nothing →
-/// the empty STEAK) or, nothing decided, 503 with Retry-After — the client resubmits, a poll on
-/// the same flow. Nothing is begun again.
-pub fn httpAgain(cx: submit_mod.Ctx, sub: HttpSubmit, source: Value) !HttpNext {
-    const a = cx.a;
-    const st = cx.st;
-    const topics = try served(a, sub.requested, try configMap(a, cx.in, "overlayTopics"));
-    const txid = httpSubject(a, st, sub) catch return .{ .answer = try failure(a, 400, "Invalid BEEF") };
-    if (try steakAnswer(a, st, txid, topics)) |v| return .{ .answer = v };
-    if (try st.isPaused(txid)) return .{ .wait = txid };
-    // skein-sdk 0.21.0: a proof overrides a rejection (the settlement a proof overrode is still read
-    // by `settlementCid`): rejected only when the chain state's status says so.
-    if ((try st.ch.status(txid)) == .rejected) {
-        const why = if (try st.ch.rejectionOf(txid)) |r| r.reason else "rejected";
-        return .{ .answer = try failure(a, 400, try std.fmt.allocPrint(a, "Transaction rejected: {s}", .{if (why.len > 0) why else "rejected"})) };
-    }
-    if (try st.ch.holds(txid)) return .{ .answer = try emptySteak(a, topics) };
-    return switch (try submit_mod.route(a, cx.caller, st, cx.in, sub.beef, topics, sub.off, source)) {
-        .refused => |why| .{ .answer = try failure(a, 400, why) },
-        .nothing => .{ .answer = try emptySteak(a, topics) },
-        .unchanged => |t| .{ .answer = (try steakAnswer(a, st, t, topics)) orelse try emptySteak(a, topics) },
-        else => .{ .answer = try undecided(a) },
-    };
-}
-
-/// The subject of the request's BEEF.
-fn httpSubject(a: Allocator, st: *State, sub: HttpSubmit) ![32]u8 {
-    return switch (sub.beef) {
-        .envelope => |e| try envelopeSubject(a, st.store, e),
-        .bytes => |b| (try c.beef.parse(a, b)).subject() orelse error.BadBeef,
-    };
-}
-
-/// The subject of the door's envelope (shruggr/skein#146): the envelope's, else the pointer
-/// record's last transaction (skein-sdk `record.subjectOf`).
-fn envelopeSubject(a: Allocator, s: c.store.Store, envelope: Value) ![32]u8 {
-    const e = c.record.envelopeOf(envelope) orelse return error.BadBeef;
-    return c.record.subjectOf(e, try s.getValue(a, e.beef)) orelse error.BadBeef;
-}
-
-/// A route handler's "not yet" (#66): it launched, or awaits, what its answer depends on.
-fn waiting(a: Allocator) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "wait", .value = .{ .boolean = true } }}) };
-}
-
-/// 503 with Retry-After: nothing decided yet; the client resubmits.
-pub fn undecided(a: Allocator) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "status", .value = .{ .uint = 503 } },
-        .{ .key = "type", .value = .{ .text = "application/json" } },
-        .{ .key = "headers", .value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "retry-after", .value = .{ .text = try std.fmt.allocPrint(a, "{d}", .{retry_after}) } }}) } },
-        .{ .key = "body", .value = .{ .bytes = try jsonOf(a, .{ .status = "error", .message = "Not yet decided: it waits on parents this instance does not hold. Resubmit after Retry-After seconds." }) } },
-    }) };
 }
 
 /// BRC-22's STEAK: `{<topic>: {outputsToAdmit, coinsToRetain, coinsRemoved}}`.
@@ -576,57 +331,6 @@ fn uintsJson(a: Allocator, xs: []const Value) ![]u64 {
     const out = try a.alloc(u64, xs.len);
     for (xs, out) |x, *o| o.* = if (x == .uint) x.uint else return error.BadState;
     return out;
-}
-
-/// The box, after the app's name, submissions come in (one box per function class,
-/// shruggr/skein#128, 0.7.6): `submit`, resolved `<app>/submit`.
-pub const submit_box = "submit";
-
-/// `<app>/submit`: where POST /submit admits its submission event.
-pub fn submitBox(a: Allocator, app: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/{s}", .{ app, submit_box });
-}
-
-/// A GossipSub message on `libp2p:<topic>` (gossip.zig; 0.20.0, David 2026-10-30: "announce, then
-/// fetch"). The mesh carries `admit` announcements, which are the host's: it reads them and fetches
-/// the BEEF from the announcing peer and submits it as the submit message (0.25.1: `{fn: "submit",
-/// args: {beef, topics: [<topic>]}}` in `<app>/submit`, from the instance itself). Nothing on `<topic>` is
-/// the instance's: an `admit` that reaches the engine anyway (a host before 0.20.0), the gone
-/// `submit` kind (a peer before 0.20.0), anything else — ignored (no forward, no penalty), nothing
-/// admitted.
-fn gossip(a: Allocator, req: Value) !Value {
-    _ = req.getText("topic") orelse return verdictOf(a, "ignore", "not a topic message");
-    return verdictOf(a, "ignore", "the <topic> mesh carries the host's announcements: nothing here for the instance (skein-overlay 0.20.0)");
-}
-
-/// Where a submission came from, carried on its entry: {transport, topic? (the libp2p topic),
-/// protocol? (a libp2p stream's), from? (the libp2p peer it came from), request}.
-fn sourceOf(a: Allocator, req: Value, topic: ?[]const u8) !Value {
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    const transport = req.getText("transport") orelse "http";
-    try es.append(a, .{ .key = "transport", .value = .{ .text = transport } });
-    if (topic) |t| try es.append(a, .{ .key = "topic", .value = .{ .text = t } });
-    if (eql(u8, transport, "libp2p")) {
-        if (req.getText("protocol")) |p| try es.append(a, .{ .key = "protocol", .value = .{ .text = p } });
-        if (req.getBytes("from")) |f| try es.append(a, .{ .key = "from", .value = .{ .bytes = f } });
-    }
-    if (req.getCid("request")) |rc| try es.append(a, .{ .key = "request", .value = .{ .cid = rc } });
-    return .{ .map = es.items };
-}
-
-/// A handler's `admit`: one event into `box` (skein docs/MESSAGES.md: `{event: <record>, box}`).
-fn admitOne(a: Allocator, ev: Value, box: []const u8) !Value {
-    return .{ .array = try a.dupe(Value, &.{.{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "event", .value = ev },
-        .{ .key = "box", .value = .{ .text = box } },
-    }) }}) };
-}
-
-fn verdictOf(a: Allocator, v: []const u8, reason: []const u8) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "verdict", .value = .{ .text = v } },
-        .{ .key = "reason", .value = .{ .text = reason } },
-    }) };
 }
 
 fn lookup(a: Allocator, in: Value, req: Value) !Value {
@@ -844,14 +548,12 @@ pub fn admittedAnswer(a: Allocator, st: *State, t: []const u8, from: u32, to: u3
 
 // ---------------------------------------------------------------- the sync protocol (0.15.0)
 
-/// The sync protocol's frames (skein-overlay#5, David 2026-10-23; shruggr/skein#150, #154): the
-/// libp2p row `/skein/overlay/sync/1.0.0` names this function as its filter. Each inbound frame is
-/// one front-door call; the frame is the package's body (`request.body`, the kernel's filterArg for a
-/// libp2p frame: `{transport: "libp2p", request: {kind: "p2p-frame", protocol, from, body}, match,
-/// principal?, caller?}`), and the filter's answer body is the frame written back. Always answered
-/// (status 200), an error too: `{kind: "error", message}`. A read: nothing written, nothing logged.
+/// The sync protocol's frames (skein-overlay#5, David 2026-10-23; shruggr/skein#150, #154): a read
+/// row (skein next: `/<app>/syncFrame`, role anyone) whose request body is one dag-cbor frame; the
+/// answer body is the frame written back. Always answered (status 200), an error too: `{kind:
+/// "error", message}`. A read: nothing written, nothing logged.
 fn sync(a: Allocator, in: Value, req: Value) !Value {
-    const frame = if (req.get("request")) |r| r.getBytes("body") orelse "" else "";
+    const frame = req.getBytes("body") orelse "";
     var st = try load(a, in);
     const out = try syncAnswer(a, &st, try calls.servedTopics(a, in), frame);
     return respond(a, 200, sync_type, try cbor.encode(a, out));

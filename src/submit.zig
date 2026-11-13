@@ -1,97 +1,53 @@
-//! A submission, from the wire to the state (#50, re-split by skein #79).
-//! Three parts:
+//! A submission, from the wire to the state (#50, re-split by skein #79; skein next, SPEC.md
+//! section 7).
 //!
-//! - **The route** (`route`, the front door's `/submit` handler, and the
-//!   `libp2p:<topic>` one: an in-VM call, writing nothing). The BEEF comes
-//!   as the pointer record the kernel's door wrote (shruggr/skein#121: the
-//!   transactions are `bitcoin-tx` blocks in the store, every BUMP checked
-//!   against the chain app's headers there) and is read, not proven again;
-//!   bytes (a body framed with off-chain values, or a host with no door) are
-//!   decoded once into records and checked against the headers. Then SPV for
-//!   the unproven transactions (state.zig `verifyDecoded`, read through
-//!   `get`, the chain state read only), and the judgement: each requested topic this overlay
-//!   serves and has not judged it before is called (`identify`, topic.zig)
-//!   on the transaction's CID with its previous coins. The route writes
-//!   nothing (a call); it returns the submit event (0.25.0: a transaction no topic takes is an item
-//!   while the chain app does not hold it, D6).
-//! - **The intake** (`begin`, 0.28.0, David 2026-11-11: "The instance has done all it can do to
-//!   validate when it announces a broadcast"). In the step that routed it — every path: a message
-//!   submission, POST /submit (its handler, an in-VM call from the front door's step), the in-VM
-//!   `intake` call of a program of the instance (the amm-validator's), a paused one taken whole —
-//!   each item is handed to the chain app (an in-VM call of its `ingest` `{beef}`, skein-chain
-//!   0.10.0: recorded, its broadcast emitted) and, the chain state read again, every item it holds
-//!   and does not reject is **admitted in that same step**, oldest first — each topic's judgement
-//!   recorded (`applied`, the admittances), the listening lookup services' hooks called
-//!   (`admitted`, then `spent`), the facts emitted, the gossip out. Nothing waits on a status: no
-//!   thread rests on the transaction. Instead each item the chain app holds gets its context
-//!   recorded (`pending`: the submission and its submit event) and the engine's app **subscribes**
-//!   its fn `chainTx` to the item's `chain/tx/<txid>` (the kernel's `on(name, fn)`, as the chain
-//!   app wires its own). An ingest call that fails fails the item (its verdict `rejected`).
-//! - **Later** (`heard`, the subscription's step, fn `chainTx`): the chain app's next fact about it
-//!   is only rejected or mined (David 2026-11-11) — the step reads the state and acts. Admitted, a
-//!   **mined** places it (`mined`, the anchors) and relays the proof to the submitter (once per
-//!   place); a **seen** (skein-chain 0.12.0: only after a reorg) puts it back in the tail; a
-//!   **rejected** unwinds it (`State.unapply`, the lookup services' `rejected`, the verdict
-//!   `reverted`). Not admitted (rejected at intake, or unwound), a later fact the chain state no
-//!   longer rejects on — **mined** (a proof overrides a rejection, skein-sdk 0.18.0), or a revived
-//!   `pending` — admits it again.
-//! - **The facts** (0.24.0): `<app>/topic/tx/<txid>` `{verdict: undecided | admitted | rejected |
-//!   reverted}` at each verdict change, and `<app>/topic/output/<txid>.<vout>` `{state: admitted |
-//!   spent | reverted, spentBy?}`. 0.25.0 (D6): the overlay's state is the verdict; the facts are the
-//!   wake-ups, emitted for every transaction a submission walks, whoever listens.
+//! Every BEEF enters through the chain app: before the entry, the row's check `chain.beef` proved
+//! it (a BEEF with a missing source is refused there, nothing stored) and put its envelope where the
+//! bytes were (`{form, beef: <pointer record>, subject?, vout?}`). Two request rows hand a BEEF to
+//! the engine, both content-proven (`role: "anyone"`), the body just the BEEF, no topics handed in:
+//! every topic this overlay serves judges it.
 //!
-//! skein-overlay#1: the route walks the BEEF oldest first and judges every transaction before the
-//! subject too; each one a topic takes is an item, and (0.25.0, D6) so is each one no topic takes
-//! while the chain app does not hold it (0.24.0: only when a paused submission waited on it, found
-//! by a scan) — ingested on its own and admitted (or, taken by none, its verdict `rejected`), in
-//! order, on the chain state. A BEEF lacking a parent (neither in it nor held) is **paused**, however
-//! it came: pending with the parents it waits on, its thread resting on each one's verdict
-//! `<app>/topic/tx/<parent>`. Nothing is asked of anyone for them (0.20.0): a parent arrives by any
-//! path. Its verdict wakes the thread and the paused submission is routed again in that same thread
-//! (`wokeOn`, 0.25.0: no fresh thread): begun whole, or paused again for what it still lacks.
-//! A copy of a subject paused here is a duplicate, ignored (`pending`). 0.28.0: nothing is in
-//! flight (skein-overlay#6's in-flight parents are gone: a parent handed to the chain app was
-//! admitted, or not, in that step); a parent paused here is waited on (the event's `held`).
+//! - **The check** (`admits`, the public row's `overlay.admits`, read only): the BEEF decoded, its
+//!   transactions judged oldest first by the served topics (`judge`) against the state as
+//!   committed: a topic admits the subject NOW, else refused — undecided too — and nothing persists.
+//! - **The intake** (`take`, the step of `/overlay/submit`, `/overlay/sync`, a register's `seed`,
+//!   the in-VM `intake`): the chain app records the BEEF FIRST (an in-VM call of its `ingest`: its
+//!   transactions, its proofs, the broadcast of each unproven one), then the overlay judges, the
+//!   chain state read again. Each transaction the walk reaches gets its context (`pending`: the
+//!   submission and its submit event) and the app's `chainTx` subscription on its `chain/tx/<txid>`;
+//!   every one a topic takes and the chain state holds and does not reject is admitted in this step,
+//!   oldest first — each topic's judgement recorded (`applied`), the lookup services' hooks called,
+//!   the facts emitted.
+//! - **Undecided** (David 2026-11-12): a valid BEEF a topic cannot rule on (its `MissingParents`) is
+//!   recorded by the chain app and marked here (`pending` `undecided: true`), the fact
+//!   `<app>/topic/tx/<txid>` `{verdict: "undecided"}`. A source held here but undecided is named to
+//!   the topic as unheld (`unheldOf`), as is one undecided earlier in the same walk: a child of an
+//!   undecided parent is undecided too. A delivery of a transaction already undecided here changes
+//!   nothing. The way out, with no token knowledge: when the overlay ADMITS a transaction it asks
+//!   the chain state what spends its outputs (`spendersOfTx`) and launches, for each held spender
+//!   recorded as undecided, one step judging it again (`rejudge`: launched, not awaited; one
+//!   transaction per step; each admission launches its own spenders). Nothing is launched for a
+//!   spender already decided.
+//! - **Later** (`heard`, the subscription's step, fn `chainTx`): the chain app's next fact about a
+//!   transaction — mined places it, seen (after a reorg) puts it back in the tail, rejected unwinds
+//!   it (`State.unapply`, the lookup services' `rejected`, the verdict `reverted`); not admitted, a
+//!   later fact the chain state no longer rejects on admits it.
+//! - **The facts**: `<app>/topic/tx/<txid>` `{verdict: undecided | admitted | rejected | reverted}`
+//!   — `admitted` carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`, what the host needs
+//!   to announce the admission (SPEC 7 [P]) — and `<app>/topic/output/<txid>.<vout>` `{state:
+//!   admitted | spent | reverted, spentBy?}`. Nobody is answered by message; nothing is published by
+//!   the instance (the host announces).
 //!
-//! 0.19.0 (David 2026-10-30, "undecided is not rejected"): a topic's `identify` that fails
-//! `MissingParents` (topic.zig) is no verdict. The walk gathers the sources it names; those neither
-//! in the BEEF nor held pause the whole submission as a missing parent does (woken on each
-//! arrival, judged again); nothing is recorded as rejected. A parent that is itself paused here is
-//! waited on (`State.isPaused`). A submission whose sources exist nowhere stays
-//! one undecided record (David: "not a big deal"): never admitted, judged the moment they arrive.
+//! The submit event (the context each transaction's subscription reads, put in the store):
 //!
-//! shruggr/skein#112 (0.7.2): a submission is a message, `{fn: "submit",
-//! args: {beef, topics, offChainValues?}}`, into a box a row routes to the
-//! engine (`received`); POST /submit is the other path (0.9.1: BRC-22,
-//! synchronous, routes.zig; 0.28.0: answered in its own call, at admission; a
-//! paused one still waits by `wait`, `waitOn`, answered when the pause ends); the
-//! in-VM `intake` the third (0.28.0, routes.zig: answered with the verdict). A
-//! message submission's answers go to the sender, in the box it came in (skein
-//! docs/APPS.md §4: `{fn: "submit", request, replyTo, result}`): **admitted**
-//! with status `pending` (0.28.0: at intake; `proven` when it came proven), the
-//! STEAK per topic; then **every proof** (`proven`, a reorg's proof another);
-//! or **rejected**. A pause is internal: the submitter hears nothing of it.
-//!
-//! The submit event (box `<app>` from the libp2p route; or the args of the
-//! thread a submission launches):
-//!
-//!   {kind: "submit", txid (hex), beef: <the pointer record> | bytes (the BEEF as received, the off-chain framing taken off),
+//!   {kind: "submit", txid (hex), beef: <envelope> | bytes,
 //!    topics: [{topic, previousCoins, outputsToAdmit, coinsToRetain, ancillaryTxids?}] (the subject's),
-//!    earlier?: [{txid, topics}] (the items before it, oldest first), wanted?: true (no topic took
-//!    it: a paused submission waits on it), requested?: [topic] (paused: the topics it is routed
-//!    with again), waiting?: [txid hex] (paused), held?: [txid hex] (of `waiting`, those paused
-//!    here), offChainValues?: bytes,
-//!    source?: {transport, topic?, request: <the request record>}}
-//!
-//! `source` (#74) says where the submission came from (whom a submitter's
-//! answers go to). At admission the verdict is published on each topic that
-//! admitted it (`admit`, gossip.zig); the BEEF never is (0.20.0).
+//!    earlier?: [{txid, topics}] (the items before it, oldest first), offChainValues?: bytes}
 const std = @import("std");
 const c = @import("chain");
 const topic_mod = @import("topic");
 const state = @import("state.zig");
 const calls = @import("calls.zig");
-const gossip = @import("gossip.zig");
 
 const cbor = c.cbor;
 const Value = cbor.Value;
@@ -99,7 +55,7 @@ const State = state.State;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
-/// The chain app's box: an ingest message goes there (to the instance itself).
+/// The chain app's name: its `ingest` (an in-VM call) and its facts `chain/tx/<txid>`.
 pub const chain_app = "chain";
 
 fn uints(a: Allocator, xs: []const u32) ![]Value {
@@ -136,39 +92,159 @@ pub fn identify(a: Allocator, caller: calls.Caller, program: []const u8, topic: 
     return topic_mod.instructionsOf(a, try caller.call(a, program, "identify", .{ .map = es.items }));
 }
 
-/// The input sources of `tx` the instance does not have (0.19.0): neither a transaction of the
-/// submitted BEEF (`d`, none: a step's re-judgement or a seed) nor held by the chain app. Each once.
-fn unheldOf(a: Allocator, st: *State, d: ?state.Decoded, tx: c.bsvz.transaction.Transaction) ![]const [32]u8 {
+/// The input sources of `tx` a topic is to treat as unreadable (0.19.0; skein next, SPEC 7 [P]):
+/// neither held by the chain app nor in the BEEF being judged (`d`: none for a re-judgement), or held
+/// but undecided here, or undecided earlier in this walk (`walked`). Each once.
+fn unheldOf(a: Allocator, st: *State, d: ?state.Decoded, tx: c.bsvz.transaction.Transaction, walked: []const [32]u8) ![]const [32]u8 {
     var out: std.ArrayList([32]u8) = .empty;
     for (tx.inputs) |in| {
         const t = in.previous_outpoint.txid.bytes;
         if (contains(out.items, t)) continue;
-        if (d) |dd| if (inBeef(dd, t)) continue;
-        if (try st.ch.holds(t)) continue;
-        try out.append(a, t);
+        const missing = contains(walked, t) or (try st.isUndecided(t)) or
+            (!(try st.ch.holds(t)) and !(if (d) |dd| inBeef(dd, t) else false));
+        if (missing) try out.append(a, t);
     }
     return out.items;
 }
 
-pub const Routed = union(enum) {
-    /// The BEEF does not decode or verify: the error message (400).
-    refused: []const u8,
-    /// A valid transaction no served topic admitted: answered `rejected` (shruggr/skein#112); the reasons.
-    nothing: []const u8,
-    /// Every served topic judged it before (a dupe): nothing new; the answer is its judgements, from the state.
-    unchanged: [32]u8,
-    /// A copy of a subject paused here (0.28.0: only a pause; nothing is in flight): it adds nothing.
-    pending: [32]u8,
-    /// Parents neither in the BEEF nor held by the chain app (skein-overlay#1): the event of a
-    /// paused submission (its thread notes it pending, `waiting` on them).
-    paused: struct { event: Value, txid: [32]u8, waiting: []const [32]u8 },
-    /// The event to admit (the topics that were dupes are answered from their `applied` records).
-    admit: struct { event: Value, txid: [32]u8 },
+/// One transaction of a submission a topic took, in the walk's order (skein-overlay#1).
+pub const Item = struct { txid: [32]u8, judged: []const Judged, subject: bool };
+
+/// What the served topics' walk over a BEEF came to (`judge`): the transactions a topic took
+/// (`items`, oldest first), those a topic could not rule on (`undecided`), those it reached that no
+/// topic took and none was undecided on (`rejected`), and for the subject: every served topic judged
+/// it before (`unchanged`), why none took it (`why`).
+pub const Walked = struct {
+    subject: [32]u8,
+    items: []const Item = &.{},
+    undecided: []const [32]u8 = &.{},
+    rejected: []const [32]u8 = &.{},
+    unchanged: bool = false,
+    why: ?[]const u8 = null,
+
+    pub fn taken(w: Walked, txid: [32]u8) bool {
+        for (w.items) |it| if (eql(u8, &it.txid, &txid) and it.judged.len > 0) return true;
+        return false;
+    }
+    pub fn isUndecided(w: Walked, txid: [32]u8) bool {
+        return contains(w.undecided, txid);
+    }
 };
 
-/// One transaction of a submission a topic took (or a paused submission waits on: no judgements),
-/// in the walk's order (skein-overlay#1): each is ingested on its own and admitted on its own answer.
-pub const Item = struct { txid: [32]u8, judged: []const Judged, subject: bool };
+/// The BEEF as the engine was handed it, decoded: an envelope's pointer record read (the chain app's
+/// check put its blocks), or bytes (the in-VM intake: the swap a validator built) decoded and their
+/// blocks put. Against the chain state as it stands: what it holds already reads as txid-only.
+pub fn decodeInput(a: Allocator, st: *State, beef: Input) !state.Decoded {
+    return switch (beef) {
+        .envelope => |e| state.decodeRecord(a, st.store, st.ch, e),
+        .bytes => |b| state.decode(a, st.store, st.ch, b),
+    };
+}
+
+/// The served topics' judgement of a decoded BEEF, oldest first, up to and including the subject
+/// (skein-overlay#1), writing nothing: each transaction every topic has not judged is judged by
+/// each such topic, with the previous coins it would have once the transactions before it are
+/// admitted (`previousCoinsWith`). A topic's `MissingParents` makes the transaction undecided (no
+/// verdict); a transaction already undecided here is not judged again (a repeated delivery changes
+/// nothing) and, like one undecided earlier in the walk, is unheld to what spends it. A subject the
+/// chain state rejects (and the BEEF does not prove) is taken by none (`TransactionRejected`).
+pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state.Decoded, topics: []const []const u8, off: ?[]const u8) !Walked {
+    var w = Walked{ .subject = d.subject };
+    if ((try st.ch.status(d.subject)) == .rejected and !state.provenIn(d, d.subject)) {
+        w.why = "TransactionRejected";
+        return w;
+    }
+    const served = try calls.configObject(a, in, "overlayTopics");
+    var dupes: usize = 0;
+    for (topics) |t| {
+        if (try st.isApplied(t, d.subject)) dupes += 1;
+    }
+    if (topics.len > 0 and dupes == topics.len) {
+        w.unchanged = true;
+        return w;
+    }
+    // The outputs each topic took earlier in the walk.
+    const walked = try a.alloc(std.ArrayList([36]u8), topics.len);
+    for (walked) |*x| x.* = .empty;
+    var items: std.ArrayList(Item) = .empty;
+    var undecided: std.ArrayList([32]u8) = .empty;
+    var rejected: std.ArrayList([32]u8) = .empty;
+    var why: std.ArrayList(u8) = .empty;
+    for (d.txs) |dt| {
+        const is_subject = eql(u8, &dt.txid, &d.subject);
+        defer if (is_subject) {} else {};
+        if (try st.isUndecided(dt.txid)) {
+            // Undecided here already: a repeated delivery changes nothing; unheld to its spenders.
+            try undecided.append(a, dt.txid);
+            if (is_subject) break;
+            continue;
+        }
+        const tx = try state.subjectOf(a, st.store, dt.txid);
+        var judged: std.ArrayList(Judged) = .empty;
+        var unsure = false;
+        var reached = false;
+        for (topics, walked) |t, *wk| {
+            if (try st.isApplied(t, dt.txid)) continue;
+            const prog = (try calls.configuredProgram(in, served, t)) orelse continue;
+            reached = true;
+            const previous = try st.previousCoinsWith(t, tx.tx, wk.items);
+            const ins = identify(a, caller, prog, t, tx, previous, if (is_subject) off else null, try unheldOf(a, st, d, tx.tx, undecided.items)) catch |e| {
+                if ((try missingOf(a, caller, e)) != null) {
+                    unsure = true;
+                    continue;
+                }
+                if (is_subject) try why.print(a, "{s}{s}: {s}", .{ if (why.items.len > 0) "; " else "", t, @errorName(e) });
+                continue;
+            };
+            check(a, st.store, tx.tx, previous, ins) catch |e| {
+                if (is_subject) try why.print(a, "{s}{s}: {s}", .{ if (why.items.len > 0) "; " else "", t, @errorName(e) });
+                continue;
+            };
+            if (!state.takes(previous, ins)) continue;
+            try judged.append(a, .{ .topic = t, .previous = previous, .ins = ins });
+            for (ins.outputs_to_admit) |o| try wk.append(a, c.store.outpointKey(dt.txid, o));
+        }
+        if (unsure) try undecided.append(a, dt.txid);
+        if (judged.items.len > 0) {
+            try items.append(a, .{ .txid = dt.txid, .judged = judged.items, .subject = is_subject });
+        } else if (!unsure and reached) try rejected.append(a, dt.txid);
+        if (is_subject) break;
+    }
+    w.items = items.items;
+    w.undecided = undecided.items;
+    w.rejected = rejected.items;
+    if (why.items.len > 0) w.why = why.items;
+    return w;
+}
+
+/// `overlay.admits` (the public row's check, before the entry, read only): null when a served topic
+/// admits the BEEF's subject NOW — takes it, or took it before — else the refusal's reason: a BEEF
+/// that does not decode, a subject the chain state rejects, one a topic cannot rule on yet
+/// (undecided: refused here, never left undecided), one no topic takes.
+pub fn admits(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: Input) !?[]const u8 {
+    const topics = try calls.servedTopics(a, in);
+    if (topics.len == 0) return "NotAdmitted: no topic is served here";
+    const d = decodeInput(a, st, beef) catch |e| return @errorName(e);
+    const w = try judge(a, caller, st, in, d, topics, null);
+    if (w.taken(d.subject)) return null;
+    if (w.unchanged) {
+        for (topics) |t| if (try st.appliedRecord(t, d.subject)) |rec| {
+            if (tookSomething(rec)) return null;
+        };
+        return not_admitted;
+    }
+    if (w.isUndecided(d.subject)) return "Undecided: a topic cannot rule on it yet (MissingParents): not admitted now";
+    return w.why orelse not_admitted;
+}
+
+const not_admitted = "NotAdmitted: no topic admitted an output or consumed a previous coin";
+
+/// Whether an applied record took something: an output admitted, or a previous coin consumed.
+fn tookSomething(rec: Value) bool {
+    const empty: []const Value = &.{};
+    for ([_][]const u8{ "outputsToAdmit", "coinsToRetain", "coinsRemoved" }) |k| if ((rec.getArray(k) orelse empty).len > 0) return true;
+    return false;
+}
 
 /// A submission's BEEF: the envelope the kernel's door put where the bytes were (shruggr/skein#121,
 /// #146: `{form, beef: <pointer record CID>, subject?, vout?}` — the transactions and BUMPs are
@@ -209,146 +285,6 @@ pub const Input = union(enum) {
     }
 };
 
-/// The route's half (a call; a paused submission routed again, too): verify, judge. `st` is the overlay's state over
-/// the call's store; `topics` are the requested ones this overlay serves; `in` is the call's input
-/// (`defaults`, `programs`); `beef` is the BEEF (its pointer record, or bytes with no framing);
-/// `source` is carried on the event (#74). A pointer record is read, not decoded again, and its
-/// BUMPs are not proven again (the door did, #121); bytes are decoded once (#50) and checked.
-///
-/// skein-overlay#1: a BEEF with parents neither in it nor held by the chain app (`missingParents`)
-/// is **paused**, judged by nothing yet, however it came (shruggr/skein#112). So is one with parents
-/// paused here (`heldParents`, 0.19.0), waiting on them too (`held` in its event). Otherwise the
-/// BEEF is walked oldest first, up to and including the subject: each transaction every requested
-/// topic has not judged, and that is not paused in a submission of its own, is judged by each such topic, with the previous coins it
-/// would have once the transactions before it are admitted (`previousCoinsWith`: the outputs the
-/// topic took earlier in the walk count as live). A transaction a topic takes is an item of the
-/// event; so is one a paused submission waits on, judged or not, so that the chain app holds it.
-pub fn route(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: Input, topics: []const []const u8, off: ?[]const u8, source: ?Value) !Routed {
-    return routeOf(a, caller, st, in, beef, topics, off, source, false);
-}
-
-/// `route`, or (`again`) a paused submission routed again by its own thread (0.25.0): its own
-/// pause is not a copy of it.
-pub fn routeOf(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: Input, topics: []const []const u8, off: ?[]const u8, source: ?Value, again: bool) !Routed {
-    const d = switch (beef) {
-        .envelope => |e| state.decodeRecord(a, st.store, st.ch, e),
-        .bytes => |b| state.decode(a, st.store, st.ch, b),
-    } catch |e| return .{ .refused = @errorName(e) };
-    // A copy of a subject paused here is a duplicate, ignored. 0.28.0: nothing else is in flight —
-    // a submission handed to the chain app was admitted (or not) in that step; a copy of one is
-    // judged as any (judged before: `unchanged`; rejected: the chain state refuses it).
-    if (!again and topics.len > 0 and try st.isPaused(d.subject)) return .{ .pending = d.subject };
-    const lacking = state.missingParents(a, st.ch, d) catch |e| return .{ .refused = @errorName(e) };
-    // Parents paused here are waited on too (0.19.0).
-    const held = state.heldParents(a, st, d) catch |e| return .{ .refused = @errorName(e) };
-    var waiting: std.ArrayList([32]u8) = .empty;
-    for (lacking) |m| if (!contains(held, m)) try waiting.append(a, m);
-    try waiting.appendSlice(a, held);
-    if (waiting.items.len > 0 and topics.len > 0) {
-        var all = true;
-        for (topics) |t| all = all and try st.isApplied(t, d.subject);
-        if (all) return .{ .unchanged = d.subject };
-        return .{ .paused = .{ .event = try pausedEvent(a, d.subject, beef, topics, waiting.items, held, off, source), .txid = d.subject, .waiting = waiting.items } };
-    }
-    const sub = state.verifyDecoded(a, st.store, st.ch, d, beef == .envelope) catch |e| switch (e) {
-        // A known-rejected transaction is a valid request that admits nothing (answered `rejected`).
-        error.TransactionRejected => return .{ .nothing = @errorName(e) },
-        else => return .{ .refused = @errorName(e) },
-    };
-    // 0.20.5 / 0.26.0 (David 2026-11-09): an unproven subject spending an output a transaction held
-    // here already spends — the chain state's spender not rejected — is refused, the input and its
-    // spender named; a proven one never is.
-    if (try spentHere(a, st, d, sub.txid, sub.tx)) |spent| return .{ .refused = spent };
-    const served = try calls.configObject(a, in, "overlayTopics");
-    var dupes: usize = 0;
-    for (topics) |t| {
-        if (try st.isApplied(t, sub.txid)) dupes += 1;
-    }
-    if (dupes == topics.len) return .{ .unchanged = sub.txid };
-    // The outputs each topic took earlier in the walk.
-    const walked = try a.alloc(std.ArrayList([36]u8), topics.len);
-    for (walked) |*w| w.* = .empty;
-    var items: std.ArrayList(Item) = .empty;
-    var why: std.ArrayList(u8) = .empty;
-    // 0.19.0: the sources a topic could not decide without (its `MissingParents` failure).
-    var needs: std.ArrayList([32]u8) = .empty;
-    for (d.txs) |dt| {
-        const is_subject = std.mem.eql(u8, &dt.txid, &sub.txid);
-        if (!is_subject and try st.isPaused(dt.txid)) continue; // its own submission's
-        const tx = if (is_subject) sub else try state.subjectOf(a, st.store, dt.txid);
-        var judged: std.ArrayList(Judged) = .empty;
-        for (topics, walked) |t, *w| {
-            if (try st.isApplied(t, dt.txid)) continue;
-            const prog = (try calls.configuredProgram(in, served, t)) orelse continue;
-            const previous = try st.previousCoinsWith(t, tx.tx, w.items);
-            const ins = identify(a, caller, prog, t, tx, previous, if (is_subject) off else null, try unheldOf(a, st, d, tx.tx)) catch |e| {
-                // Undecided (0.19.0): no verdict, nothing recorded; the submission pauses on them.
-                if (try missingOf(a, caller, e)) |ns| {
-                    for (ns) |n| if (!contains(needs.items, n)) try needs.append(a, n);
-                    continue;
-                }
-                if (is_subject) try why.print(a, "{s}{s}: {s}", .{ if (why.items.len > 0) "; " else "", t, @errorName(e) });
-                continue;
-            };
-            check(a, st.store, tx.tx, previous, ins) catch |e| {
-                if (is_subject) try why.print(a, "{s}{s}: {s}", .{ if (why.items.len > 0) "; " else "", t, @errorName(e) });
-                continue;
-            };
-            if (!state.takes(previous, ins)) continue;
-            try judged.append(a, .{ .topic = t, .previous = previous, .ins = ins });
-            for (ins.outputs_to_admit) |o| try w.append(a, c.store.outpointKey(dt.txid, o));
-        }
-        // 0.25.0 (D6, David 2026-11-09): a transaction the walk comes to that no topic takes is an
-        // item all the same while the chain app does not hold it — ingested on its own, its verdict
-        // the fact `rejected` once the chain app has it, whoever listens (0.24.0: only when a paused
-        // submission waited on it). Held already, it had its verdict then.
-        if (judged.items.len > 0 or (!(try allApplied(st, topics, dt.txid)) and !(try st.ch.holds(dt.txid))))
-            try items.append(a, .{ .txid = dt.txid, .judged = judged.items, .subject = is_subject });
-        if (is_subject) break;
-    }
-    if (needs.items.len > 0) {
-        // What a topic could not read and the instance does not hold: waited on; the whole submission
-        // paused on them, judged again from the start of the walk as each arrives (0.19.0).
-        var lacking_now: std.ArrayList([32]u8) = .empty;
-        for (needs.items) |n| {
-            if (inBeef(d, n) or try st.ch.holds(n)) continue;
-            try lacking_now.append(a, n);
-        }
-        if (lacking_now.items.len > 0)
-            return .{ .paused = .{ .event = try pausedEvent(a, sub.txid, beef, topics, lacking_now.items, &.{}, off, source), .txid = sub.txid, .waiting = lacking_now.items } };
-        // A topic named only transactions that are here: not undecided after all; it took nothing.
-        try why.print(a, "{s}MissingParents of transactions held here", .{if (why.items.len > 0) "; " else ""});
-    }
-    // 0.26.0 (Q1 (b), David 2026-11-09): every unproven transaction the submission would ingest is
-    // held to the same rule; one already spent here refuses the whole submission — nothing of it is
-    // stored or broadcast.
-    for (items.items) |it| {
-        if (it.subject) continue;
-        const tx = try state.subjectOf(a, st.store, it.txid);
-        if (try spentHere(a, st, d, it.txid, tx.tx)) |spent| return .{ .refused = spent };
-    }
-    if (items.items.len == 0) {
-        if (dupes > 0) return .{ .unchanged = sub.txid };
-        return .{ .nothing = if (why.items.len > 0) why.items else "NotAdmitted: no topic admitted an output or consumed a previous coin" };
-    }
-    var ev = try event(a, sub.txid, beef, items.items, off, source);
-    // No topic took the subject (0.25.0: an item all the same, D6): why, for its submitter.
-    if (!subjectTaken(ev)) ev = .{ .map = try std.mem.concat(a, cbor.Entry, &.{ ev.map, &.{.{ .key = "reason", .value = .{ .text = if (why.items.len > 0) why.items else not_admitted } }} }) };
-    return .{ .admit = .{ .event = ev, .txid = sub.txid } };
-}
-
-/// The refusal of an unproven transaction whose input a held transaction already spends (0.26.0):
-/// `InputSpent: input <txid>.<vout> is already spent by <txid>`; null when proven (by the BEEF or the
-/// chain state) or when no input is spent here.
-fn spentHere(a: Allocator, st: *State, d: state.Decoded, txid: [32]u8, tx: c.bsvz.transaction.Transaction) !?[]const u8 {
-    if (state.provenIn(d, txid) or (try st.ch.status(txid)) == .proven) return null;
-    const sp = (try st.spentInput(txid, tx)) orelse return null;
-    const o = try c.store.outpointOf(&sp.op);
-    return try std.fmt.allocPrint(a, "{s}: input {s}.{d} is already spent by {s}", .{ input_spent, &c.header.toHex(o.txid), o.vout, &c.header.toHex(sp.by) });
-}
-
-/// The refusal's name (0.26.0, David 2026-11-09: an explicit "input already spent" failure).
-pub const input_spent = "InputSpent";
 
 /// The transactions a topic's failed `identify` names as missing parents (topic.zig
 /// `MissingParents`, 0.19.0) — the VM's call fails `ImportFailed` with the callee's error line; a
@@ -405,19 +341,15 @@ fn hexText(a: Allocator, txid: [32]u8) !Value {
     return .{ .text = try a.dupe(u8, &c.header.toHex(txid)) };
 }
 
-/// The submit event: the subject's txid, the BEEF (its pointer record's link, or bytes), the
-/// subject's judgements (`topics`: none when no topic took the subject), the transactions before
-/// it the walk took or a paused submission waits on (`earlier`, oldest first, each `{txid, topics}`;
-/// absent when none), `wanted: true` when no topic took the subject but a paused submission waits on
-/// it (it is ingested all the same), the off-chain values, the source.
-pub fn event(a: Allocator, txid: [32]u8, beef: Input, items: []const Item, off: ?[]const u8, source: ?Value) !Value {
+/// The submit event: the subject's txid, the BEEF (its envelope, or bytes), the subject's
+/// judgements (`topics`: none when no topic took the subject), the items before it (`earlier`,
+/// oldest first, each `{txid, topics}`; absent when none), the off-chain values.
+pub fn event(a: Allocator, txid: [32]u8, beef: Input, items: []const Item, off: ?[]const u8) !Value {
     var subject: []const Judged = &.{};
-    var wanted = false;
     var earlier: std.ArrayList(Value) = .empty;
     for (items) |it| {
         if (it.subject) {
             subject = it.judged;
-            wanted = it.judged.len == 0;
             continue;
         }
         try earlier.append(a, .{ .map = try a.dupe(cbor.Entry, &.{
@@ -433,40 +365,11 @@ pub fn event(a: Allocator, txid: [32]u8, beef: Input, items: []const Item, off: 
         .{ .key = "topics", .value = .{ .array = try judgements(a, subject) } },
     });
     if (earlier.items.len > 0) try es.append(a, .{ .key = "earlier", .value = .{ .array = earlier.items } });
-    if (wanted) try es.append(a, .{ .key = "wanted", .value = .{ .boolean = true } });
     if (off) |o| try es.append(a, .{ .key = "offChainValues", .value = .{ .bytes = o } });
-    if (source) |src| try es.append(a, .{ .key = "source", .value = src });
     return .{ .map = es.items };
 }
 
-/// A paused submission's event (skein-overlay#1): the subject, the BEEF, no judgement, the topics
-/// requested (`requested`: routed again with them), the parents it waits on (`waiting`, hex), those
-/// of them in flight (`held`, hex, skein-overlay#6: no want; absent when none).
-fn pausedEvent(a: Allocator, txid: [32]u8, beef: Input, topics: []const []const u8, waiting: []const [32]u8, held: []const [32]u8, off: ?[]const u8, source: ?Value) !Value {
-    const req = try a.alloc(Value, topics.len);
-    for (topics, req) |t, *o| o.* = .{ .text = t };
-    const ws = try a.alloc(Value, waiting.len);
-    for (waiting, ws) |w, *o| o.* = try hexText(a, w);
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "kind", .value = .{ .text = "submit" } },
-        .{ .key = "txid", .value = try hexText(a, txid) },
-        .{ .key = "beef", .value = beef.value() },
-        .{ .key = "topics", .value = .{ .array = &.{} } },
-        .{ .key = "requested", .value = .{ .array = req } },
-        .{ .key = "waiting", .value = .{ .array = ws } },
-    });
-    if (held.len > 0) {
-        const hs = try a.alloc(Value, held.len);
-        for (held, hs) |h, *o| o.* = try hexText(a, h);
-        try es.append(a, .{ .key = "held", .value = .{ .array = hs } });
-    }
-    if (off) |o| try es.append(a, .{ .key = "offChainValues", .value = .{ .bytes = o } });
-    if (source) |src| try es.append(a, .{ .key = "source", .value = src });
-    return .{ .map = es.items };
-}
-
-/// An event's items, in the walk's order: `earlier`, then the subject when a topic took it (or it is `wanted`).
+/// An event's items, in the walk's order: `earlier`, then the subject when a topic took it.
 pub const EventItem = struct { txid: [32]u8, topics: []const Value, subject: bool };
 
 pub fn itemsOf(a: Allocator, ev: Value) ![]EventItem {
@@ -477,7 +380,7 @@ pub fn itemsOf(a: Allocator, ev: Value) ![]EventItem {
         .subject = false,
     });
     const js = ev.getArray("topics") orelse return error.BadEvent;
-    if (js.len > 0 or (ev.getBool("wanted") orelse false)) try out.append(a, .{ .txid = try txidOf(ev), .topics = js, .subject = true });
+    if (js.len > 0) try out.append(a, .{ .txid = try txidOf(ev), .topics = js, .subject = true });
     return out.items;
 }
 
@@ -494,46 +397,36 @@ pub fn txidOf(ev: Value) ![32]u8 {
     return c.header.fromHex(ev.getText("txid") orelse return error.BadEvent) catch error.BadEvent;
 }
 
-// ---------------------------------------------------------------- the threads
+// ---------------------------------------------------------------- the step's wire
 
-/// Messages to the instance itself (skein #79: looped back; another app of the instance takes
-/// them as from the instance): vm.zig's `send` to `self.identity`; a test's records them. The
-/// facts the step emits (0.24.0: `<app>/topic/tx/<txid>`, `<app>/topic/output/<outpoint>`), and the
-/// names its thread rests on (skein 0.5.4 `on(name)`: `chain/tx/<txid>`, `<app>/topic/tx/<txid>`).
+/// What a step reaches beyond its own state: the facts it emits (`<app>/topic/tx/<txid>`,
+/// `<app>/topic/output/<outpoint>`), the app's subscriptions (`on(name, fn)`), the launched
+/// re-judge steps, the chain app's `ingest` (an in-VM call) and its state as the step sees it now.
 pub const Wire = struct {
     ctx: *anyopaque,
-    /// `body` to the instance itself in `box` → the message's CID.
-    sendFn: *const fn (ctx: *anyopaque, a: Allocator, box: []const u8, body: Value) anyerror![]const u8,
-    /// An answer to a submitter (shruggr/skein#112): `body` to `to` in `box`, sent when a message
-    /// can reach `to` (the instance itself, an address-book entry), else in the step's result only.
-    answerFn: ?*const fn (ctx: *anyopaque, a: Allocator, to: []const u8, box: []const u8, body: Value) anyerror!void = null,
-    /// A fact `{event: <name>, …fields}` (skein 0.5.0's event index).
+    /// A fact `{event: <name>, …fields}`.
     emitFn: ?*const fn (ctx: *anyopaque, a: Allocator, ev: Value) anyerror!void = null,
-    /// The step's thread rests on `name` (skein 0.5.4): every fact under it wakes the thread (a
-    /// paused submission's, on its parents' verdicts).
-    restFn: ?*const fn (ctx: *anyopaque, a: Allocator, name: []const u8) anyerror!void = null,
-    /// 0.28.0: the engine's app subscribes its fn `chainTx` to `name` (the kernel's `on(name, fn)`):
-    /// every fact under it steps that fn; no thread rests.
+    /// The engine's app subscribes its fn `chainTx` to `name` (the kernel's `on(name, fn)`).
     subscribeFn: ?*const fn (ctx: *anyopaque, a: Allocator, name: []const u8) anyerror!void = null,
-    /// The chain app's `ingest`, an in-VM call in this step (0.26.0, skein-chain 0.10.0): `arg`
-    /// `{beef}` → its answer `{txid, status, height?, reason?, by?}`; an error when it refuses.
+    /// skein next (SPEC 7): a step of the engine's own program launched (`launch`, not awaited)
+    /// with `args` `{fn: "rejudge", txid}`.
+    launchFn: ?*const fn (ctx: *anyopaque, a: Allocator, args: Value) anyerror!void = null,
+    /// The chain app's `ingest`, an in-VM call in this step: `arg` `{beef}` → its answer
+    /// `{txid, status, height?, reason?, by?}`; an error when it refuses.
     ingestFn: *const fn (ctx: *anyopaque, a: Allocator, arg: Value) anyerror!Value,
     /// A failed ingest call's text (the callee's error line), else the error's name.
     ingestErrorFn: ?*const fn (ctx: *anyopaque, e: anyerror) []const u8 = null,
     /// The chain app's state as this step sees it now (the head `chain/state`, moved by an ingest call).
     chainHeadFn: *const fn (ctx: *anyopaque, a: Allocator) anyerror!?[]const u8,
 
-    pub fn send(self: Wire, a: Allocator, box: []const u8, body: Value) ![]const u8 {
-        return self.sendFn(self.ctx, a, box, body);
-    }
     pub fn emit(self: Wire, a: Allocator, ev: Value) !void {
         if (self.emitFn) |f| try f(self.ctx, a, ev);
     }
-    pub fn rest(self: Wire, a: Allocator, name: []const u8) !void {
-        if (self.restFn) |f| try f(self.ctx, a, name);
-    }
     pub fn subscribe(self: Wire, a: Allocator, name: []const u8) !void {
         if (self.subscribeFn) |f| try f(self.ctx, a, name);
+    }
+    pub fn launch(self: Wire, a: Allocator, args: Value) !void {
+        if (self.launchFn) |f| try f(self.ctx, a, args);
     }
     pub fn ingest(self: Wire, a: Allocator, arg: Value) !Value {
         return self.ingestFn(self.ctx, a, arg);
@@ -555,23 +448,23 @@ pub const Ctx = struct {
     a: Allocator,
     caller: calls.Caller,
     wire: Wire,
-    /// The gossip out (none: a host without libp2p).
-    out: ?gossip.Out = null,
     st: *State,
     /// The configuration (calls.zig: `defaults.overlay*`, `programs`, `app`).
     in: Value,
 };
 
-/// The chain app's `ingest` call's argument (0.26.0): `{beef}` — the door's envelope (#121), or bytes.
+/// The chain app's `ingest` call's argument: `{beef}` — the envelope chain.beef wrote, or bytes.
 pub fn ingestArg(a: Allocator, beef: Input) !Value {
     return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "beef", .value = beef.value() }}) };
 }
 
 // ---------------------------------------------------------------- the names (0.24.0)
 
-/// The engine's fn its app subscribes to each item's `chain/tx/<txid>` (0.28.0): the step that reads
-/// the chain state when the chain app's next fact about it lands (`heard`).
+/// The engine's fn its app subscribes to each transaction's `chain/tx/<txid>` (0.28.0).
 pub const chain_tx_fn = "chainTx";
+
+/// The engine's fn a launched re-judge step runs (skein next, SPEC 7): `{fn: "rejudge", txid}`.
+pub const rejudge_fn = "rejudge";
 
 /// The chain app's fact about a transaction (skein-chain 0.8.0): `chain/tx/<txid hex>`.
 pub fn chainTxName(a: Allocator, txid: [32]u8) ![]const u8 {
@@ -596,12 +489,16 @@ pub fn txidOfName(name: []const u8) ?[32]u8 {
 
 pub const Verdict = enum { undecided, admitted, rejected, reverted };
 
-/// The fact `<app>/topic/tx/<txid>` {verdict}: the overlay's verdict on it changed.
-fn emitVerdict(cx: Ctx, txid: [32]u8, v: Verdict) !void {
-    try cx.wire.emit(cx.a, .{ .map = try cx.a.dupe(cbor.Entry, &.{
+/// The fact `<app>/topic/tx/<txid>` {verdict}: the overlay's verdict on it changed. `topics` (an
+/// admission's): `{<topic>: {outputsToAdmit, coinsToRetain}}`, what the host announces.
+fn emitVerdict(cx: Ctx, txid: [32]u8, v: Verdict, topics: ?Value) !void {
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    try es.appendSlice(cx.a, &.{
         .{ .key = "event", .value = .{ .text = try topicTxName(cx.a, calls.appOf(cx.in), txid) } },
         .{ .key = "verdict", .value = .{ .text = @tagName(v) } },
-    }) });
+    });
+    if (topics) |t| try es.append(cx.a, .{ .key = "topics", .value = t });
+    try cx.wire.emit(cx.a, .{ .map = es.items });
 }
 
 pub const OutputState = enum { admitted, spent, reverted };
@@ -617,10 +514,19 @@ fn emitOutput(cx: Ctx, txid: [32]u8, vout: u32, s: OutputState, by: ?[32]u8) !vo
     try cx.wire.emit(cx.a, .{ .map = es.items });
 }
 
-/// An admission's facts: the transaction admitted; each output a topic admitted `admitted`; each
-/// previous coin a topic consumed (retained or not) `spent`, by it. Each outpoint once.
-fn emitAdmitted(cx: Ctx, sub: state.Subject, previous: []const []const u32, applied: []const state.Applied) !void {
-    try emitVerdict(cx, sub.txid, .admitted);
+/// An admission's facts: the transaction admitted (with each topic that took something: its
+/// `outputsToAdmit` and `coinsToRetain`); each output a topic admitted `admitted`; each previous coin
+/// a topic consumed (retained or not) `spent`, by it. Each outpoint once.
+fn emitAdmitted(cx: Ctx, sub: state.Subject, topics: []const []const u8, previous: []const []const u32, applied: []const state.Applied) !void {
+    var per: std.ArrayList(cbor.Entry) = .empty;
+    for (topics, applied) |t, ap| {
+        if (ap.records.len == 0) continue;
+        try per.append(cx.a, .{ .key = t, .value = .{ .map = try cx.a.dupe(cbor.Entry, &.{
+            .{ .key = "outputsToAdmit", .value = .{ .array = try uints(cx.a, ap.outputs_to_admit) } },
+            .{ .key = "coinsToRetain", .value = .{ .array = try uints(cx.a, ap.coins_to_retain) } },
+        }) } });
+    }
+    try emitVerdict(cx, sub.txid, .admitted, .{ .map = per.items });
     var outs: std.ArrayList(u32) = .empty;
     var spent: std.ArrayList([36]u8) = .empty;
     for (applied, previous) |ap, prev| {
@@ -674,7 +580,7 @@ fn unwind(cx: Ctx, txid: [32]u8, out: *Stepped) !void {
     out.unapplied = try cx.st.unapply(try calls.servedTopics(cx.a, cx.in), txid);
     try calls.hookRejected(cx.a, cx.caller, cx.in, out.unapplied, cx.st);
     if (out.unapplied.len == 0) return;
-    try emitVerdict(cx, txid, .reverted);
+    try emitVerdict(cx, txid, .reverted, null);
     for (un.outs) |o| try emitOutput(cx, txid, o, .reverted, null);
     for (un.coins) |op| {
         const o = try c.store.outpointOf(&op);
@@ -691,188 +597,135 @@ fn heldByATopic(cx: Ctx, op: [36]u8) !bool {
     return false;
 }
 
-/// What a step that begins (or pauses) a submission did.
-pub const Begun = struct {
-    /// The items handed to the chain app (its `ingest`, an in-VM call: 0.26.0), oldest first.
-    ingested: []const [32]u8 = &.{},
-    /// Paused: the parents it waits on.
-    paused: bool = false,
-    waiting: []const [32]u8 = &.{},
-    /// The submit event this step worked on, put in the store: its CID (0.28.0: the context each
-    /// item's subscription step reads, from its `pending` record).
+// ---------------------------------------------------------------- the intake
+
+/// What the intake came to for the subject: admitted (a topic applied it, now or before), undecided
+/// (a topic could not rule on it; marked), repeated (undecided here already: nothing changed),
+/// rejected (the chain app refused or rejects it, or no topic took it: `reason`).
+pub const Outcome = enum { admitted, undecided, repeated, rejected };
+
+pub const Taken = struct {
+    txid: [32]u8,
+    outcome: Outcome,
+    reason: ?[]const u8 = null,
+    /// What the step admitted (the records to keep), the transactions it marked undecided.
+    stepped: Stepped,
+    /// The submit event put in the store.
     submission: ?[]const u8 = null,
-    /// What the step admitted (0.28.0: every item the chain app holds and does not reject, in this
-    /// step). Null: paused.
-    stepped: ?Stepped = null,
-    /// The subject's ingest call failed: the callee's error text (0.28.0: for an in-VM caller's or
-    /// POST /submit's answer).
-    failed: ?[]const u8 = null,
 };
 
-/// The intake (0.28.0, David 2026-11-11: "when we admit, we also broadcast"): the step that routed
-/// the submission (a message, POST /submit's handler, the in-VM `intake`, or a paused submission's
-/// own thread taking it whole) hands each item of the event (oldest first) to the chain app by an
-/// in-VM CALL of its `ingest` in this step (0.26.0; skein-chain 0.10.0: recorded and its broadcast
-/// emitted in this step) — the subject with the submission's BEEF as handed, each earlier one its
-/// Atomic BEEF cut from it (`state.atomicFor`). A call that fails fails the item: its verdict
-/// `rejected`, its submitter answered. Then, the chain state read again (the calls moved it), every
-/// item the chain app holds gets its context recorded (`pending`: the submission's subject and its
-/// submit event) and the engine's app subscribes fn `chainTx` to its `chain/tx/<txid>` — no thread
-/// rests on it — and every item the chain state does not reject is admitted now, oldest first
-/// (`admitHeard`). One the chain app rejects at intake (a proven conflict, a rejected parent) is
-/// not admitted; its verdict comes with the chain app's fact, in its subscription's step. A paused
-/// submission (`waiting`) is recorded and its thread rests on the parents (`pause`); nothing goes to
-/// the chain app. The HTTP waiters of a pause this ends are answered: they read the state again.
-pub fn begin(cx: Ctx, ev: Value) !Begun {
-    const a = cx.a;
-    const txid = try txidOf(ev);
-    if (ev.get("waiting") != null) return pause(cx, ev, txid);
-    // A paused submission of this subject taken whole now: its pause ends; its waiters are answered
-    // at the end of this step.
-    var wakes: std.ArrayList([]const u8) = .empty;
-    if (try cx.st.isPaused(txid)) {
-        for (try wakesOf(a, (try cx.st.pendingRecord(txid)).?)) |w| try wakes.append(a, w);
-        try unpause(cx.st, txid);
-    }
-    const beef = Input.of(ev.get("beef")) orelse return error.BadEvent;
-    const its = try itemsOf(a, ev);
-    const submission = try cx.st.store.putValue(a, ev);
-    var bytes: ?[]const u8 = null;
-    var done: std.ArrayList([32]u8) = .empty;
-    var failed: std.ArrayList(struct { txid: [32]u8, why: []const u8 }) = .empty;
-    for (its) |it| {
-        if (bytes == null) bytes = try beef.wire(a, cx.st.store);
-        const b: Input = if (it.subject) beef else .{ .bytes = try state.atomicFor(a, bytes.?, it.txid) };
-        if (cx.wire.ingest(a, try ingestArg(a, b))) |_| {} else |e| try failed.append(a, .{ .txid = it.txid, .why = try a.dupe(u8, cx.wire.ingestError(e)) });
-        try done.append(a, it.txid);
-    }
-    // The chain state as the calls left it (a head a callee advanced reads back as moved).
-    if (done.items.len > 0) try cx.st.reopenChain(try cx.wire.chainHead(a));
-    // Each item the chain app holds: its context, and the subscription that steps it on the chain
-    // app's next fact about it.
-    for (done.items) |t| {
-        if (!(try cx.st.ch.holds(t))) continue;
-        try cx.st.putPending(t, .{ .submission = txid, .event = submission });
-        try cx.wire.subscribe(a, try chainTxName(a, t));
-    }
-    var out = Stepped{ .txid = txid, .heard = "ingested" };
-    var subject_failed: ?[]const u8 = null;
-    for (failed.items) |f| {
-        try emitVerdict(cx, f.txid, .rejected);
-        if (eql(u8, &f.txid, &txid)) {
-            subject_failed = f.why;
-            if (subjectTaken(ev)) try answerRejected(cx, ev.get("source"), f.txid, f.why);
-        }
-    }
-    try admitHeard(cx, ev, null, &out, true);
-    for (wakes.items) |w| _ = try cx.wire.send(a, calls.appOf(cx.in), try wakeBody(a, w, txid));
-    return .{ .ingested = done.items, .submission = submission, .stepped = out, .failed = subject_failed };
-}
-
-/// A paused submission recorded: its pending record with its event and the parents it waits on;
-/// the thread rests on each parent's `<app>/topic/tx/<txid>` (0.24.0: no `waits` index): the
-/// parent's verdict, when it comes, wakes it and it is routed again (`wokeOn`) — in this same thread
-/// (0.25.0). Its verdict is the fact `undecided` the first time. Nothing is asked of anyone. A parent
-/// settled here since the route (paused then, or missing then and held now) will bring no fact this
-/// thread hears: the submission is routed again at once.
-fn pause(cx: Ctx, ev: Value, txid: [32]u8) anyerror!Begun {
+/// The intake (SPEC 7): in this step the chain app records the BEEF first — `ingest {beef}` (an
+/// in-VM call: its transactions, proofs and broadcasts; an envelope chain.beef wrote for this entry
+/// is not proven again) — then the overlay judges, the chain state read again (`judge` over the
+/// BEEF as decoded before the call: what it held already reads as txid-only). Each transaction the
+/// walk reached and the chain app holds gets its context (`pending`) and the `chainTx`
+/// subscription; one a topic could not rule on is marked undecided (its fact `undecided`), one no
+/// topic took has its verdict `rejected`; every one taken is admitted, oldest first, each admission
+/// launching a re-judge of its held undecided spenders. `topics`: the served topics that judge it.
+pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8) !Taken {
     const a = cx.a;
     const st = cx.st;
-    const waiting = try hexList(a, ev.get("waiting"));
-    const held = try hexList(a, ev.get("held"));
-    for (waiting) |w| {
-        if (try st.isPaused(w)) continue;
-        if (!contains(held, w) and !(try st.ch.holds(w))) continue;
-        // Settled since the route: routed again now, in this thread.
-        const beef = Input.of(ev.get("beef")) orelse return error.BadEvent;
-        const topics = try textList(a, ev.get("requested"));
-        const r = try routeOf(a, cx.caller, st, cx.in, beef, topics, ev.getBytes("offChainValues"), ev.get("source"), true);
-        return switch (try settle(cx, r, txid, topics, ev.get("source"))) {
-            .paused, .begun => |b| b,
-            else => .{},
+    const d = decodeInput(a, st, beef) catch |e| return .{ .txid = .{0} ** 32, .outcome = .rejected, .reason = @errorName(e), .stepped = .{ .txid = .{0} ** 32 } };
+    const subject = d.subject;
+    const repeated = try st.isUndecided(subject);
+    // Records first: the chain app's ingest of the BEEF, in this step.
+    _ = cx.wire.ingest(a, try ingestArg(a, beef)) catch |e| {
+        const why = try a.dupe(u8, cx.wire.ingestError(e));
+        try emitVerdict(cx, subject, .rejected, null);
+        return .{ .txid = subject, .outcome = .rejected, .reason = why, .stepped = .{ .txid = subject, .heard = "failed" } };
+    };
+    try st.reopenChain(try cx.wire.chainHead(a));
+    const w = try judge(a, cx.caller, st, cx.in, d, topics, off);
+    const ev = try event(a, subject, beef, w.items, off);
+    const submission = try st.store.putValue(a, ev);
+    // Each transaction walked that the chain app holds: its context and its subscription.
+    for (d.txs) |dt| {
+        if (try st.isUndecided(dt.txid)) continue; // undecided here already: nothing changes
+        if (!(try st.ch.holds(dt.txid))) continue;
+        const unsure = w.isUndecided(dt.txid);
+        try st.putPending(dt.txid, .{ .submission = subject, .event = submission, .undecided = unsure });
+        try cx.wire.subscribe(a, try chainTxName(a, dt.txid));
+        if (unsure) try emitVerdict(cx, dt.txid, .undecided, null);
+        if (eql(u8, &dt.txid, &subject)) break;
+    }
+    for (w.rejected) |t| try emitVerdict(cx, t, .rejected, null);
+    var out = Stepped{ .txid = subject, .heard = "ingested" };
+    try admitHeard(cx, ev, &out, true);
+    var outcome: Outcome = .rejected;
+    for (topics) |t| if (try st.isApplied(t, subject)) if (try st.appliedRecord(t, subject)) |rec| {
+        if (tookSomething(rec)) outcome = .admitted;
+    };
+    if (outcome != .admitted) {
+        if (repeated) outcome = .repeated else if (w.isUndecided(subject)) outcome = .undecided;
+    }
+    var reason: ?[]const u8 = null;
+    if (outcome == .rejected) reason = if ((try st.ch.status(subject)) == .rejected) (if (try st.ch.rejectionOf(subject)) |rj| (if (rj.reason.len > 0) rj.reason else "rejected") else "rejected") else (w.why orelse not_admitted);
+    return .{ .txid = subject, .outcome = outcome, .reason = reason, .stepped = out, .submission = submission };
+}
+
+/// Each held spender of `txid`'s outputs recorded here as undecided: one re-judge step launched
+/// for it (SPEC 7 [D]: launched, not awaited; one transaction per step). → how many.
+fn launchSpenders(cx: Ctx, txid: [32]u8) !usize {
+    var n: usize = 0;
+    for (try cx.st.ch.spendersOfTx(txid)) |sp| {
+        if (!(try cx.st.isUndecided(sp))) continue;
+        try cx.wire.launch(cx.a, .{ .map = try cx.a.dupe(cbor.Entry, &.{
+            .{ .key = "fn", .value = .{ .text = rejudge_fn } },
+            .{ .key = "txid", .value = try hexText(cx.a, sp) },
+        }) });
+        n += 1;
+    }
+    return n;
+}
+
+/// A launched re-judge step (`{fn: "rejudge", txid}`, SPEC 7): one transaction recorded here as
+/// undecided, judged again by the served topics that have not judged it, its sources read as the
+/// chain state has them now (a source still undecided here is unheld). Still undecided: nothing
+/// changes. Taken by a topic: admitted (its pending record's event replaced by one naming the
+/// judgement, the original BEEF kept), the marker cleared, and its own held undecided spenders each
+/// launched. Taken by none and undecided for none: its verdict `rejected`, the marker cleared. Not
+/// undecided any more, or no longer held or rejected by the chain app: nothing.
+pub fn rejudge(cx: Ctx, txid: [32]u8) !Stepped {
+    const a = cx.a;
+    const st = cx.st;
+    var out = Stepped{ .txid = txid, .heard = "rejudge" };
+    const rec = (try st.pendingRecord(txid)) orelse return out;
+    if (!(rec.getBool("undecided") orelse false)) return out;
+    const now = try chainNow(st, txid);
+    if (now == .absent or now == .rejected) return out;
+    const prior = try st.store.getValue(a, rec.getCid("event") orelse return error.BadState);
+    const beef = Input.of(prior.get("beef")) orelse return error.BadEvent;
+    const topics = try calls.servedTopics(a, cx.in);
+    const served = try calls.configObject(a, cx.in, "overlayTopics");
+    const sub = try state.subjectOf(a, st.store, txid);
+    var judged: std.ArrayList(Judged) = .empty;
+    var unsure = false;
+    for (topics) |t| {
+        if (try st.isApplied(t, txid)) continue;
+        const prog = (try calls.configuredProgram(cx.in, served, t)) orelse continue;
+        const previous = try st.previousCoins(t, sub.tx);
+        const ins = identify(a, cx.caller, prog, t, sub, previous, null, try unheldOf(a, st, null, sub.tx, &.{})) catch |e| {
+            if ((try missingOf(a, cx.caller, e)) != null) unsure = true;
+            continue;
         };
+        check(a, st.store, sub.tx, previous, ins) catch continue;
+        if (!state.takes(previous, ins)) continue;
+        try judged.append(a, .{ .topic = t, .previous = previous, .ins = ins });
     }
-    const first = !(try st.isPaused(txid));
-    const ec = try st.store.putValue(a, ev);
-    // Paused again: its waiters wait on (0.9.1).
-    const wakes = if (try st.pendingRecord(txid)) |prior| try wakesOf(a, prior) else &.{};
-    try st.putPending(txid, .{ .waiting = waiting, .event = ec, .wakes = wakes });
-    for (waiting) |w| try cx.wire.rest(a, try topicTxName(a, calls.appOf(cx.in), w));
-    if (first) try emitVerdict(cx, txid, .undecided);
-    return .{ .paused = true, .waiting = waiting, .submission = ec };
-}
-
-fn textList(a: Allocator, v: ?Value) ![]const []const u8 {
-    const xs = (v orelse return &.{}).array;
-    const out = try a.alloc([]const u8, xs.len);
-    for (xs, out) |x, *o| o.* = if (x == .text) x.text else return error.BadEvent;
-    return out;
-}
-
-/// The pause of this subject ended: its pending record dropped.
-fn unpause(st: *State, txid: [32]u8) !void {
-    try st.dropPending(txid);
-}
-
-// ---------------------------------------------------------------- waiting on a pause (0.9.1)
-
-/// A pending record's waiters (`State.Pending.wakes`): the `wait` messages of the HTTP requests
-/// waiting on it.
-pub fn wakesOf(a: Allocator, rec: Value) ![]const []const u8 {
-    const ws = rec.getArray("wakes") orelse return &.{};
-    const out = try a.alloc([]const u8, ws.len);
-    for (ws, out) |w, *o| o.* = if (w == .cid) w.cid else return error.BadState;
-    return out;
-}
-
-/// The message an HTTP request waiting on a submission sends the instance itself (box `<app>`) and
-/// awaits (0.9.1): `{fn: "wait", args: {txid (hex)}}`. Its answer wakes the request, which reads
-/// the state again.
-pub fn waitBody(a: Allocator, txid: [32]u8) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "fn", .value = .{ .text = "wait" } },
-        .{ .key = "args", .value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "txid", .value = try hexText(a, txid) }}) } },
-    }) };
-}
-
-/// The answer to a `wait` message `w`: `{fn: "wait", request: w, replyTo: w, result: {txid}}`, to the
-/// instance itself in box `<app>` (routed by its `replyTo` to the request awaiting it).
-pub fn wakeBody(a: Allocator, w: []const u8, txid: [32]u8) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "fn", .value = .{ .text = "wait" } },
-        .{ .key = "request", .value = .{ .cid = w } },
-        .{ .key = "replyTo", .value = .{ .cid = w } },
-        .{ .key = "result", .value = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "txid", .value = try hexText(a, txid) }}) } },
-    }) };
-}
-
-/// The pause of this subject ends (resumed whole, routed to nothing, judged before): each waiter
-/// answered. → how many.
-fn wakeWaiters(cx: Ctx, txid: [32]u8) !usize {
-    const rec = (try cx.st.pendingRecord(txid)) orelse return 0;
-    const ws = try wakesOf(cx.a, rec);
-    for (ws) |w| _ = try cx.wire.send(cx.a, calls.appOf(cx.in), try wakeBody(cx.a, w, txid));
-    return ws.len;
-}
-
-/// A `wait` message `w` about `txid` (0.9.1), from an HTTP request of the instance: while the
-/// submission is paused, `w` joins its waiters (answered when the pause ends); otherwise it is
-/// answered at once (the request reads the state again). 0.28.0: nothing is in flight — a
-/// submission handed to the chain app was decided in that step.
-pub fn waitOn(cx: Ctx, txid: [32]u8, w: []const u8) !enum { waiting, answered } {
-    if (try cx.st.isPaused(txid)) {
-        const rec = (try cx.st.pendingRecord(txid)).?;
-        var p = try pendingOf(cx.st, rec);
-        p.waiting = try hexList(cx.a, rec.get("waiting"));
-        p.event = rec.getCid("event");
-        const prior = try wakesOf(cx.a, rec);
-        for (prior) |x| if (eql(u8, x, w)) return .waiting;
-        p.wakes = try std.mem.concat(cx.a, []const u8, &.{ prior, &.{w} });
-        try cx.st.putPending(txid, p);
-        return .waiting;
+    if (judged.items.len == 0) {
+        if (unsure) {
+            out.heard = "undecided";
+            return out;
+        }
+        try st.putPending(txid, .{ .submission = txid, .event = rec.getCid("event") });
+        try emitVerdict(cx, txid, .rejected, null);
+        out.heard = "rejected";
+        return out;
     }
-    _ = try cx.wire.send(cx.a, calls.appOf(cx.in), try wakeBody(cx.a, w, txid));
-    return .answered;
+    const ev = try event(a, txid, beef, &.{.{ .txid = txid, .judged = judged.items, .subject = true }}, null);
+    try st.putPending(txid, .{ .submission = txid, .event = try st.store.putValue(a, ev), .undecided = unsure });
+    try admitHeard(cx, ev, &out, true);
+    return out;
 }
 
 /// The chain app's fact `chain/tx/<txid>` as the subscription's step acts on it (skein-chain
@@ -912,152 +765,14 @@ pub fn factOf(a: Allocator, st: *State, txid: [32]u8, fact: Value) !Answer {
     return .other;
 }
 
-// ---------------------------------------------------------------- answers to the submitter (shruggr/skein#112)
-
-/// Whom a submission's answers go to: its `source`'s sender (a message's; an HTTP request's
-/// session identity), in its box, about its request (the message, or the request record).
-pub const Submitter = struct { to: []const u8, box: []const u8, request: []const u8 };
-
-pub fn submitterOf(source: ?Value) ?Submitter {
-    const src = source orelse return null;
-    return .{
-        .to = src.getBytes("sender") orelse return null,
-        .box = src.getText("box") orelse return null,
-        .request = src.getCid("request") orelse return null,
-    };
-}
-
-/// An answer `{fn: "submit", request, replyTo, result}` (skein docs/APPS.md §4) to the submitter,
-/// if the submission has one; the wire sends it when a message can reach it.
-fn answerTo(cx: Ctx, source: ?Value, result: Value) !void {
-    const sub = submitterOf(source) orelse return;
-    const f = cx.wire.answerFn orelse return;
-    try f(cx.wire.ctx, cx.a, sub.to, sub.box, try submitAnswer(cx.a, sub.request, .{ .result = result }));
-}
-
-/// The body of an answer to a submission: `{fn: "submit", request, replyTo, result | error}`.
-pub fn submitAnswer(a: Allocator, request: []const u8, r: union(enum) { result: Value, err: Value }) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "fn", .value = .{ .text = "submit" } },
-        .{ .key = "request", .value = .{ .cid = request } },
-        .{ .key = "replyTo", .value = .{ .cid = request } },
-        switch (r) {
-            .result => |v| .{ .key = "result", .value = v },
-            .err => |v| .{ .key = "error", .value = v },
-        },
-    }) };
-}
-
-fn steakEntry(a: Allocator, outs: []const u32, retain: []const u32, removed: []const u32) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "outputsToAdmit", .value = .{ .array = try uints(a, outs) } },
-        .{ .key = "coinsToRetain", .value = .{ .array = try uints(a, retain) } },
-        .{ .key = "coinsRemoved", .value = .{ .array = try uints(a, removed) } },
-    }) };
-}
-
-/// **admitted**: `{txid, state: "admitted", status: "pending" | "proven", steak: {<topic>:
-/// {outputsToAdmit, coinsToRetain, coinsRemoved}}}`.
-fn admittedResult(a: Allocator, txid: [32]u8, status: []const u8, steak: []const cbor.Entry) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "txid", .value = try hexText(a, txid) },
-        .{ .key = "state", .value = .{ .text = "admitted" } },
-        .{ .key = "status", .value = .{ .text = status } },
-        .{ .key = "steak", .value = .{ .map = try a.dupe(cbor.Entry, steak) } },
-    }) };
-}
-
-fn answerAdmitted(cx: Ctx, source: ?Value, adm: Admission, status: []const u8) !void {
-    if (submitterOf(source) == null) return;
-    var steak: std.ArrayList(cbor.Entry) = .empty;
-    for (adm.topics, adm.applied) |t, ap| try steak.append(cx.a, .{ .key = t, .value = try steakEntry(cx.a, ap.outputs_to_admit, ap.coins_to_retain, ap.coins_removed) });
-    try answerTo(cx, source, try admittedResult(cx.a, adm.txid, status, steak.items));
-}
-
-/// A resubmission of a transaction every requested topic judged before: admitted, its STEAK from
-/// the `applied` records (empty for a topic that took nothing), and its proof if it is proven.
-fn answerJudged(cx: Ctx, source: ?Value, txid: [32]u8, topics: []const []const u8) !void {
-    if (submitterOf(source) == null) return;
-    try answerTo(cx, source, try judgedResult(cx, txid, topics));
-    if ((try cx.st.ch.status(txid)) == .proven) try answerProof(cx, source, txid, null);
-}
-
-/// **admitted**, read from the state: the STEAK per topic from its `applied` record (empty for a
-/// topic that took nothing), `status` proven or pending.
-fn judgedResult(cx: Ctx, txid: [32]u8, topics: []const []const u8) !Value {
-    const a = cx.a;
-    var steak: std.ArrayList(cbor.Entry) = .empty;
-    for (topics) |t| {
-        const rec = (try cx.st.appliedRecord(t, txid)) orelse {
-            try steak.append(a, .{ .key = t, .value = try steakEntry(a, &.{}, &.{}, &.{}) });
-            continue;
-        };
-        try steak.append(a, .{ .key = t, .value = try steakEntry(a, try uintList(a, rec.get("outputsToAdmit")), try uintList(a, rec.get("coinsToRetain")), try uintList(a, rec.get("coinsRemoved"))) });
-    }
-    const proven = (try cx.st.ch.status(txid)) == .proven;
-    return admittedResult(a, txid, if (proven) "proven" else "pending", steak.items);
-}
-
-/// **proven**: `{txid, state: "proven", block: <the header's CID>, height}` — the chain app's
-/// answer's (`result`), else the chain state's proof. A reorg's proof is another, a different block.
-fn answerProof(cx: Ctx, source: ?Value, txid: [32]u8, result: ?Value) !void {
-    if (submitterOf(source) == null) return;
-    const a = cx.a;
-    var block: ?[]const u8 = null;
-    var height: ?u64 = null;
-    if (result) |r| {
-        block = r.getCid("block");
-        height = r.getUint("height");
-    }
-    if (block == null) if (try cx.st.ch.proofRecord(txid)) |pr| {
-        block = pr.block;
-        if (c.store.bitcoinHash(pr.block)) |h| if (try cx.st.ch.chain().heightOf(h)) |ht| {
-            height = ht;
-        };
-    };
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "txid", .value = try hexText(a, txid) },
-        .{ .key = "state", .value = .{ .text = "proven" } },
-    });
-    if (block) |b| try es.append(a, .{ .key = "block", .value = .{ .cid = b } });
-    if (height) |h| try es.append(a, .{ .key = "height", .value = .{ .uint = h } });
-    try answerTo(cx, source, .{ .map = es.items });
-}
-
-/// **rejected**: `{txid?, state: "rejected", reason}` (no txid: a BEEF that did not decode).
-fn answerRejected(cx: Ctx, source: ?Value, txid: ?[32]u8, reason: []const u8) !void {
-    if (submitterOf(source) == null) return;
-    try answerTo(cx, source, try rejectedResult(cx.a, txid, reason));
-}
-
-fn rejectedResult(a: Allocator, txid: ?[32]u8, reason: []const u8) !Value {
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    if (txid) |t| try es.append(a, .{ .key = "txid", .value = try hexText(a, t) });
-    try es.appendSlice(a, &.{
-        .{ .key = "state", .value = .{ .text = "rejected" } },
-        .{ .key = "reason", .value = .{ .text = reason } },
-    });
-    return .{ .map = es.items };
-}
-
-/// No topic took the subject (only transactions before it, or it is only wanted): the submitter
-/// hears `rejected`, at once; the items go on.
-const not_admitted = "NotAdmitted: no topic admitted an output or consumed a previous coin";
-
-pub fn subjectTaken(ev: Value) bool {
-    const js = ev.getArray("topics") orelse return false;
-    return js.len > 0;
-}
-
 /// One transaction admitted in a step: its topics and each one's judgement as recorded.
 pub const Admission = struct { txid: [32]u8, topics: []const []const u8, applied: []const state.Applied };
 
-/// What a step of a submission's thread came to.
+/// What a step came to.
 pub const Stepped = struct {
-    /// The transaction the answer was about (the subject's, when none of the submission's is).
+    /// The transaction the step was about (the subject's, when none of the submission's is).
     txid: [32]u8,
-    /// The answer acted on (its state), for the result record.
+    /// What it acted on, for the result record.
     heard: []const u8 = "",
     /// Whether this step admitted a transaction (recorded its judgements, called the hooks).
     admitted: bool = false,
@@ -1070,15 +785,9 @@ pub const Stepped = struct {
     records: []const []const u8 = &.{},
     /// The judgements a rejection removed.
     unapplied: []const state.Unapplied = &.{},
-    published: usize = 0,
+    /// The re-judge steps launched (SPEC 7).
+    launched: usize = 0,
 };
-
-fn pendingOf(st: *State, rec: Value) !State.Pending {
-    return .{
-        .submission = if (rec.getText("submission")) |h| c.header.fromHex(h) catch return error.BadState else null,
-        .wakes = try wakesOf(st.arena, rec),
-    };
-}
 
 /// Whether this item's own judgements are recorded (0.25.0): one of its topics has applied it.
 /// An item no topic took (judged by none) is never applied.
@@ -1102,112 +811,78 @@ fn chainNow(st: *State, txid: [32]u8) !ChainNow {
     };
 }
 
-/// The step of an item's subscription (fn `chainTx`, 0.28.0) on the chain app's fact
+/// The step of a transaction's subscription (fn `chainTx`, 0.28.0) on the chain app's fact
 /// `chain/tx/<txid>` about it — `ev` the submission it came in (its `pending` record's `event`).
-/// Nothing is decided and deleted (0.25.0); the step reads the state and acts. The item admitted
-/// already (one of its topics applied it): mined places it where the chain state has it (`mined`,
-/// the anchors) and the submitter (the subject's) is answered the proof — once per place; seen
-/// (reorged) places it back in the topic's tail; rejected unwinds it (the facts `reverted`) and the
-/// submitter is answered `rejected`. Not admitted: rejected is the fact `rejected`, the submitter
-/// answered `rejected`. Then, oldest first, every item the chain state holds and does not reject
-/// and that is not admitted is admitted (`admitHeard`: a proof overrides a rejection; a revived
-/// item), up to the first it does not: an item is never admitted before the ones before it in the
-/// BEEF are, so its previous coins are those it was judged with. Each admission or rejection is a
-/// fact (`<app>/topic/tx/<txid>`, and its outputs' `<app>/topic/output/<outpoint>`): the threads
-/// resting on it (a paused child) wake.
-///
-/// The submitter (shruggr/skein#112) hears about the subject: admitted (at intake, `pending`; or
-/// `proven` admitted at its proof, then the proof), each later proof (a reorg's another), or
-/// rejected (a rejection, a failed ingest, a later rejection).
+/// The item admitted already (one of its topics applied it): mined places it (`mined`, the
+/// anchors); seen (reorged) places it back in the topic's tail; rejected unwinds it (the facts
+/// `reverted`). Not admitted: rejected is the fact `rejected`. Then, oldest first, every item the
+/// chain state holds and does not reject and that is not admitted is admitted (`admitHeard`: a
+/// proof overrides a rejection; a revived item), up to the first it does not.
 pub fn heard(cx: Ctx, ev: Value, txid: [32]u8, ans: Answer) !Stepped {
     const a = cx.a;
     const st = cx.st;
     const subject = try txidOf(ev);
-    const source = ev.get("source");
     var out = Stepped{ .txid = subject, .heard = @tagName(ans) };
     const its = try itemsOf(a, ev);
     var unapplied: std.ArrayList(state.Unapplied) = .empty;
-    var proof_result: ?Value = null;
     for (its) |it| {
         if (!eql(u8, &it.txid, &txid)) continue;
         out.txid = it.txid;
-        const answering = it.subject and subjectTaken(ev) and submitterOf(source) != null;
         if (try itemApplied(st, it)) {
             // Admitted already: what the chain app says later.
             switch (ans) {
-                .mined => |p| if (try st.settleMined(try calls.servedTopics(a, cx.in), it.txid)) {
-                    if (answering) try answerProof(cx, source, it.txid, p.result);
-                },
+                .mined => _ = try st.settleMined(try calls.servedTopics(a, cx.in), it.txid),
                 // Unmined again (a reorg: `seen`, reason "reorged"): back in the tail where it was mined.
                 .seen => _ = try st.settleMined(try calls.servedTopics(a, cx.in), it.txid),
                 .rejected => |why| {
                     var o = Stepped{ .txid = it.txid };
                     try unwind(cx, it.txid, &o);
+                    _ = why;
                     try unapplied.appendSlice(a, o.unapplied);
-                    if (answering and o.unapplied.len > 0) try answerRejected(cx, source, it.txid, why);
                 },
                 .pending, .failed, .other => {},
             }
         } else switch (ans) {
-            .mined => |p| if (it.subject) {
-                proof_result = p.result;
-            },
-            .rejected, .failed => |why| {
-                // Not admitted: the verdict `rejected`; nothing deleted (a later proof admits it).
-                try emitVerdict(cx, it.txid, .rejected);
-                if (it.subject and subjectTaken(ev)) try answerRejected(cx, source, it.txid, why);
-            },
-            .pending, .seen, .other => {},
+            // Not admitted: the verdict `rejected`; nothing deleted (a later proof admits it).
+            .rejected, .failed => try emitVerdict(cx, it.txid, .rejected, null),
+            .mined, .pending, .seen, .other => {},
         }
         break;
     }
     out.unapplied = unapplied.items;
-    try admitHeard(cx, ev, proof_result, &out, false);
+    try admitHeard(cx, ev, &out, false);
     return out;
 }
 
-/// Admit, oldest first, every item the chain state holds and does not reject (0.28.0: unproven or
-/// proven) and its own topics have not applied yet, up to the first it does not (0.25.0: the state
-/// read, not an answer noted). `intake`: the step that handed the items to the chain app — an item
-/// no topic took gets its verdict (`rejected`) there, once; on a later step it is passed over. One
-/// admitted before and unwound by a rejection, then proven (or revived), is admitted again. The facts
-/// of each admission; the subject's submitter answered.
-fn admitHeard(cx: Ctx, ev: Value, proof_result: ?Value, out: *Stepped, at_intake: bool) !void {
+/// Admit, oldest first, every item the chain state holds and does not reject and its own topics
+/// have not applied yet, up to the first it does not (0.25.0: the state read). `at_intake`: the
+/// step that judged the items — an item whose admission applied nothing gets its verdict (`rejected`)
+/// there, once; on a later step it is passed over. One admitted before and unwound by a rejection,
+/// then proven (or revived), is admitted again. The facts of each admission; each admission's held
+/// undecided spenders launched (SPEC 7).
+fn admitHeard(cx: Ctx, ev: Value, out: *Stepped, at_intake: bool) !void {
     const a = cx.a;
     const st = cx.st;
-    const source = ev.get("source");
     const its = try itemsOf(a, ev);
     var admissions: std.ArrayList(Admission) = .empty;
     var records: std.ArrayList([]const u8) = .empty;
     var beef_cid: ?[]const u8 = null;
     for (its) |it| {
         if (try itemApplied(st, it)) continue;
-        // An item no topic took has nothing to admit after its intake (its verdict given there).
-        if (it.topics.len == 0 and !at_intake) continue;
         const now = try chainNow(st, it.txid);
         if (now == .absent or now == .rejected) break;
         if (beef_cid == null) beef_cid = try beefCid(cx, ev);
         const adm = try admitItem(cx, ev, it, beef_cid.?, &records);
-        const proven = now == .mined;
-        // The submitter's answers: the subject's, when a topic took it.
-        const answering = it.subject and subjectTaken(ev) and submitterOf(source) != null;
-        // 0.20.5: an admission that applied nothing in any topic (no topic took it, or its previous
-        // coins moved since the route and no topic takes it now) is answered `rejected`, as the
-        // route answers a transaction no topic takes; its verdict the fact `rejected` — once, at its
-        // intake.
+        // 0.20.5: an admission that applied nothing in any topic (its previous coins moved since the
+        // judgement and no topic takes it now): its verdict the fact `rejected` — once, at intake.
         if (appliedNothing(adm)) {
-            if (at_intake) {
-                try emitVerdict(cx, it.txid, .rejected);
-                if (answering) try answerRejected(cx, source, it.txid, not_admitted);
-            }
+            if (at_intake) try emitVerdict(cx, it.txid, .rejected, null);
             continue;
         }
         try admissions.append(a, adm);
-        if (cx.out) |o| out.published += try gossip.admitted(a, o, st, cx.in, it.txid, adm.topics, adm.applied);
-        if (answering) {
-            try answerAdmitted(cx, source, adm, if (proven) "proven" else "pending");
-            if (proven) try answerProof(cx, source, it.txid, if (it.subject) proof_result else null);
-        }
+        // A pending marker of it as undecided is cleared: it is decided (SPEC 7).
+        if (try st.pendingRecord(it.txid)) |p| if (p.getBool("undecided") orelse false) try st.putPending(it.txid, .{ .submission = it.txid, .event = p.getCid("event") });
+        out.launched += try launchSpenders(cx, it.txid);
     }
     if (admissions.items.len > 0) {
         const last = admissions.items[admissions.items.len - 1];
@@ -1227,146 +902,17 @@ fn appliedNothing(adm: Admission) bool {
     return true;
 }
 
-/// What routing a submission came to (a parent's verdict woke it, a submission by message).
-pub const Resumed = union(enum) {
-    /// Not paused (any more), or a copy of a subject paused here: nothing to do.
-    none,
-    /// Missing parents, or parents not settled here: paused (again), in this thread.
-    paused: Begun,
-    /// Whole: begun in this step (0.28.0: every path — the intake is the step that routed it).
-    begun: Begun,
-    /// Routed to nothing (refused, taken by no topic, judged before): a pause dropped; why. The
-    /// submitter was answered.
-    dropped: []const u8,
-    /// The step's wake at the end of a thread it launched (`resolved` in its input): nothing routed
-    /// again, nothing answered.
-    woke,
-};
-
-/// Whether a step is its thread's wake at the end of a thread it launched (docs/VM.md "Waiting on
-/// a thread": `resolved: [{thread, state, result, error}]`), not a new message.
-pub fn woke(in: Value) bool {
-    const r = in.get("resolved") orelse return false;
-    return r == .array and r.array.len > 0;
-}
-
-/// The route's outcome, acted on in the step that routed it (a parent's verdict, a submission by
-/// message, POST /submit's handler, the in-VM `intake`): begin (0.28.0: in this step, every path —
-/// no thread is launched for it), pause, or answer. Every outcome but a pause or a begin drops a
-/// pause of the subject; refused or taken by nothing, its verdict is the fact `rejected` (D6,
-/// 0.25.0: always, whoever listens).
-pub fn settle(cx: Ctx, r: Routed, txid_: ?[32]u8, topics: []const []const u8, source: ?Value) anyerror!Resumed {
-    switch (r) {
-        .paused => |p| return .{ .paused = try begin(cx, p.event) },
-        .admit => |x| {
-            if (!subjectTaken(x.event)) try answerRejected(cx, source, x.txid, x.event.getText("reason") orelse not_admitted);
-            // A pause of the subject ends in `begin` (its waiters answered there).
-            return .{ .begun = try begin(cx, x.event) };
-        },
-        .pending => return .none,
-        .refused => |why| {
-            if (txid_) |t| try unpauseIf(cx, t, true);
-            try answerRejected(cx, source, txid_, why);
-            return .{ .dropped = why };
-        },
-        .nothing => |why| {
-            if (txid_) |t| try unpauseIf(cx, t, true);
-            try answerRejected(cx, source, txid_, why);
-            return .{ .dropped = why };
-        },
-        .unchanged => |t| {
-            try unpauseIf(cx, t, false);
-            try answerJudged(cx, source, t, topics);
-            return .{ .dropped = "judged before" };
-        },
-    }
-}
-
-/// A pause of this subject dropped (taken by nothing, refused, judged before): its waiters answered.
-/// Refused or taken by nothing (`rejected`): its verdict the fact `rejected` (0.25.0, D6: always,
-/// paused or not) — the submissions paused on it here wake and are routed again.
-fn unpauseIf(cx: Ctx, txid: [32]u8, rejected: bool) !void {
-    if (try cx.st.isPaused(txid)) {
-        _ = try wakeWaiters(cx, txid);
-        try unpause(cx.st, txid);
-    }
-    if (rejected) try emitVerdict(cx, txid, .rejected);
-}
-
-/// The paused submission of this subject routed again by its own thread (0.25.0), as the route
-/// does, with its BEEF, the topics requested, its off-chain values and source: begun whole in this
-/// thread, paused again (it rests again on what it still lacks), or dropped.
-pub fn resumed(cx: Ctx, txid: [32]u8) !Resumed {
-    if (woke(cx.in)) return .woke;
-    const a = cx.a;
-    const rec = (try cx.st.pendingRecord(txid)) orelse return .none;
-    if (rec.get("waiting") == null) return .none;
-    const ev = try cx.st.store.getValue(a, rec.getCid("event") orelse return error.BadState);
-    const beef = Input.of(ev.get("beef")) orelse return error.BadEvent;
-    const topics = try textList(a, ev.get("requested"));
-    const r = try routeOf(a, cx.caller, cx.st, cx.in, beef, topics, ev.getBytes("offChainValues"), ev.get("source"), true);
-    return settle(cx, r, txid, topics, ev.get("source"));
-}
-
-/// A thread resting on a parent's verdict woken by it (`<app>/topic/tx/<parent>`, 0.24.0; 0.25.0,
-/// David 2026-11-09: one thread per submission — no scan of the pending records): the submission
-/// this thread works on (`ev`, its current submit event), when it is paused and waits on the parent,
-/// is routed again (`resumed`) — begun whole in this thread, paused again, or dropped. Otherwise
-/// (not paused any more, or not waiting on it) nothing.
-pub fn wokeOn(cx: Ctx, ev: Value, parent: [32]u8) !Resumed {
-    const txid = try txidOf(ev);
-    const rec = (try cx.st.pendingRecord(txid)) orelse return .none;
-    const ws = rec.getArray("waiting") orelse return .none;
-    const hex = c.header.toHex(parent);
-    for (ws) |w| if (w == .text and eql(u8, w.text, &hex)) return resumed(cx, txid);
-    return .none;
-}
-
-/// A submission by message (shruggr/skein#112): `{fn: "submit", args: {beef, topics,
-/// offChainValues?}}` in a box a row routes to the engine — or the paused POST /submit's event,
-/// which carries the same message. `source` is `{transport, box, sender?, request}`: whom the
-/// answers go to. Routed as any submission: whole, begun in this step (0.28.0: admitted here);
-/// lacking parents, paused in this thread (the submitter hears nothing of it); else answered at
-/// once (rejected; or, judged before, admitted).
-/// A `bad-args` error answer for a body that is not that shape. The step's wake at the end of the
-/// thread it launched answers nothing (`woke`): the submitter is answered once per state change.
-pub fn received(cx: Ctx, args: Value, source: Value) !Resumed {
-    if (woke(cx.in)) return .woke;
-    const a = cx.a;
-    const beef = Input.of(args.get("beef")) orelse return badArgs(cx, source, "submit: want {beef: bytes, topics: [string], offChainValues?: bytes}");
-    const tv = args.get("topics") orelse return badArgs(cx, source, "submit: want {beef, topics: [string]}");
-    if (tv != .array) return badArgs(cx, source, "submit: topics is a list of strings");
-    const requested = textList(a, tv) catch return badArgs(cx, source, "submit: topics is a list of strings");
-    const topics = try servedOf(a, cx.in, requested);
-    const r = try route(a, cx.caller, cx.st, cx.in, beef, topics, args.getBytes("offChainValues"), source);
-    const txid: ?[32]u8 = switch (r) {
-        .unchanged, .pending => |t| t,
-        .paused => |p| p.txid,
-        .admit => |x| x.txid,
-        .refused, .nothing => null,
-    };
-    if (topics.len == 0) {
-        try answerRejected(cx, source, txid, "no topic requested is served here");
-        return .{ .dropped = "no topic requested is served here" };
-    }
-    return settle(cx, r, txid, topics, source);
-}
-
 /// The in-VM entry (0.28.0, David 2026-11-11): a program of the instance (skein-amm's
-/// amm-validator) hands a transaction to its overlay in its own step — `fn "intake"`, `args` the
-/// message form's `{beef, topics, offChainValues?}` and the `app` whose overlay it is (routes.zig
-/// `intakeCall`) — and the same intake runs as for every other
-/// submission (`route`, `settle`, `begin`: the chain app's ingest and its broadcast, the admission,
-/// the subscriptions), in the caller's step. The call RETURNS with the verdict, read from the state:
-///   `{txid, state: "admitted", status: "pending" | "proven", steak}` — a requested topic applied it
-///     (now, or before);
-///   `{txid?, state: "rejected", reason}` — refused (`InputSpent: …`, a bad BEEF), taken by no
-///     topic, rejected by the chain app at intake, or its ingest failed (the callee's error);
-///   `{txid, state: "undecided", waiting}` — it lacks parents (or one is paused here): a pause rests
-///     a thread on its parents' verdicts, and the caller's thread is its caller's, so nothing is
-///     recorded and nothing is handed to the chain app.
-/// No submitter (`source` none): nobody is answered by message. `done`: what the step admitted (the
-/// records to keep), null when nothing was begun.
+/// amm-validator) hands a transaction to its overlay in its own step — `fn "intake"`, `args`
+/// `{beef, topics, offChainValues?}` and the `app` whose overlay it is (routes.zig `intakeCall`).
+/// skein next (SPEC 7 [P]): judged first against the state as it stands; one a topic could not
+/// rule on is refused before anything is recorded (`{txid, state: "undecided", waiting}`: nothing
+/// handed to the chain app, nothing broadcast — a swap is a public-kind arrival). Otherwise the
+/// intake (`take`): the chain app records it (bytes: verified in full there, once), then it is
+/// judged and admitted. The call RETURNS with the verdict, read from the state:
+///   `{txid, state: "admitted", status: "pending" | "proven", steak}`
+///   `{txid?, state: "rejected", reason}`
+/// `done`: what the step admitted (the records to keep), null when nothing was taken in.
 pub fn intake(cx: Ctx, args: Value) !struct { result: Value, done: ?Stepped } {
     const a = cx.a;
     const bad = "intake: want {beef: <envelope> | bytes, topics: [string], offChainValues?: bytes}";
@@ -1376,25 +922,37 @@ pub fn intake(cx: Ctx, args: Value) !struct { result: Value, done: ?Stepped } {
     const requested = textList(a, tv) catch return .{ .result = try rejectedResult(a, null, bad), .done = null };
     const topics = try servedOf(a, cx.in, requested);
     if (topics.len == 0) return .{ .result = try rejectedResult(a, null, "no topic requested is served here"), .done = null };
-    const r = try route(a, cx.caller, cx.st, cx.in, beef, topics, args.getBytes("offChainValues"), null);
-    switch (r) {
-        .paused => |p| return .{ .result = try undecidedResult(a, p.txid, p.waiting), .done = null },
-        .pending => |t| return .{ .result = try undecidedResult(a, t, &.{}), .done = null },
-        else => {},
+    const off = args.getBytes("offChainValues");
+    const d = decodeInput(a, cx.st, beef) catch |e| return .{ .result = try rejectedResult(a, null, @errorName(e)), .done = null };
+    const w = try judge(a, cx.caller, cx.st, cx.in, d, topics, off);
+    if (w.isUndecided(d.subject) and !w.taken(d.subject)) {
+        const sub = try state.subjectOf(a, cx.st.store, d.subject);
+        return .{ .result = try undecidedResult(a, d.subject, try unheldOf(a, cx.st, d, sub.tx, w.undecided)), .done = null };
     }
-    const txid: ?[32]u8 = switch (r) {
-        .unchanged => |t| t,
-        .admit => |x| x.txid,
-        else => null,
-    };
-    const outcome = try settle(cx, r, txid, topics, null);
-    const done: ?Stepped = if (outcome == .begun) outcome.begun.stepped else null;
-    return .{ .result = switch (r) {
-        .refused, .nothing => |why| try rejectedResult(a, null, why),
-        .unchanged => |t| try judgedResult(cx, t, topics),
-        .admit => |x| try verdictNow(cx, x.txid, topics, if (outcome == .begun) outcome.begun.failed else null, x.event.getText("reason")),
-        .paused, .pending => unreachable,
-    }, .done = done };
+    const t = try take(cx, beef, topics, off);
+    return .{ .result = switch (t.outcome) {
+        .admitted => try judgedResult(cx, t.txid, topics),
+        else => try rejectedResult(a, if (eql(u8, &t.txid, &(.{0} ** 32))) null else t.txid, t.reason orelse not_admitted),
+    }, .done = t.stepped };
+}
+
+fn textList(a: Allocator, v: ?Value) ![]const []const u8 {
+    const xs = (v orelse return &.{}).array;
+    const out = try a.alloc([]const u8, xs.len);
+    for (xs, out) |x, *o| o.* = if (x == .text) x.text else return error.BadEvent;
+    return out;
+}
+
+/// **undecided**: `{txid, state: "undecided", waiting: [txid hex]}` — an in-VM caller's submission a
+/// topic could not rule on, refused before recording; `waiting` the sources it could not read.
+fn undecidedResult(a: Allocator, txid: [32]u8, waiting: []const [32]u8) !Value {
+    const ws = try a.alloc(Value, waiting.len);
+    for (waiting, ws) |x, *o| o.* = try hexText(a, x);
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "txid", .value = try hexText(a, txid) },
+        .{ .key = "state", .value = .{ .text = "undecided" } },
+        .{ .key = "waiting", .value = .{ .array = ws } },
+    }) };
 }
 
 /// A begun subject's verdict as the state has it now (0.28.0, for an in-VM caller): admitted by a
@@ -1410,42 +968,50 @@ pub fn verdictNow(cx: Ctx, txid: [32]u8, topics: []const []const u8, failed: ?[]
     return rejectedResult(cx.a, txid, why orelse not_admitted);
 }
 
-/// **undecided**: `{txid, state: "undecided", waiting: [txid hex]}` (0.28.0: an in-VM caller's
-/// submission that would pause; nothing recorded).
-fn undecidedResult(a: Allocator, txid: [32]u8, waiting: []const [32]u8) !Value {
-    const ws = try a.alloc(Value, waiting.len);
-    for (waiting, ws) |w, *o| o.* = try hexText(a, w);
+fn steakEntry(a: Allocator, outs: []const u32, retain: []const u32, removed: []const u32) !Value {
     return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "txid", .value = try hexText(a, txid) },
-        .{ .key = "state", .value = .{ .text = "undecided" } },
-        .{ .key = "waiting", .value = .{ .array = ws } },
+        .{ .key = "outputsToAdmit", .value = .{ .array = try uints(a, outs) } },
+        .{ .key = "coinsToRetain", .value = .{ .array = try uints(a, retain) } },
+        .{ .key = "coinsRemoved", .value = .{ .array = try uints(a, removed) } },
     }) };
 }
 
-/// The submission event POST /submit admits into box `<app>/submit` (0.7.3: the route launches
-/// nothing; the box since 0.7.6, one box per function class, shruggr/skein#128):
-/// `{kind: "submission", body: {fn: "submit", args: {beef, topics, offChainValues?}}, request:
-/// <the request record>, transport: "http", sender?: <the session's identity>}`. Its step is the
-/// message step's (`received`): `body` the message, `source` `{transport, box: <the box it was
-/// admitted in>, sender?, request}`.
-pub fn submissionOf(a: Allocator, ev: Value, box: []const u8) !struct { body: Value, source: Value } {
-    const body = ev.get("body") orelse return error.BadEvent;
-    var src: std.ArrayList(cbor.Entry) = .empty;
-    try src.appendSlice(a, &.{
-        .{ .key = "transport", .value = .{ .text = ev.getText("transport") orelse "http" } },
-        .{ .key = "box", .value = .{ .text = box } },
-    });
-    if (ev.getBytes("sender")) |sender| try src.append(a, .{ .key = "sender", .value = .{ .bytes = sender } });
-    try src.append(a, .{ .key = "request", .value = .{ .cid = ev.getCid("request") orelse return error.BadEvent } });
-    return .{ .body = body, .source = .{ .map = src.items } };
+/// **admitted**: `{txid, state: "admitted", status: "pending" | "proven", steak: {<topic>:
+/// {outputsToAdmit, coinsToRetain, coinsRemoved}}}`.
+fn admittedResult(a: Allocator, txid: [32]u8, status: []const u8, steak: []const cbor.Entry) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "txid", .value = try hexText(a, txid) },
+        .{ .key = "state", .value = .{ .text = "admitted" } },
+        .{ .key = "status", .value = .{ .text = status } },
+        .{ .key = "steak", .value = .{ .map = try a.dupe(cbor.Entry, steak) } },
+    }) };
 }
 
-fn badArgs(cx: Ctx, source: Value, why: []const u8) !Resumed {
-    if (submitterOf(source)) |sub| if (cx.wire.answerFn) |f| try f(cx.wire.ctx, cx.a, sub.to, sub.box, try submitAnswer(cx.a, sub.request, .{ .err = .{ .map = try cx.a.dupe(cbor.Entry, &.{
-        .{ .key = "code", .value = .{ .text = "bad-args" } },
-        .{ .key = "message", .value = .{ .text = why } },
-    }) } }));
-    return .{ .dropped = why };
+/// **admitted**, read from the state: the STEAK per topic from its `applied` record (empty for a
+/// topic that took nothing), `status` proven or pending.
+fn judgedResult(cx: Ctx, txid: [32]u8, topics: []const []const u8) !Value {
+    const a = cx.a;
+    var steak: std.ArrayList(cbor.Entry) = .empty;
+    for (topics) |t| {
+        const rec = (try cx.st.appliedRecord(t, txid)) orelse {
+            try steak.append(a, .{ .key = t, .value = try steakEntry(a, &.{}, &.{}, &.{}) });
+            continue;
+        };
+        try steak.append(a, .{ .key = t, .value = try steakEntry(a, try uintList(a, rec.get("outputsToAdmit")), try uintList(a, rec.get("coinsToRetain")), try uintList(a, rec.get("coinsRemoved"))) });
+    }
+    const proven = (try cx.st.ch.status(txid)) == .proven;
+    return admittedResult(a, txid, if (proven) "proven" else "pending", steak.items);
+}
+
+/// **rejected**: `{txid?, state: "rejected", reason}` (no txid: a BEEF that did not decode).
+fn rejectedResult(a: Allocator, txid: ?[32]u8, reason: []const u8) !Value {
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    if (txid) |t| try es.append(a, .{ .key = "txid", .value = try hexText(a, t) });
+    try es.appendSlice(a, &.{
+        .{ .key = "state", .value = .{ .text = "rejected" } },
+        .{ .key = "reason", .value = .{ .text = reason } },
+    });
+    return .{ .map = es.items };
 }
 
 /// The requested topics this overlay serves, in request order, once each.
@@ -1494,7 +1060,7 @@ fn admitItem(cx: Ctx, ev: Value, it: EventItem, beef: []const u8, records: *std.
             .{ .outputs_to_admit = try uintList(a, j.get("outputsToAdmit")), .coins_to_retain = try uintList(a, j.get("coinsToRetain")), .ancillary_txids = try hexList(a, j.get("ancillaryTxids")) }
         else blk: {
             const prog = (try calls.configuredProgram(cx.in, served, t.*)) orelse continue;
-            break :blk identify(a, cx.caller, prog, t.*, sub, previous, if (it.subject) ev.getBytes("offChainValues") else null, try unheldOf(a, st, null, sub.tx)) catch continue;
+            break :blk identify(a, cx.caller, prog, t.*, sub, previous, if (it.subject) ev.getBytes("offChainValues") else null, try unheldOf(a, st, null, sub.tx, &.{})) catch continue;
         };
         ap.* = st.apply(sub, t.*, previous, ins, beef) catch |e| switch (e) {
             error.BadInstructions, error.UnknownAncillary => continue,
@@ -1506,7 +1072,7 @@ fn admitItem(cx: Ctx, ev: Value, it: EventItem, beef: []const u8, records: *std.
     }
     // 0.24.0: the admission's facts (the transaction, its outputs, the coins it consumed).
     for (applied) |ap| if (ap.records.len > 0) {
-        try emitAdmitted(cx, sub, prevs, applied);
+        try emitAdmitted(cx, sub, topics, prevs, applied);
         break;
     };
     return .{ .txid = it.txid, .topics = topics, .applied = applied };

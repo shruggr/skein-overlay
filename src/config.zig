@@ -19,7 +19,7 @@
 //!
 //!   config.overlay.topics    {<topic>: <role>}                                   (was defaults.overlayTopics)
 //!   config.overlay.lookups   {<service>: <role> | {program: <role>, topics?}}    (was defaults.overlayLookups)
-//!   config.overlay.gossip    {<topic>: bool}                                     (was defaults.overlayGossip)
+//!   (skein next: no config.overlay.gossip — whether to gossip is the host's)
 //!   config.overlay.market    {window: <ms>}   optional: the market's liveness window (defaults.overlayMarket; `rolesOf`)
 //!   config.overlay.validator {every: <ms>}    optional: the validator's beat (defaults.overlayValidator)
 //!
@@ -88,7 +88,7 @@ pub const Heads = struct {
 };
 
 /// The genesis default each `config.overlay` key replaces.
-const keys = [_][2][]const u8{ .{ "topics", "overlayTopics" }, .{ "lookups", "overlayLookups" }, .{ "gossip", "overlayGossip" } };
+const keys = [_][2][]const u8{ .{ "topics", "overlayTopics" }, .{ "lookups", "overlayLookups" } };
 /// The roles' keys (shruggr/skein#120, 2026-10-06 evening), each optional: set only when the
 /// app's config names it.
 const role_keys = [_][2][]const u8{ .{ "market", "overlayMarket" }, .{ "validator", "overlayValidator" } };
@@ -187,20 +187,25 @@ pub fn resolve(a: Allocator, s: Store, heads: Heads, in: Value, arg: ?Value) !Va
 /// The engine's role in an app's `programs` (skein src/host/manifest.ts: an overlay app's engine is the role `overlay`).
 pub const engine_role = "overlay";
 
-/// A call whose route names no program (a read route: its filters answer, shruggr/skein#143) but
-/// its `app`: that app's record, name and engine (its role `overlay`); null for a step, a call
-/// whose route names its program, or no app record. A root route (no `app`: root's own, e.g. the
-/// read route `/lookup` at the origin's root, skein-overlay 0.11.0) names its app by its filter
-/// instead: the first of `match.filters` that is an app's (`<app>.<filter>`, not `kernel.…`)
-/// whose app record lists that filter.
+/// A call of the engine that names no program of its own — a read row's handler, a row's check
+/// (skein next: the call's `arg.row`, the row it matched: its `handler` / the check is the app's,
+/// `<app>.<fn>`), or the in-VM intake's `{match: {app}}` — the app record that name gives, its name
+/// and its engine (its role `overlay`); null for a step, or no app record.
 pub fn matchedApp(a: Allocator, heads: Heads, s: Store, in: Value, arg: ?Value) !?struct { app: Value, name: []const u8, engine: ?[]const u8 } {
     if (in.getCid("thread") != null) return null;
-    const m = (arg orelse return null).get("match") orelse return null;
-    if (m.getCid("program") != null) return null;
-    const name = m.getText("app") orelse (try filterApp(a, heads, s, m)) orelse return null;
+    const x = arg orelse return null;
+    const name = if (x.get("match")) |m| (m.getText("app") orelse return null) else if (x.get("row")) |r| rowApp(r) orelse return null else return null;
     const app = (try appNamed(a, heads, s, name)) orelse return null;
     const engine = if (app.get("programs")) |ps| ps.getCid(engine_role) else null;
     return .{ .app = app, .name = name, .engine = engine };
+}
+
+/// The app a row's handler names (`<app>.<fn>` or `<app>.<role>.<fn>`): the text before its first dot.
+fn rowApp(row: Value) ?[]const u8 {
+    const h = row.getText("handler") orelse return null;
+    const dot = std.mem.indexOfScalar(u8, h, '.') orelse return null;
+    if (dot == 0) return null;
+    return h[0..dot];
 }
 
 /// The app record at `<name>/app`, or null.
@@ -208,22 +213,6 @@ fn appNamed(a: Allocator, heads: Heads, s: Store, name: []const u8) !?Value {
     const root = (try heads.head(a, try std.fmt.allocPrint(a, "{s}/app", .{name}))) orelse return null;
     const app = try s.getValue(a, root);
     return if (eql(u8, app.getText("kind") orelse "", "app")) app else null;
-}
-
-/// A root route's app (no `app` on the route): the app of the first filter `<app>.<filter>` in
-/// `match.filters` whose app record lists `<filter>` under `filters`. Null: none.
-pub fn filterApp(a: Allocator, heads: Heads, s: Store, m: Value) !?[]const u8 {
-    const fs = m.getArray("filters") orelse return null;
-    for (fs) |f| {
-        if (f != .text or std.mem.startsWith(u8, f.text, "kernel.")) continue;
-        const dot = std.mem.lastIndexOfScalar(u8, f.text, '.') orelse continue;
-        if (dot == 0 or dot + 1 == f.text.len) continue;
-        const app = (try appNamed(a, heads, s, f.text[0..dot])) orelse continue;
-        const listed = app.get("filters") orelse continue;
-        if (listed.get(f.text[dot + 1 ..]) == null) continue;
-        return f.text[0..dot];
-    }
-    return null;
 }
 
 /// `in` with the registered topics (the head `<app>/topics`, topics.zig) added to

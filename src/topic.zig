@@ -8,7 +8,8 @@
 //!
 //! where previousCoins are the inputs spending outputs live in the topic
 //! (BRC-22 step 4), and `unheld` (0.19.0) the input sources the instance does
-//! not have — neither in the submitted BEEF nor held by the chain app — which
+//! not have — neither in the submitted BEEF nor held by the chain app, or (skein
+//! next) held but undecided here, or undecided earlier in the same walk — which
 //! `Call.transaction` / `sourceOutput` / `lacking` treat as unreadable whatever
 //! the store holds (a replay's store holds what came later). No BEEF crosses into the topic: it reads the transaction
 //! and its inputs' source outputs as records, through `get` (in the submit's
@@ -24,9 +25,10 @@
 //! the submitted BEEF, not held) FAILS, as any refusal fails (an error: the program exits 1, its
 //! last stderr line the caller's error), with the error `MissingParents` naming every source it
 //! lacks: the line `topic: MissingParents: <txid hex>[,<txid hex>…]`. `identify` returns
-//! `missingParents(call.lacking())` (or its own list). It is no verdict: the engine pauses the
-//! submission, wants those transactions, and judges it again as each arrives; nothing is recorded
-//! as rejected. Admitted and rejected stay the only verdicts. `needsOf` reads the list back out of
+//! `missingParents(call.lacking())` (or its own list). It is no verdict: skein next, the engine
+//! marks the transaction undecided (the chain app has recorded it) and judges it again in a step of
+//! its own when a transaction it spends from is admitted; nothing is recorded as rejected. Admitted
+//! and rejected stay the only verdicts. (The contract itself is unchanged.) `needsOf` reads the list back out of
 //! the caller's error text.
 //! `ancillaryTxids` (skein-overlay#4; go-overlay-services' AdmittanceInstructions.AncillaryTxids)
 //! names transactions the topic read and relied on that it does not admit — for a 1Sat ordinal
@@ -90,7 +92,8 @@ pub const Call = struct {
     previous_coins: []const u32,
     off_chain_values: ?[]const u8 = null,
     /// The input sources the engine knows the instance does not have (0.19.0, the topic-call's
-    /// `unheld`): neither in the submitted BEEF nor held by the chain app. Never read, though a
+    /// `unheld`): neither in the submitted BEEF nor held by the chain app, or (skein next) held but
+    /// undecided here. Never read, though a
     /// block of one may be in the store (reads are global by CID, and a replay's store holds what
     /// came later): what the topic reads must be what the instance has, the same in a replay.
     unheld: []const [32]u8 = &.{},
