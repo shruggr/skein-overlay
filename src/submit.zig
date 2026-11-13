@@ -172,7 +172,6 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state
     var why: std.ArrayList(u8) = .empty;
     for (d.txs) |dt| {
         const is_subject = eql(u8, &dt.txid, &d.subject);
-        defer if (is_subject) {} else {};
         if (try st.isUndecided(dt.txid)) {
             // Undecided here already: a repeated delivery changes nothing; unheld to its spenders.
             try undecided.append(a, dt.txid);
