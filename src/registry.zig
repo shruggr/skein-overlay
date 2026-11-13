@@ -16,7 +16,8 @@
 //!               kernel call (no `step`: it writes nothing) is answered `bad-args`, nothing kept.
 //!
 //! Either way the same: the set under `<app>/topics` (`<app>/lookups`), the subscribe / liveness /
-//! beacon events (or their ends) emitted on the step; the effects through `Fx`
+//! beacon events (or their ends) emitted on the step, and (CF2) the rebeat subscription
+//! `on("<app>/terms", "<role>.rebeat")` made by the register step; the effects through `Fx`
 //! (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
 const std = @import("std");
 const c = @import("chain");
@@ -36,7 +37,7 @@ const eql = std.mem.eql;
 pub const Loaded = struct { st: state.State, head: ?[]const u8 };
 
 /// What a registration reads and writes: the store and heads, the calls of topic and lookup
-/// programs, the head moves, events, kept records, the overlay's state.
+/// programs, the head moves, events, kept records, the overlay's state, a subscription.
 pub const Fx = struct {
     ctx: *anyopaque,
     store: Store,
@@ -46,6 +47,9 @@ pub const Fx = struct {
     emitFn: *const fn (ctx: *anyopaque, a: Allocator, ev: Value) anyerror![]const u8,
     keepFn: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!void,
     loadFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value) anyerror!Loaded,
+    /// The calling app's `fn` subscribed to the facts named `name` (the kernel's `on(name, fn)`; it
+    /// keeps one per (name, fn)).
+    onFn: *const fn (ctx: *anyopaque, name: []const u8, func: []const u8) anyerror!void,
 
     pub fn advance(self: Fx, name: []const u8, cid: []const u8) !void {
         return self.advanceFn(self.ctx, name, cid);
@@ -58,6 +62,9 @@ pub const Fx = struct {
     }
     pub fn load(self: Fx, a: Allocator, in: Value) !Loaded {
         return self.loadFn(self.ctx, a, in);
+    }
+    pub fn on(self: Fx, name: []const u8, func: []const u8) !void {
+        return self.onFn(self.ctx, name, func);
     }
 };
 
@@ -177,6 +184,9 @@ pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, 
                 try fields.append(a, .{ .key = "topics", .value = .{ .cid = rc } });
             }
             for (d.events) |ev| _ = try fx.emit(a, ev);
+            // CF2 (plan C13): the register step subscribes the engine's rebeat to the app's own
+            // terms fact (whoever writes `<app>/terms` raises it; the kernel keeps one per (name, fn)).
+            if (eql(u8, func, "register")) try fx.on(try termsFactName(a, calls.appOf(step)), try std.fmt.allocPrint(a, "{s}.{s}", .{ try config.selfRole(a, s, step, null), rebeat_fn }));
             try fields.appendSlice(a, &.{
                 .{ .key = "topic", .value = d.answer.get("topic").? },
                 .{ .key = "active", .value = d.answer.get("active").? },
@@ -230,6 +240,16 @@ pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8,
             return .{ .result = d.answer, .fields = fields.items };
         },
     }
+}
+
+/// The engine's function the terms fact steps (engine.zig `rebeatStep`).
+pub const rebeat_fn = "rebeat";
+
+/// The app's terms fact (CF2): `<app>/terms` — raised by the app's program that writes the head
+/// `<app>/terms` (the AMM's validator); it steps the engine's `rebeat`.
+pub fn termsFactName(a: Allocator, app: []const u8) ![]const u8 {
+    // (the fact's fields are not read: `rebeat` reads the head `<app>/terms` again)
+    return std.fmt.allocPrint(a, "{s}/terms", .{app});
 }
 
 // ---------------------------------------------------------------- by call (0.18.0)

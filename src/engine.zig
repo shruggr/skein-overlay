@@ -13,17 +13,18 @@
 //!   request /<app>/register,  handlers `register`, `deregister`, `registerLookup`, `deregisterLookup`
 //!   …                         (role root): body dag-cbor {topic, program} / {topic} / {service,
 //!                             program, topics?} / {service} (registry.zig; CF1: no BEEF, no seed);
-//!                             answered {fn, result} | {fn, error}
+//!                             a register subscribes `rebeat` to `<app>/terms` (CF2); answered
+//!                             {fn, result} | {fn, error}
 //!   fn `chainTx`              the step of the app's subscription to a transaction's `chain/tx/<txid>`,
 //!                             made at its intake (args {event, box: <the name>, fn}): the chain state
 //!                             read (submit.zig `heard`)
 //!   fn `rejudge`              a launched step `{fn: "rejudge", txid}` (submit.zig `rejudge`): one
 //!                             transaction recorded as undecided judged again, when a transaction it
 //!                             spends from was admitted
-//!   fn `rebeat`               a fact's subscription step: every registered topic's liveness and beacon
-//!                             re-declared (0.16.0; skein next: no message from the instance itself —
-//!                             whoever writes `<app>/terms` raises the fact; who subscribes it: build-C
-//!                             blocker)
+//!   fn `rebeat`               the step of the subscription a register makes on the app's fact
+//!                             `<app>/terms` (CF2): every registered topic's liveness and beacon
+//!                             re-declared (0.16.0; the head `<app>/terms` read again; nothing in the
+//!                             overlay raises the fact — the app's program that writes the head does)
 //!
 //!   configured topics and    (0.17.0, configured.zig) every step first declares the topics and
 //!   lookups                  lookup services `config.overlay` names (not registered) — liveness and
@@ -204,8 +205,8 @@ fn run(a: Allocator) anyerror!void {
     if (eql(u8, func, submit.chain_tx_fn) and args.getCid("event") != null) return chainTxStep(a, step, args);
     // skein next (SPEC 7): a launched re-judge of one undecided transaction.
     if (eql(u8, func, submit.rejudge_fn)) return rejudgeStep(a, step, args);
-    // 0.16.0: a rebeat, a fact's subscription step (skein next: no message from the instance itself).
-    if (eql(u8, func, "rebeat") and args.getCid("event") != null) return rebeatStep(a, step);
+    // 0.16.0: a rebeat — CF2: the step of the subscription a register made on `<app>/terms`.
+    if (eql(u8, func, registry.rebeat_fn) and args.getCid("event") != null) return rebeatStep(a, step);
     // The request rows' handlers (SPEC 7).
     if (eql(u8, func, "submit") or eql(u8, func, "syncIntake")) return intakeStep(a, step, args, func);
     if (registry.isRegistration(func)) return registrationStep(a, step, args, func);

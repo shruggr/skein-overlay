@@ -2969,6 +2969,8 @@ const FakeFx = struct {
     hm: *HeadMap,
     events: std.ArrayList(Value) = .empty,
     kept: std.ArrayList([]const u8) = .empty,
+    /// The subscriptions made (`on(name, fn)`), one per (name, fn) as the kernel keeps them.
+    subs: std.ArrayList([2][]const u8) = .empty,
 
     fn advance(ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
@@ -2993,8 +2995,19 @@ const FakeFx = struct {
         st.now = self.inst.now;
         return .{ .st = st, .head = h };
     }
+    fn on(ctx: *anyopaque, name: []const u8, func: []const u8) anyerror!void {
+        const self: *FakeFx = @ptrCast(@alignCast(ctx));
+        for (self.subs.items) |x| if (std.mem.eql(u8, x[0], name) and std.mem.eql(u8, x[1], func)) return;
+        try self.subs.append(self.inst.a, .{ try self.inst.a.dupe(u8, name), try self.inst.a.dupe(u8, func) });
+    }
+    /// The functions a fact under `name` steps (the kernel's dispatch of a fact to its subscriptions).
+    fn stepped(self: *FakeFx, name: []const u8) []const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for (self.subs.items) |x| if (std.mem.eql(u8, x[0], name)) out.append(self.inst.a, x[1]) catch unreachable;
+        return out.items;
+    }
     fn fx(self: *FakeFx) registry.Fx {
-        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load };
+        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load, .onFn = on };
     }
     /// The events emitted since `from`, by name.
     fn names(self: *FakeFx, a: Allocator, from: usize) ![]const []const u8 {
@@ -3974,4 +3987,41 @@ test "skein next (CF1): register takes no BEEF — {topic, program} under role r
     try std.testing.expect(ok.get("result").?.get("active").?.boolean);
     try std.testing.expect(hm.m.get("overlay/topics") != null);
     try std.testing.expectEqual(calls0, inst.wire_.ingested.items.len);
+}
+
+test "skein next (CF2): a register subscribes the engine's rebeat to the app's own fact <app>/terms (once per (name, fn)); an emitted <app>/terms fact steps the rebeat handler once; nothing in the overlay emits it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const s = ms.store();
+    var hm = HeadMap{};
+    const app = try callApp(a, s, &hm, &inst);
+    var f = FakeFx{ .inst = &inst, .hm = &hm };
+    for ([_][]const u8{ "tm_a", "tm_b", "tm_a" }) |t| {
+        const r = try byCall(a, &f, "register", try mapOf(a, &.{
+            .{ .key = "topic", .value = .{ .text = t } },
+            .{ .key = "program", .value = .{ .text = "topic-demo" } },
+        }), app.thread);
+        try std.testing.expect(r.get("error") == null);
+    }
+    // Three registers, one subscription (the kernel keeps one per (name, fn)).
+    try std.testing.expectEqual(@as(usize, 1), f.subs.items.len);
+    try std.testing.expectEqualStrings("overlay/terms", f.subs.items[0][0]);
+    try std.testing.expectEqualStrings("overlay.rebeat", f.subs.items[0][1]);
+    // An emitted `overlay/terms` fact steps exactly one function: the engine's `rebeat` (engine.zig
+    // dispatches args.fn == registry.rebeat_fn with an event to `rebeatStep`).
+    const steps = f.stepped("overlay/terms");
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{registry.rebeat_fn}), steps[0]);
+    // The overlay emits no `<app>/terms` fact itself.
+    for (f.events.items) |e| try std.testing.expect(!std.mem.eql(u8, e.getText("event") orelse "", "overlay/terms"));
+    // A deregister and the lookup registrations make none.
+    _ = try byCall(a, &f, "registerLookup", try mapOf(a, &.{
+        .{ .key = "service", .value = .{ .text = "ls_x" } },
+        .{ .key = "program", .value = .{ .text = "lookup-demo" } },
+    }), app.thread);
+    try std.testing.expectEqual(@as(usize, 1), f.subs.items.len);
 }
