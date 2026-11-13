@@ -2210,24 +2210,35 @@ test "the manifest (skein next, SPEC 3 and 7): the two content-proven request ro
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
+    // CF3: every function this app's rows name is `<app>.<program>.<fn>` (the app has three
+    // programs: the kernel resolves `<app>.<fn>` only for a one-program app, on.zig handlerOf).
+    {
+        const j0 = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
+        for (j0.object.get("routes").?.array.items) |r| {
+            try std.testing.expect(std.mem.startsWith(u8, r.object.get("handler").?.string, "overlay.overlay."));
+            if (r.object.get("checks")) |cs| for (cs.array.items) |ch| {
+                if (std.mem.startsWith(u8, ch.string, "overlay.")) try std.testing.expect(std.mem.startsWith(u8, ch.string, "overlay.overlay."));
+            };
+        }
+    }
     // The two BEEF rows: role anyone, content-proven, the body just the BEEF.
     const sub = (try manifestRow(a, "/overlay/submit")).?;
     try std.testing.expectEqualStrings("request", sub.get("kind").?.string);
     try std.testing.expectEqualStrings("anyone", sub.get("role").?.string);
-    try expectStrings(sub.get("checks").?, &.{ "chain.beef", "overlay.admits" });
+    try expectStrings(sub.get("checks").?, &.{ "chain.beef", "overlay.overlay.admits" });
     try std.testing.expectEqualStrings("chain.unspent", sub.get("recheck").?.string);
-    try std.testing.expectEqualStrings("overlay.submit", sub.get("handler").?.string);
+    try std.testing.expectEqualStrings("overlay.overlay.submit", sub.get("handler").?.string);
     const syn = (try manifestRow(a, "/overlay/sync")).?;
     try std.testing.expectEqualStrings("anyone", syn.get("role").?.string);
     try expectStrings(syn.get("checks").?, &.{"chain.beef"});
     try std.testing.expectEqualStrings("chain.unspent", syn.get("recheck").?.string);
-    try std.testing.expectEqualStrings("overlay.syncIntake", syn.get("handler").?.string);
+    try std.testing.expectEqualStrings("overlay.overlay.syncIntake", syn.get("handler").?.string);
     // The commands: role root, no checks (CF1: register takes no BEEF).
     for ([_][]const u8{ "register", "deregister", "registerLookup", "deregisterLookup" }) |f| {
         const r = (try manifestRow(a, try std.fmt.allocPrint(a, "/overlay/{s}", .{f}))).?;
         try std.testing.expectEqualStrings("request", r.get("kind").?.string);
         try std.testing.expectEqualStrings("root", r.get("role").?.string);
-        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{f}), r.get("handler").?.string);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.overlay.{s}", .{f}), r.get("handler").?.string);
     }
     try std.testing.expect((try manifestRow(a, "/overlay/register")).?.get("checks") == null);
     // The reads: role anyone, no checks, the engine's function the handler.
@@ -2247,7 +2258,7 @@ test "the manifest (skein next, SPEC 3 and 7): the two content-proven request ro
         try std.testing.expectEqualStrings("read", r.get("kind").?.string);
         try std.testing.expectEqualStrings("anyone", r.get("role").?.string);
         try std.testing.expect(r.get("checks") == null and r.get("recheck") == null);
-        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{w[1]}), r.get("handler").?.string);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.overlay.{s}", .{w[1]}), r.get("handler").?.string);
     }
     // No config.overlay.gossip, no filters map.
     const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
@@ -2774,7 +2785,7 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
     {
         const r = (try manifestRow(a, "/overlay/syncFrame")).?;
         try std.testing.expectEqualStrings("read", r.get("kind").?.string);
-        try std.testing.expectEqualStrings("overlay.sync", r.get("handler").?.string);
+        try std.testing.expectEqualStrings("overlay.overlay.sync", r.get("handler").?.string);
         for ([_][]const u8{ "/overlay/anchors", "/overlay/admitted", "/overlay/holds" }) |p| try std.testing.expect((try manifestRow(a, p)) != null);
     }
 
