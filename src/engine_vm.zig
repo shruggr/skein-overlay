@@ -127,29 +127,9 @@ fn loadImpl(_: *anyopaque, a: Allocator, in: Value) anyerror!registry.Loaded {
     const l = try load(a, in);
     return .{ .st = l.st, .head = l.head };
 }
-/// A register's seed taken in in this step (registry.zig `seeding`): the intake over the overlay's
-/// state, judged by `topic` alone; the state saved, the records kept, the beats re-declared.
-fn seedImpl(_: *anyopaque, a: Allocator, in: Value, topic: []const u8, seed: Value) anyerror!Value {
-    const beef = submit.Input.of(seed) orelse return error.BadSeed;
-    var loaded = try load(a, in);
-    loaded.st.now = @intCast(in.getUint("at") orelse (if (in.get("step")) |sv| sv.getUint("at") else null) orelse 0);
-    const cx = submit.Ctx{ .a = a, .caller = caller(), .wire = try wire(in), .st = &loaded.st, .in = in };
-    const t = try submit.take(cx, beef, &.{topic}, null);
-    for (t.stepped.records) |r| try vm.keep(r);
-    _ = try @import("engine.zig").emitBeats(a, in, &loaded.st);
-    const new_state = try loaded.st.save();
-    if (loaded.head == null or !std.mem.eql(u8, loaded.head.?, new_state)) try vm.advance(try stateHead(a, in), new_state);
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(t.txid)) } },
-        .{ .key = "outcome", .value = .{ .text = @tagName(t.outcome) } },
-    });
-    if (t.reason) |r| try es.append(a, .{ .key = "reason", .value = .{ .text = r } });
-    return .{ .map = es.items };
-}
 
 /// A registration's effects (registry.zig), over the `skein` imports: the step's (or, by call, the
 /// calling step's) head moves, events and kept records.
 pub fn effects() registry.Fx {
-    return .{ .ctx = &dummy, .store = vm.store(), .heads = heads(), .caller = caller(), .advanceFn = advanceImpl, .emitFn = emitImpl, .keepFn = keepImpl, .loadFn = loadImpl, .seedFn = seedImpl };
+    return .{ .ctx = &dummy, .store = vm.store(), .heads = heads(), .caller = caller(), .advanceFn = advanceImpl, .emitFn = emitImpl, .keepFn = keepImpl, .loadFn = loadImpl };
 }

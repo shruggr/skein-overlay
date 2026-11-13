@@ -11,10 +11,9 @@
 //!                             chain.unspent): what the host fetched from a peer, the same intake, and
 //!                             it may be left undecided; answered {txid, verdict}
 //!   request /<app>/register,  handlers `register`, `deregister`, `registerLookup`, `deregisterLookup`
-//!   …                         (role root): body dag-cbor {topic, program, seed?} / {topic} / {service,
-//!                             program, topics?} / {service} (registry.zig); a register's seed comes
-//!                             as chain.beef's envelope and is taken in in the step; answered {fn,
-//!                             result} | {fn, error}
+//!   …                         (role root): body dag-cbor {topic, program} / {topic} / {service,
+//!                             program, topics?} / {service} (registry.zig; CF1: no BEEF, no seed);
+//!                             answered {fn, result} | {fn, error}
 //!   fn `chainTx`              the step of the app's subscription to a transaction's `chain/tx/<txid>`,
 //!                             made at its intake (args {event, box: <the name>, fn}): the chain state
 //!                             read (submit.zig `heard`)
@@ -42,7 +41,7 @@
 //!
 //!   {kind: "overlay-result", op: "submit" | "syncIntake" | "heard" | "rejudge" | "intake", txid,
 //!    outcome?, heard?, admitted?, steak?, admissions?, unapplied?, launched?, beats?, refs, state}
-//!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed, topics?, seed?}
+//!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed, topics?}
 //!   {kind: "overlay-result", op: "registerLookup" | "deregisterLookup", service, active, changed,
 //!    lookups?}
 //!   {kind: "overlay-result", op, error}                         refused
@@ -241,8 +240,8 @@ fn rejudgeStep(a: Allocator, step: Value, args: Value) !void {
     return steppedTail(a, step, &loaded, "rejudge", done, &fields);
 }
 
-/// A registration's request (role root): body dag-cbor `{topic, program, seed?}` (register: handed
-/// back decoded by chain.beef, the seed its envelope), `{topic}`, `{service, program, topics?}`,
+/// A registration's request (role root): body dag-cbor `{topic, program}`, `{topic}`, `{service,
+/// program, topics?}`,
 /// `{service}` (registry.zig). Answered `{fn, result}` (200) or `{fn, error: {code: "bad-args",
 /// message}}` (400). A refusal writes and emits nothing.
 fn registrationStep(a: Allocator, step: Value, args: Value, func: []const u8) !void {

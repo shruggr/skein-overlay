@@ -10,7 +10,7 @@
 //! - **The check** (`admits`, the public row's `overlay.admits`, read only): the BEEF decoded, its
 //!   transactions judged oldest first by the served topics (`judge`) against the state as
 //!   committed: a topic admits the subject NOW, else refused — undecided too — and nothing persists.
-//! - **The intake** (`take`, the step of `/overlay/submit`, `/overlay/sync`, a register's `seed`,
+//! - **The intake** (`take`, the step of `/overlay/submit`, `/overlay/sync`,
 //!   the in-VM `intake`): the chain app records the BEEF FIRST (an in-VM call of its `ingest`: its
 //!   transactions, its proofs, the broadcast of each unproven one), then the overlay judges, the
 //!   chain state read again. Each transaction the walk reaches gets its context (`pending`: the

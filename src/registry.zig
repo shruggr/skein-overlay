@@ -2,8 +2,8 @@
 //! registration does, taken two ways —
 //!
 //!   a request   skein next (SPEC 7 [P]): a request row each (`/<app>/register`, …), `role: "root"`,
-//!               the body dag-cbor `{topic, program, seed?}` (register's row checks `chain.beef`: the
-//!               seed comes as the envelope it wrote); answered by the handler's own answer.
+//!               the body dag-cbor `{topic, program}` (CF1: no BEEF, no seed); answered by the
+//!               handler's own answer.
 //!   a call      (0.18.0, skein-overlay#10) fn "register" | "deregister" | "registerLookup" |
 //!               "deregisterLookup", `arg` what the message's `args` is, from a program of the
 //!               instance in a step (an in-VM call, skein docs/VM.md "Calls"; routes.zig `call`):
@@ -16,8 +16,7 @@
 //!               kernel call (no `step`: it writes nothing) is answered `bad-args`, nothing kept.
 //!
 //! Either way the same: the set under `<app>/topics` (`<app>/lookups`), the subscribe / liveness /
-//! beacon events (or their ends) emitted on the step, `seed` taken in in this step (skein next: the
-//! intake, submit.zig `take`, judged by the registered topic); the effects through `Fx`
+//! beacon events (or their ends) emitted on the step; the effects through `Fx`
 //! (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
 const std = @import("std");
 const c = @import("chain");
@@ -37,7 +36,7 @@ const eql = std.mem.eql;
 pub const Loaded = struct { st: state.State, head: ?[]const u8 };
 
 /// What a registration reads and writes: the store and heads, the calls of topic and lookup
-/// programs, the head moves, events, kept records, the overlay's state, a seed's intake.
+/// programs, the head moves, events, kept records, the overlay's state.
 pub const Fx = struct {
     ctx: *anyopaque,
     store: Store,
@@ -47,9 +46,6 @@ pub const Fx = struct {
     emitFn: *const fn (ctx: *anyopaque, a: Allocator, ev: Value) anyerror![]const u8,
     keepFn: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!void,
     loadFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value) anyerror!Loaded,
-    /// A register's seed taken in in this step (submit.zig `take`, judged by `topic` only; `in` the
-    /// step's input with the registered set as written) → `{txid, outcome, reason?}`.
-    seedFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value, topic: []const u8, seed: Value) anyerror!Value,
 
     pub fn advance(self: Fx, name: []const u8, cid: []const u8) !void {
         return self.advanceFn(self.ctx, name, cid);
@@ -62,9 +58,6 @@ pub const Fx = struct {
     }
     pub fn load(self: Fx, a: Allocator, in: Value) !Loaded {
         return self.loadFn(self.ctx, a, in);
-    }
-    pub fn seed(self: Fx, a: Allocator, in: Value, t: []const u8, sd: Value) !Value {
-        return self.seedFn(self.ctx, a, in, t, sd);
     }
 };
 
@@ -152,9 +145,9 @@ pub const Done = struct {
 
 // ---------------------------------------------------------------- the registrations
 
-/// `register {topic, program, seed?}` / `deregister {topic}` (`func`), `fargs` its arguments; `gate`
+/// `register {topic, program}` / `deregister {topic}` (`func`), `fargs` its arguments; `gate`
 /// a refusal decided before (the message form's box). The set written under `<app>/topics` and the
-/// events emitted when it changes; with `seed`, the deploy's BEEF submitted (`seeding`).
+/// events emitted when it changes.
 pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, gate: ?[]const u8) !Done {
     const s = fx.store;
     const head = try topics.headName(a, calls.appOf(step));
@@ -184,7 +177,6 @@ pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, 
                 try fields.append(a, .{ .key = "topics", .value = .{ .cid = rc } });
             }
             for (d.events) |ev| _ = try fx.emit(a, ev);
-            if (d.seed) |sd| try seeding(a, fx, step, d.list orelse list, d.answer.getText("topic").?, sd, &fields);
             try fields.appendSlice(a, &.{
                 .{ .key = "topic", .value = d.answer.get("topic").? },
                 .{ .key = "active", .value = d.answer.get("active").? },
@@ -238,14 +230,6 @@ pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8,
             return .{ .result = d.answer, .fields = fields.items };
         },
     }
-}
-
-/// A register's `seed` (0.25.0, David 2026-11-09; skein next, SPEC 7 [P]): the deploy's BEEF taken
-/// in in this step — the chain app records it, the registered topic judges it (the registered set as
-/// written, `list`). The result record names what came of it (`seed`).
-fn seeding(a: Allocator, fx: Fx, step: Value, list: []const topics.Entry, t: []const u8, sd: Value, fields: *std.ArrayList(cbor.Entry)) !void {
-    const got = try fx.seed(a, try config.withTopics(a, step, list), t, sd);
-    try fields.append(a, .{ .key = "seed", .value = got });
 }
 
 // ---------------------------------------------------------------- by call (0.18.0)

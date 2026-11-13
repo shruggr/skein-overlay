@@ -2222,14 +2222,14 @@ test "the manifest (skein next, SPEC 3 and 7): the two content-proven request ro
     try expectStrings(syn.get("checks").?, &.{"chain.beef"});
     try std.testing.expectEqualStrings("chain.unspent", syn.get("recheck").?.string);
     try std.testing.expectEqualStrings("overlay.syncIntake", syn.get("handler").?.string);
-    // The commands: role root; register checks the seed with chain.beef.
+    // The commands: role root, no checks (CF1: register takes no BEEF).
     for ([_][]const u8{ "register", "deregister", "registerLookup", "deregisterLookup" }) |f| {
         const r = (try manifestRow(a, try std.fmt.allocPrint(a, "/overlay/{s}", .{f}))).?;
         try std.testing.expectEqualStrings("request", r.get("kind").?.string);
         try std.testing.expectEqualStrings("root", r.get("role").?.string);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{f}), r.get("handler").?.string);
     }
-    try expectStrings((try manifestRow(a, "/overlay/register")).?.get("checks").?, &.{"chain.beef"});
+    try std.testing.expect((try manifestRow(a, "/overlay/register")).?.get("checks") == null);
     // The reads: role anyone, no checks, the engine's function the handler.
     const want = [_][2][]const u8{
         .{ "/overlay/lookup", "lookup" },
@@ -2969,7 +2969,6 @@ const FakeFx = struct {
     hm: *HeadMap,
     events: std.ArrayList(Value) = .empty,
     kept: std.ArrayList([]const u8) = .empty,
-    seeds: usize = 0,
 
     fn advance(ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
@@ -2994,26 +2993,8 @@ const FakeFx = struct {
         st.now = self.inst.now;
         return .{ .st = st, .head = h };
     }
-    /// A register's seed taken in (skein next): the intake over the instance, judged by `topic`.
-    fn seed(ctx: *anyopaque, a: Allocator, in: Value, topic_name: []const u8, sd: Value) anyerror!Value {
-        const self: *FakeFx = @ptrCast(@alignCast(ctx));
-        const saved_in = self.inst.in;
-        const saved_topics = self.inst.topics;
-        defer {
-            self.inst.in = saved_in;
-            self.inst.topics = saved_topics;
-        }
-        self.inst.in = in;
-        self.inst.topics = try a.dupe([]const u8, &.{topic_name});
-        const t = try self.inst.takeWith(submit.Input.of(sd) orelse return error.BadSeed);
-        self.seeds += 1;
-        return .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &hdr.toHex(t.txid)) } },
-            .{ .key = "outcome", .value = .{ .text = @tagName(t.outcome) } },
-        }) };
-    }
     fn fx(self: *FakeFx) registry.Fx {
-        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load, .seedFn = seed };
+        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load };
     }
     /// The events emitted since `from`, by name.
     fn names(self: *FakeFx, a: Allocator, from: usize) ![]const []const u8 {
@@ -3958,7 +3939,7 @@ test "skein next: a chain of 300 undecided transactions, delivered newest first,
     for (txs) |t| try std.testing.expect(try inst.applied(t.txid));
 }
 
-test "skein next: a register's seed (the deploy's BEEF) taken in in the register's own step — the chain app records it, the registered topic judges and admits it; no message to the instance" {
+test "skein next (CF1): register takes no BEEF — {topic, program} under role root succeeds; a body carrying `seed` is refused as an unknown argument, nothing written" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -3969,22 +3950,28 @@ test "skein next: a register's seed (the deploy's BEEF) taken in in the register
     var hm = HeadMap{};
     const app = try callApp(a, s, &hm, &inst);
     var f = FakeFx{ .inst = &inst, .hm = &hm };
-    const k = try keys(0x44);
-    const fd = try fund(a, 0x45, 1, &k.p2pkh);
-    try inst.headers(&.{&fd.h1});
-    const mint = try spend(a, &fd.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    // The row: role root, no check (no BEEF to validate).
+    const row = (try manifestRow(a, "/overlay/register")).?;
+    try std.testing.expectEqualStrings("root", row.get("role").?.string);
+    try std.testing.expect(row.get("checks") == null);
+    // A seed: refused, nothing written, nothing emitted, nothing handed to the chain app.
     const calls0 = inst.wire_.ingested.items.len;
-    const reg = try byCall(a, &f, "register", try mapOf(a, &.{
+    const bad = try byCall(a, &f, "register", try mapOf(a, &.{
         .{ .key = "topic", .value = .{ .text = "tm_seeded" } },
         .{ .key = "program", .value = .{ .text = "topic-demo" } },
-        .{ .key = "seed", .value = .{ .bytes = try withFund(a, fd, mint) } },
+        .{ .key = "seed", .value = .{ .bytes = &.{ 1, 0, 0xbe, 0xef } } },
     }), app.thread);
-    try std.testing.expect(reg.get("error") == null);
-    try std.testing.expectEqual(@as(usize, 1), f.seeds);
-    try std.testing.expectEqual(calls0 + 1, inst.wire_.ingested.items.len); // recorded by the chain app
-    var st = try inst.load();
-    try std.testing.expect(try st.isApplied("tm_seeded", mint.txid));
-    // The result record names what came of the seed.
-    const rec = try s.getValue(a, f.kept.items[f.kept.items.len - 1]);
-    try std.testing.expectEqualStrings("admitted", rec.get("seed").?.getText("outcome").?);
+    try std.testing.expectEqualStrings("register: unknown argument seed: want {topic, program}", bad.get("error").?.getText("message").?);
+    try std.testing.expect(hm.m.get("overlay/topics") == null);
+    try std.testing.expectEqual(@as(usize, 0), f.events.items.len);
+    try std.testing.expectEqual(calls0, inst.wire_.ingested.items.len);
+    // Without one: registered.
+    const ok = try byCall(a, &f, "register", try mapOf(a, &.{
+        .{ .key = "topic", .value = .{ .text = "tm_seeded" } },
+        .{ .key = "program", .value = .{ .text = "topic-demo" } },
+    }), app.thread);
+    try std.testing.expect(ok.get("error") == null);
+    try std.testing.expect(ok.get("result").?.get("active").?.boolean);
+    try std.testing.expect(hm.m.get("overlay/topics") != null);
+    try std.testing.expectEqual(calls0, inst.wire_.ingested.items.len);
 }
