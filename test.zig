@@ -431,7 +431,7 @@ const Instance = struct {
         ch.* = try c.open(self.a, ovl.store(), self.chain_root, .regtest);
         var st = try state.State.load(self.a, ovl.store(), self.ov_root, ch);
         st.now = self.now;
-        const d = try submit.decodeInput(self.a, &st, .{ .bytes = bytes });
+        const d = try submit.decodeInput(self.a, &st, self.topics, .{ .bytes = bytes });
         return submit.judge(self.a, self.caller(), &st, self.in, d, self.topics, null);
     }
 
@@ -3438,6 +3438,21 @@ test "a proof after a rejection (0.25.0, case a, skein-sdk 0.18.0; 0.28.0): admi
     {
         var st = try inst.load();
         try std.testing.expect((try st.pendingRecord(t.txid)) != null and !(try st.isApplied("tm_demo", t.txid))); // its context kept
+        // Plan B10 [P]: unwound, it stays judged (declined), not walked again from a later BEEF.
+        try std.testing.expect(try st.isDeclined("tm_demo", t.txid));
+        try std.testing.expect(try st.judgedByAll(&.{"tm_demo"}, t.txid));
+    }
+    {
+        const u = try spend(a, &f.tx, 0, &.{.{ 1, &k.token }}, (try keys(0x43)).priv); // a subject only judged here (read only), never recorded
+        const later = try beef.serialize(a, .{ .version = beef.V2, .bumps = f.bumps, .entries = try a.dupe(beef.Entry, &.{
+            f.entry,
+            .{ .txid = t.txid, .format = .raw, .raw = t.raw, .tx = t.tx },
+            .{ .txid = u.txid, .format = .raw, .raw = u.raw, .tx = u.tx },
+        }) });
+        const n0 = inst.count("identify");
+        const w = try inst.judgeOf(later);
+        try std.testing.expectEqual(n0 + 1, inst.count("identify")); // the subject alone: F and t judged before
+        for (w.items) |it| try std.testing.expect(!std.mem.eql(u8, &it.txid, &t.txid));
     }
     // Mined at 2: the chain app's latest fact is `mined` (its proof over the rejection); the
     // subscription's step (the same event, from its record) admits it, placed at 2.
@@ -3453,6 +3468,54 @@ test "a proof after a rejection (0.25.0, case a, skein-sdk 0.18.0; 0.28.0): admi
     try std.testing.expectEqual(@as(usize, 1), at2.len);
 }
 
+
+test "plan B10: a declined ancestor is not judged again; M18 — a later BEEF carrying a transaction judged before leaves its pending context (its own submission) unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const k = try keys(0x42);
+    const f = try fund(a, 0x5a, 1, &k.p2pkh);
+    try inst.headers(&.{&f.h1});
+    // P: a plain spend, no token — the topic judges it and takes nothing (declined), as it does F.
+    const p = try spend(a, &f.tx, 0, &.{.{ 9_000, &k.p2pkh }}, k.priv);
+    const n_0 = inst.count("identify");
+    const tp = try inst.take(try withFund(a, f, p));
+    try std.testing.expectEqual(submit.Outcome.rejected, tp.outcome);
+    try std.testing.expectEqual(n_0 + 2, inst.count("identify"));
+    var st0 = try inst.load();
+    try std.testing.expect(try st0.isDeclined("tm_demo", p.txid));
+    try std.testing.expect(try st0.isDeclined("tm_demo", f.txid));
+    try std.testing.expect(!(try st0.isApplied("tm_demo", p.txid)));
+    const ev_p = (try st0.pendingRecord(p.txid)).?.getCid("event").?;
+    // C mints a token from P, its BEEF carrying F and P raw: only C is judged (the overlay's own
+    // record says P and F were; the chain app is not asked); P's context is its own submission still.
+    const cc = try spend(a, &p.tx, 0, &.{ .{ 1, &k.token }, .{ 8_000, &k.p2pkh } }, k.priv);
+    const wire = try beef.serialize(a, .{ .version = beef.V2, .bumps = f.bumps, .entries = try a.dupe(beef.Entry, &.{
+        f.entry,
+        .{ .txid = p.txid, .format = .raw, .raw = p.raw, .tx = p.tx },
+        .{ .txid = cc.txid, .format = .raw, .raw = cc.raw, .tx = cc.tx },
+    }) });
+    const n_1 = inst.count("identify");
+    const w = try inst.judgeOf(wire);
+    try std.testing.expectEqual(@as(usize, 1), w.items.len);
+    try std.testing.expectEqual(@as(usize, 0), w.declined.len);
+    try std.testing.expectEqual(n_1 + 1, inst.count("identify"));
+    const tc = try inst.take(wire);
+    try std.testing.expectEqual(submit.Outcome.admitted, tc.outcome);
+    var st1 = try inst.load();
+    try std.testing.expectEqualSlices(u8, ev_p, (try st1.pendingRecord(p.txid)).?.getCid("event").?);
+    try std.testing.expectEqualSlices(u8, tc.submission.?, (try st1.pendingRecord(cc.txid)).?.getCid("event").?);
+    // A third delivery of the same BEEF: the subject applied — nothing judged, nothing rewritten.
+    const n_2 = inst.count("identify");
+    _ = try inst.take(wire);
+    try std.testing.expectEqual(n_2, inst.count("identify"));
+    var st2 = try inst.load();
+    try std.testing.expectEqualSlices(u8, tc.submission.?, (try st2.pendingRecord(cc.txid)).?.getCid("event").?);
+    try std.testing.expectEqualSlices(u8, ev_p, (try st2.pendingRecord(p.txid)).?.getCid("event").?);
+}
 
 /// A token world under the strict rule (a transfer must spend a coin of the topic): F funding (mined
 /// at 1), t1 a mint from F admitted unmined, A spending t1's token admitted unmined.
@@ -3669,12 +3732,13 @@ fn brokenSpend(a: Allocator, t: Spent) !Spent {
     return .{ .tx = try bsvz.transaction.Transaction.parse(a, raw), .raw = raw, .txid = beef.txidOf(raw) };
 }
 
-const HeldRun = struct { admits: bool, items: usize, identify: usize, admitted: bool, records: usize, keeps: usize, subject_items: usize };
+const HeldRun = struct { admits: bool, items: usize, identify: usize, admitted: bool, records: usize, keeps: usize, subject_items: usize, again_identify: usize = 0, again_items: usize = 0 };
 
 /// The funding proven and held; N plain spends over it held unmined by the chain app alone (never
 /// judged here), each with a failing script (put straight into the chain state: never run again);
 /// a new subject minting a token from the last. Submitted with the held entries raw (`raw_held`) or
-/// txid-only, as bytes or by the door's envelope.
+/// txid-only, as bytes or by the door's envelope. Then (`again_*`) a second BEEF carrying the same
+/// entries the same way, the first subject and a new subject spending its change.
 fn heldRun(n: usize, raw_held: bool, envelope: bool) !HeldRun {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3721,10 +3785,25 @@ fn heldRun(n: usize, raw_held: bool, envelope: bool) !HeldRun {
     out.keeps = kc.keeps;
     var ch2 = try inst.chain();
     for (held.items) |hx| try std.testing.expectEqual(c.state.Status.unproven, try ch2.status(hx.txid));
+    // The second BEEF: what the overlay judged is passed over (its own record: applied or declined).
+    inst.chain_store = null;
+    const s2 = try spend(a, &s.tx, 1, &.{ .{ 1, &k.token }, .{ 400, &k.p2pkh } }, k.priv);
+    try es.append(a, .{ .txid = s2.txid, .format = .raw, .raw = s2.raw, .tx = s2.tx });
+    if (!raw_held) es.items[es.items.len - 2] = .{ .txid = s.txid, .format = .txid_only };
+    const wire2 = try beef.serialize(a, .{ .version = beef.V2, .atomic = s2.txid, .bumps = if (raw_held) f.bumps else &.{}, .entries = es.items });
+    const input2: submit.Input = if (envelope) .{ .envelope = try pointerOf(a, ms.store(), wire2) } else .{ .bytes = wire2 };
+    const id0 = inst.count("identify");
+    try std.testing.expect((try inst.admitsWith(input2)) == null);
+    const id1 = inst.count("identify");
+    try std.testing.expectEqual(@as(usize, 1), id1 - id0); // the new subject alone, at the check
+    const t2 = try inst.takeWith(input2);
+    out.again_identify = inst.count("identify") - id1;
+    out.again_items = (try submit.itemsOf(a, try ms.store().getValue(a, t2.submission.?))).len;
+    try std.testing.expect(try inst.applied(s2.txid));
     return out;
 }
 
-test "0.28.1 a submission carrying N held raw entries is judged as the same with them txid-only: no scripts, no identify, no item for them; counts independent of N" {
+test "plan B10: N raw entries the chain app holds but the overlay never judged are judged once (declined), then passed over by the overlay's own record; txid-only ones never; their scripts never run; no item for them" {
     inline for (.{ false, true }) |envelope| {
         const base = try heldRun(1, false, envelope);
         try std.testing.expect(base.admits);
@@ -3733,15 +3812,23 @@ test "0.28.1 a submission carrying N held raw entries is judged as the same with
         try std.testing.expectEqual(@as(usize, 1), base.identify); // the subject alone
         try std.testing.expect(base.admitted);
         try std.testing.expectEqual(@as(usize, 1), base.keeps); // the subject's block, kept by the chain app
+        try std.testing.expectEqual(@as(usize, 1), base.again_identify); // the new subject alone
+        try std.testing.expectEqual(@as(usize, 1), base.again_items);
         for ([_]usize{ 1, 6 }) |n| {
-            // Raw held entries whose scripts fail: never run (else ScriptFailed), never judged.
-            try std.testing.expectEqualDeep(base, try heldRun(n, true, envelope));
             try std.testing.expectEqualDeep(base, try heldRun(n, false, envelope));
+            // Raw held entries whose scripts fail: never run (else ScriptFailed). The chain app's
+            // holdings say nothing of what the overlay judged (David 2026-11-30): the funding and the
+            // N held ones are judged once each (taken by none: declined), the second BEEF passes
+            // over them.
+            var raw = try heldRun(n, true, envelope);
+            try std.testing.expectEqual(n + 2, raw.identify);
+            raw.identify = base.identify;
+            try std.testing.expectEqualDeep(base, raw);
         }
     }
 }
 
-test "0.28.1 a held unmined entry carried raw with a BUMP we lack, beside a new subject: not judged, its proof checked and linked by the chain app's ingest; the subject admitted" {
+test "0.28.1 a held unmined entry carried raw with a BUMP we lack, beside a new subject: judged once here (plan B10: the overlay never judged it; taken by none), its proof checked and linked by the chain app's ingest; the subject admitted" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -3785,7 +3872,8 @@ test "0.28.1 a held unmined entry carried raw with a BUMP we lack, beside a new 
     }
     const before = inst.count("identify");
     try std.testing.expect((try inst.admits(wire)) == null);
-    try std.testing.expectEqual(before + 1, inst.count("identify")); // the subject alone
+    // The funding and P (held, never judged here: walked, taken by none) and the subject.
+    try std.testing.expectEqual(before + 3, inst.count("identify"));
     const t = try inst.take(wire);
     const items = try submit.itemsOf(a, try ms.store().getValue(a, t.submission.?));
     try std.testing.expectEqual(@as(usize, 1), items.len);

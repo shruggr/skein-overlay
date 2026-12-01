@@ -10,7 +10,7 @@
 //!
 //! The record, the root of `<app>/state`:
 //!
-//!   {kind: "overlay-state", maps: {admitted, applied, pending, views, ancillary, mined, placed, anchors, tips}}
+//!   {kind: "overlay-state", maps: {admitted, applied, pending, views, ancillary, mined, placed, anchors, tips, declined}}
 //!
 //! The maps (keys bytes, ordered bytewise; `tp` = len ‖ topic):
 //!   admitted   tp ‖ txid ‖ vout → admittance record {kind: "admitted", topic, txid, vout, admittedAt, tx, ancillary?, refs}
@@ -56,6 +56,12 @@
 //!                the chain's headers with a zero root
 //!   tips       tp → tail (40 bytes, as a view) ‖ [genesis (u32 BE) ‖ tip (u32 BE)]   the outputs it admitted in
 //!                transactions not mined, and its span (none before anything it judged is mined)
+//!   declined   tp ‖ txid → null   (the chain stage, 2026-11-30, plan B10 [P]) the topic judged the
+//!                transaction and took nothing — its identify answered, or failed with anything but
+//!                MissingParents; or its instructions failed the check; or they take nothing — or a
+//!                rejection unwound what it took (`unwind`). With `applied` and the `undecided` marker on
+//!                `pending`, the overlay's own record of what it judged: a BEEF's walk passes over a
+//!                transaction every served topic judged (`judgedByAll`), never asking the chain app.
 //!
 //! Nothing here is derived from the chain: whether an admitted output is
 //! spent is the chain state's `spent` (the first held spender that is not
@@ -91,7 +97,7 @@ pub const Network = c.chain.Network;
 /// The head the chain state lives under: the chain app's (its name is `chain`).
 pub const chain_head = "chain/state";
 
-pub const map_names = [_][]const u8{ "admitted", "applied", "pending", "views", "ancillary", "mined", "placed", "anchors", "tips" };
+pub const map_names = [_][]const u8{ "admitted", "applied", "pending", "views", "ancillary", "mined", "placed", "anchors", "tips", "declined" };
 
 /// A transaction's place in its block, as the chain state proves it (`mined`, `placed`).
 pub const Placed = struct { height: u32, offset: u64, block: [32]u8 };
@@ -399,6 +405,26 @@ pub const State = struct {
 
     pub fn dropPending(self: *State, txid: [32]u8) !void {
         _ = try self.map("pending").remove(&txid);
+    }
+
+    /// Whether the topic judged this transaction and took nothing (the map `declined`, plan B10).
+    pub fn isDeclined(self: *State, t: []const u8, txid: [32]u8) !bool {
+        return self.map("declined").has(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &txid }));
+    }
+
+    /// The topic judged this transaction and took nothing: marked (a set entry, no record).
+    pub fn putDeclined(self: *State, t: []const u8, txid: [32]u8) !void {
+        try self.map("declined").add(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &txid }));
+    }
+
+    /// Whether the overlay judged `txid` already for every one of `topics` (plan B10, David
+    /// 2026-11-30: "already judged" is the overlay's own record, never the chain app's): undecided
+    /// here, or each topic applied or declined it. No topics: false.
+    pub fn judgedByAll(self: *State, topics: []const []const u8, txid: [32]u8) !bool {
+        if (try self.isUndecided(txid)) return true;
+        if (topics.len == 0) return false;
+        for (topics) |t| if (!(try self.isApplied(t, txid)) and !(try self.isDeclined(t, txid))) return false;
+        return true;
     }
 
     // ------------------------------------------------------------ judgements
@@ -1046,14 +1072,13 @@ fn flagged(p: merkle.MerklePath, txid: [32]u8) bool {
 /// writer's order not refused (skein-sdk `beef.sorted`; only a cycle is);
 /// the chain and the scripts are `verifyDecoded`'s.
 ///
-/// 0.28.1 (David 2026-11-11: "if it's not just a TXID, we calculate what the TXID is and we look it up
-/// the same way"): every raw entry but the subject that the chain state holds (`txs`, the lookup a
-/// txid-only entry gets) is read as its txid-only entry, before anything else (skein-sdk
-/// `State.heldAsTxidOnly`, the chain ingest's own reading): its block is not put, it is not
-/// script-checked, not judged. A BUMP proving only held entries already proven is dropped (not
-/// revealed, not put); one proving a held entry with no proof yet stays (checked against our header
-/// in `verifyDecoded`; the chain app's ingest saves it).
-pub fn decode(a: Allocator, s: Store, ch: *Chain, bytes: []const u8) !Decoded {
+/// The chain stage (2026-11-30, plan B10): the chain app's holdings are not consulted — the chain
+/// app records the whole BEEF before the handler, so they no longer tell what the overlay judged.
+/// Every raw entry is kept, but one the overlay judged already for every topic in question (`by`,
+/// `judgedByAll`: undecided here, or each topic applied or declined it) and not the subject, which is
+/// read as its txid-only entry without its block being put (today's cost). Only the BEEF's own
+/// txid-only entries are otherwise txid-only. The BUMPs as the BEEF carries them.
+pub fn decode(a: Allocator, s: Store, by: ?JudgedBy, bytes: []const u8) !Decoded {
     const parsed = beef_mod.parse(a, bytes) catch return error.InvalidBeef;
     const subject = parsed.subject() orelse return error.InvalidBeef;
     const entry = parsed.find(subject) orelse return error.InvalidBeef;
@@ -1062,7 +1087,18 @@ pub fn decode(a: Allocator, s: Store, ch: *Chain, bytes: []const u8) !Decoded {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidBeef => return error.NotParentsFirst,
     };
-    const b = (try ch.heldAsTxidOnly(ordered, subject)).beef;
+    var b = ordered;
+    if (by) |j| {
+        var es: ?[]beef_mod.Entry = null;
+        for (ordered.entries, 0..) |e, i| {
+            if (e.raw == null or std.mem.eql(u8, &e.txid, &subject)) continue;
+            if (!(try j.all(e.txid))) continue;
+            const xs = es orelse try a.dupe(beef_mod.Entry, ordered.entries);
+            es = xs;
+            xs[i] = .{ .txid = e.txid, .format = .txid_only };
+        }
+        if (es) |xs| b.entries = xs;
+    }
 
     var bumps: std.ArrayList(Bump) = .empty;
     var nodes: std.ArrayList(merkle.Node) = .empty;
@@ -1123,9 +1159,10 @@ pub fn decode(a: Allocator, s: Store, ch: *Chain, bytes: []const u8) !Decoded {
 /// proven again (`verifyDecoded`'s `door`). The subject is the envelope's (an Atomic, Outpoint or
 /// Subject BEEF), else the record's last transaction (skein-sdk `record.subjectOf`). A txid-only
 /// subject is refused. The transactions are sorted parents-first (`parentsFirst`); the record keeps
-/// the wire's order. 0.28.1: every raw entry but the subject that the chain state holds (`txs`) is
-/// read as its txid-only entry (its block not read), as `decode` does.
-pub fn decodeRecord(a: Allocator, s: Store, ch: *Chain, envelope: Value) !Decoded {
+/// the wire's order. The chain stage (plan B10): every raw entry but the subject that the overlay
+/// judged already for every topic in question (`by`) is read as its txid-only entry (its block not
+/// read), as `decode` does; the chain app's holdings are not consulted.
+pub fn decodeRecord(a: Allocator, s: Store, judged: ?JudgedBy, envelope: Value) !Decoded {
     const env = c.record.envelopeOf(envelope) orelse return error.InvalidBeef;
     const rec = s.getValue(a, env.beef) catch return error.InvalidBeef;
     if (!c.record.isRecord(rec)) return error.InvalidBeef;
@@ -1142,7 +1179,7 @@ pub fn decodeRecord(a: Allocator, s: Store, ch: *Chain, envelope: Value) !Decode
     for (tv, marks, by) |t, m, p| {
         const tc = if (t == .cid) t.cid else return error.InvalidBeef;
         const txid = store_mod.bitcoinHash(tc) orelse return error.InvalidBeef;
-        if (m == .text or (!std.mem.eql(u8, &txid, &subject) and try ch.holds(txid))) {
+        if (m == .text or (!std.mem.eql(u8, &txid, &subject) and judged != null and try judged.?.all(txid))) {
             try txid_only.append(a, txid);
             continue;
         }
@@ -1154,6 +1191,16 @@ pub fn decodeRecord(a: Allocator, s: Store, ch: *Chain, envelope: Value) !Decode
     if (!has_subject) return error.InvalidBeef; // a txid-only subject
     return .{ .subject = subject, .txs = try parentsFirst(a, txs.items), .nodes = &.{}, .bumps = &.{}, .proven = proven.items, .txid_only = txid_only.items };
 }
+
+/// The decoders' "already judged" (plan B10): the overlay's own record of the topics in question.
+pub const JudgedBy = struct {
+    st: *State,
+    topics: []const []const u8,
+
+    pub fn all(self: JudgedBy, txid: [32]u8) !bool {
+        return self.st.judgedByAll(self.topics, txid);
+    }
+};
 
 /// Decoded transactions parents-first (skein-sdk `beef.order`: stable, an order that already holds
 /// kept), so that "decoded before it" (`missingParents`, `verifyDecoded`, the walk) means its

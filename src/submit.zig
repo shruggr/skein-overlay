@@ -110,15 +110,20 @@ fn unheldOf(a: Allocator, st: *State, d: ?state.Decoded, tx: c.bsvz.transaction.
 /// One transaction of a submission a topic took, in the walk's order (skein-overlay#1).
 pub const Item = struct { txid: [32]u8, judged: []const Judged, subject: bool };
 
+/// A topic that judged a transaction and took nothing (plan B10: the overlay's `declined` mark).
+pub const Declined = struct { txid: [32]u8, topic: []const u8 };
+
 /// What the served topics' walk over a BEEF came to (`judge`): the transactions a topic took
 /// (`items`, oldest first), those a topic could not rule on (`undecided`), those it reached that no
-/// topic took and none was undecided on (`rejected`), and for the subject: every served topic judged
-/// it before (`unchanged`), why none took it (`why`).
+/// topic took and none was undecided on (`rejected`), each (transaction, topic) judged with nothing
+/// taken (`declined`, plan B10), and for the subject: every served topic judged it before
+/// (`unchanged`), why none took it (`why`).
 pub const Walked = struct {
     subject: [32]u8,
     items: []const Item = &.{},
     undecided: []const [32]u8 = &.{},
     rejected: []const [32]u8 = &.{},
+    declined: []const Declined = &.{},
     unchanged: bool = false,
     why: ?[]const u8 = null,
 
@@ -129,25 +134,36 @@ pub const Walked = struct {
     pub fn isUndecided(w: Walked, txid: [32]u8) bool {
         return contains(w.undecided, txid);
     }
+    /// Whether this walk judged `txid` (M18): a topic took it, could not rule on it, or declined it.
+    pub fn judgedHere(w: Walked, txid: [32]u8) bool {
+        for (w.items) |it| if (eql(u8, &it.txid, &txid)) return true;
+        for (w.declined) |x| if (eql(u8, &x.txid, &txid)) return true;
+        return w.isUndecided(txid);
+    }
 };
 
 /// The BEEF as the engine was handed it, decoded: an envelope's pointer record read (the chain app's
 /// check put its blocks), or bytes (the in-VM intake: the swap a validator built) decoded and their
-/// blocks put. Against the chain state as it stands: what it holds already reads as txid-only.
-pub fn decodeInput(a: Allocator, st: *State, beef: Input) !state.Decoded {
+/// blocks put. Against the overlay's own record (plan B10, never the chain app's holdings): a
+/// transaction, not the subject, every one of `topics` judged already reads as txid-only.
+pub fn decodeInput(a: Allocator, st: *State, topics: []const []const u8, beef: Input) !state.Decoded {
+    const by = state.JudgedBy{ .st = st, .topics = topics };
     return switch (beef) {
-        .envelope => |e| state.decodeRecord(a, st.store, st.ch, e),
-        .bytes => |b| state.decode(a, st.store, st.ch, b),
+        .envelope => |e| state.decodeRecord(a, st.store, by, e),
+        .bytes => |b| state.decode(a, st.store, by, b),
     };
 }
 
 /// The served topics' judgement of a decoded BEEF, oldest first, up to and including the subject
 /// (skein-overlay#1), writing nothing: each transaction every topic has not judged is judged by
 /// each such topic, with the previous coins it would have once the transactions before it are
-/// admitted (`previousCoinsWith`). A topic's `MissingParents` makes the transaction undecided (no
-/// verdict); a transaction already undecided here is not judged again (a repeated delivery changes
-/// nothing) and, like one undecided earlier in the walk, is unheld to what spends it. A subject the
-/// chain state rejects (and the BEEF does not prove) is taken by none (`TransactionRejected`).
+/// admitted (`previousCoinsWith`). "Judged" is the overlay's own record (plan B10): a topic passes
+/// over a transaction it applied, and one, not the subject, it declined (a resubmitted subject is
+/// judged again unless applied). A topic that judges one and takes nothing is listed `declined`. A
+/// topic's `MissingParents` makes the transaction undecided (no verdict); a transaction already
+/// undecided here is not judged again (a repeated delivery changes nothing) and, like one undecided
+/// earlier in the walk, is unheld to what spends it. A subject the chain state rejects (and the BEEF
+/// does not prove) is taken by none (`TransactionRejected`).
 pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state.Decoded, topics: []const []const u8, off: ?[]const u8) !Walked {
     var w = Walked{ .subject = d.subject };
     if ((try st.ch.status(d.subject)) == .rejected and !state.provenIn(d, d.subject)) {
@@ -169,6 +185,7 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state
     var items: std.ArrayList(Item) = .empty;
     var undecided: std.ArrayList([32]u8) = .empty;
     var rejected: std.ArrayList([32]u8) = .empty;
+    var declined: std.ArrayList(Declined) = .empty;
     var why: std.ArrayList(u8) = .empty;
     for (d.txs) |dt| {
         const is_subject = eql(u8, &dt.txid, &d.subject);
@@ -184,6 +201,7 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state
         var reached = false;
         for (topics, walked) |t, *wk| {
             if (try st.isApplied(t, dt.txid)) continue;
+            if (!is_subject and try st.isDeclined(t, dt.txid)) continue;
             const prog = (try calls.configuredProgram(in, served, t)) orelse continue;
             reached = true;
             const previous = try st.previousCoinsWith(t, tx.tx, wk.items);
@@ -193,13 +211,18 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state
                     continue;
                 }
                 if (is_subject) try why.print(a, "{s}{s}: {s}", .{ if (why.items.len > 0) "; " else "", t, @errorName(e) });
+                try declined.append(a, .{ .txid = dt.txid, .topic = t });
                 continue;
             };
             check(a, st.store, tx.tx, previous, ins) catch |e| {
                 if (is_subject) try why.print(a, "{s}{s}: {s}", .{ if (why.items.len > 0) "; " else "", t, @errorName(e) });
+                try declined.append(a, .{ .txid = dt.txid, .topic = t });
                 continue;
             };
-            if (!state.takes(previous, ins)) continue;
+            if (!state.takes(previous, ins)) {
+                try declined.append(a, .{ .txid = dt.txid, .topic = t });
+                continue;
+            }
             try judged.append(a, .{ .topic = t, .previous = previous, .ins = ins });
             for (ins.outputs_to_admit) |o| try wk.append(a, c.store.outpointKey(dt.txid, o));
         }
@@ -212,6 +235,7 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state
     w.items = items.items;
     w.undecided = undecided.items;
     w.rejected = rejected.items;
+    w.declined = declined.items;
     if (why.items.len > 0) w.why = why.items;
     return w;
 }
@@ -223,7 +247,7 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state
 pub fn admits(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: Input) !?[]const u8 {
     const topics = try calls.servedTopics(a, in);
     if (topics.len == 0) return "NotAdmitted: no topic is served here";
-    const d = decodeInput(a, st, beef) catch |e| return @errorName(e);
+    const d = decodeInput(a, st, topics, beef) catch |e| return @errorName(e);
     const w = try judge(a, caller, st, in, d, topics, null);
     if (w.taken(d.subject)) return null;
     if (w.unchanged) {
@@ -573,10 +597,13 @@ fn admissionOf(cx: Ctx, txid: [32]u8) !Undone {
 
 /// An admitted transaction rejected by the chain app: its judgements removed (`State.unapply`), the
 /// lookup services told; the facts — the transaction `reverted`, each output it admitted
-/// `reverted`, each coin it consumed `admitted` again where a topic still holds it.
+/// `reverted`, each coin it consumed `admitted` again where a topic still holds it. Plan B10 [P]:
+/// each topic that loses its judgement marks it `declined` — an unwound transaction stays judged,
+/// not walked again from the next BEEF that carries it (a later proof admits it by its subscription).
 fn unwind(cx: Ctx, txid: [32]u8, out: *Stepped) !void {
     const un = try admissionOf(cx, txid);
     out.unapplied = try cx.st.unapply(try calls.servedTopics(cx.a, cx.in), txid);
+    for (out.unapplied) |u| try cx.st.putDeclined(u.topic, txid);
     try calls.hookRejected(cx.a, cx.caller, cx.in, out.unapplied, cx.st);
     if (out.unapplied.len == 0) return;
     try emitVerdict(cx, txid, .reverted, null);
@@ -624,7 +651,7 @@ pub const Taken = struct {
 pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8) !Taken {
     const a = cx.a;
     const st = cx.st;
-    const d = decodeInput(a, st, beef) catch |e| return .{ .txid = .{0} ** 32, .outcome = .rejected, .reason = @errorName(e), .stepped = .{ .txid = .{0} ** 32 } };
+    const d = decodeInput(a, st, topics, beef) catch |e| return .{ .txid = .{0} ** 32, .outcome = .rejected, .reason = @errorName(e), .stepped = .{ .txid = .{0} ** 32 } };
     const subject = d.subject;
     const repeated = try st.isUndecided(subject);
     // Records first: the chain app's ingest of the BEEF, in this step.
@@ -637,8 +664,10 @@ pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8) 
     const w = try judge(a, cx.caller, st, cx.in, d, topics, off);
     const ev = try event(a, subject, beef, w.items, off);
     const submission = try st.store.putValue(a, ev);
-    // Each transaction walked that the chain app holds: its context and its subscription.
+    // Each transaction THIS walk judged (M18: not one judged before, whose context names its own
+    // submission) that the chain app holds: its context and its subscription.
     for (d.txs) |dt| {
+        if (!w.judgedHere(dt.txid)) continue;
         if (try st.isUndecided(dt.txid)) continue; // undecided here already: nothing changes
         if (!(try st.ch.holds(dt.txid))) continue;
         const unsure = w.isUndecided(dt.txid);
@@ -648,6 +677,7 @@ pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8) 
         if (eql(u8, &dt.txid, &subject)) break;
     }
     for (w.rejected) |t| try emitVerdict(cx, t, .rejected, null);
+    for (w.declined) |x| try st.putDeclined(x.topic, x.txid);
     var out = Stepped{ .txid = subject, .heard = "ingested" };
     try admitHeard(cx, ev, &out, true);
     var outcome: Outcome = .rejected;
@@ -698,17 +728,24 @@ pub fn rejudge(cx: Ctx, txid: [32]u8) !Stepped {
     const served = try calls.configObject(a, cx.in, "overlayTopics");
     const sub = try state.subjectOf(a, st.store, txid);
     var judged: std.ArrayList(Judged) = .empty;
+    var declined: std.ArrayList([]const u8) = .empty;
     var unsure = false;
     for (topics) |t| {
         if (try st.isApplied(t, txid)) continue;
         const prog = (try calls.configuredProgram(cx.in, served, t)) orelse continue;
         const previous = try st.previousCoins(t, sub.tx);
         const ins = identify(a, cx.caller, prog, t, sub, previous, null, try unheldOf(a, st, null, sub.tx, &.{})) catch |e| {
-            if ((try missingOf(a, cx.caller, e)) != null) unsure = true;
+            if ((try missingOf(a, cx.caller, e)) != null) unsure = true else try declined.append(a, t);
             continue;
         };
-        check(a, st.store, sub.tx, previous, ins) catch continue;
-        if (!state.takes(previous, ins)) continue;
+        check(a, st.store, sub.tx, previous, ins) catch {
+            try declined.append(a, t);
+            continue;
+        };
+        if (!state.takes(previous, ins)) {
+            try declined.append(a, t);
+            continue;
+        }
         try judged.append(a, .{ .topic = t, .previous = previous, .ins = ins });
     }
     if (judged.items.len == 0) {
@@ -716,6 +753,8 @@ pub fn rejudge(cx: Ctx, txid: [32]u8) !Stepped {
             out.heard = "undecided";
             return out;
         }
+        // Judged, nothing taken (plan B10): each topic that judged it marks it declined.
+        for (declined.items) |t| try st.putDeclined(t, txid);
         try st.putPending(txid, .{ .submission = txid, .event = rec.getCid("event") });
         try emitVerdict(cx, txid, .rejected, null);
         out.heard = "rejected";
@@ -922,7 +961,7 @@ pub fn intake(cx: Ctx, args: Value) !struct { result: Value, done: ?Stepped } {
     const topics = try servedOf(a, cx.in, requested);
     if (topics.len == 0) return .{ .result = try rejectedResult(a, null, "no topic requested is served here"), .done = null };
     const off = args.getBytes("offChainValues");
-    const d = decodeInput(a, cx.st, beef) catch |e| return .{ .result = try rejectedResult(a, null, @errorName(e)), .done = null };
+    const d = decodeInput(a, cx.st, topics, beef) catch |e| return .{ .result = try rejectedResult(a, null, @errorName(e)), .done = null };
     const w = try judge(a, cx.caller, cx.st, cx.in, d, topics, off);
     if (w.isUndecided(d.subject) and !w.taken(d.subject)) {
         const sub = try state.subjectOf(a, cx.st.store, d.subject);
