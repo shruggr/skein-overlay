@@ -10,6 +10,11 @@
 //! - **The check** (`admits`, the public row's `overlay.admits`, read only): the BEEF decoded, its
 //!   transactions judged oldest first by the served topics (`judge`) against the state as
 //!   committed: a topic admits the subject NOW, else refused — undecided too — and nothing persists.
+//!   Judged ONCE, at the door (plan-K2 §4, O2-1): on a pass the check puts its verdict record (the
+//!   submit event below, with the walk's `undecided`, `rejected` and `declined`) and names it in its
+//!   answer's blocks; the kernel lists it in the entry's `door.blocks`; the step finds it there
+//!   (`verdictIn`: the record `kind: "submit"` whose `txid` is the subject) and admits from it,
+//!   asking no topic again.
 //! - **The intake** (`take`, the step of `/overlay/submit`, `/overlay/sync`,
 //!   the in-VM `intake`): the chain app has the BEEF recorded FIRST — for an arrival, the chain stage
 //!   recorded it before the handler (its `record` step over the entry's `door.chain`, 2026-11-30: the
@@ -48,6 +53,10 @@
 //!   {kind: "submit", txid (hex), beef: <envelope> | bytes,
 //!    topics: [{topic, previousCoins, outputsToAdmit, coinsToRetain, ancillaryTxids?}] (the subject's),
 //!    earlier?: [{txid, topics}] (the items before it, oldest first), offChainValues?: bytes}
+//!
+//! The door's verdict record (O2-1) is that event, plus the rest of the walk (each absent when empty):
+//!
+//!   undecided?: [txid hex], rejected?: [txid hex], declined?: [{txid (hex), topic}]
 const std = @import("std");
 const c = @import("chain");
 const topic_mod = @import("topic");
@@ -245,24 +254,97 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state
     return w;
 }
 
-/// `overlay.admits` (the public row's check, before the entry, read only): null when a served topic
-/// admits the BEEF's subject NOW — takes it, or took it before — else the refusal's reason: a BEEF
-/// that does not decode, a subject the chain state rejects, one a topic cannot rule on yet
-/// (undecided: refused here, never left undecided), one no topic takes.
-pub fn admits(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: Input) !?[]const u8 {
+/// What the door's check came to: refused (why), or admitted with the verdict record to carry.
+pub const Admits = union(enum) { refused: []const u8, verdict: Value };
+
+/// `overlay.admits` (the public row's check, before the entry, read only): the verdict record (the
+/// walk carried to the step, `verdictRecord`) when a served topic admits the BEEF's subject NOW —
+/// takes it, or took it before — else the refusal's reason: a BEEF that does not decode, a subject
+/// the chain state rejects, one a topic cannot rule on yet (undecided: refused here, never left
+/// undecided), one no topic takes.
+pub fn admits(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: Input) !Admits {
     const topics = try calls.servedTopics(a, in);
-    if (topics.len == 0) return "NotAdmitted: no topic is served here";
-    const d = decodeInput(a, st, topics, beef) catch |e| return @errorName(e);
+    if (topics.len == 0) return .{ .refused = "NotAdmitted: no topic is served here" };
+    const d = decodeInput(a, st, topics, beef) catch |e| return .{ .refused = @errorName(e) };
     const w = try judge(a, caller, st, in, d, topics, null);
-    if (w.taken(d.subject)) return null;
+    if (w.taken(d.subject)) return .{ .verdict = try verdictRecord(a, beef, w) };
     if (w.unchanged) {
         for (topics) |t| if (try st.appliedRecord(t, d.subject)) |rec| {
-            if (tookSomething(rec)) return null;
+            if (tookSomething(rec)) return .{ .verdict = try verdictRecord(a, beef, w) };
         };
-        return not_admitted;
+        return .{ .refused = not_admitted };
     }
-    if (w.isUndecided(d.subject)) return "Undecided: a topic cannot rule on it yet (MissingParents): not admitted now";
-    return w.why orelse not_admitted;
+    if (w.isUndecided(d.subject)) return .{ .refused = "Undecided: a topic cannot rule on it yet (MissingParents): not admitted now" };
+    return .{ .refused = w.why orelse not_admitted };
+}
+
+/// The door's verdict record (O2-1): the submit event of the walk (`event`), plus its `undecided`,
+/// `rejected` (txid hex lists) and `declined` (`[{txid, topic}]`), each absent when empty.
+pub fn verdictRecord(a: Allocator, beef: Input, w: Walked) !Value {
+    const ev = try event(a, w.subject, beef, w.items, null);
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    try es.appendSlice(a, ev.map);
+    if (w.undecided.len > 0) try es.append(a, .{ .key = "undecided", .value = .{ .array = try hexValues(a, w.undecided) } });
+    if (w.rejected.len > 0) try es.append(a, .{ .key = "rejected", .value = .{ .array = try hexValues(a, w.rejected) } });
+    if (w.declined.len > 0) {
+        const xs = try a.alloc(Value, w.declined.len);
+        for (w.declined, xs) |x, *v| v.* = .{ .map = try a.dupe(cbor.Entry, &.{
+            .{ .key = "txid", .value = try hexText(a, x.txid) },
+            .{ .key = "topic", .value = .{ .text = x.topic } },
+        }) };
+        try es.append(a, .{ .key = "declined", .value = .{ .array = xs } });
+    }
+    return .{ .map = es.items };
+}
+
+fn hexValues(a: Allocator, txids: []const [32]u8) ![]Value {
+    const out = try a.alloc(Value, txids.len);
+    for (txids, out) |t, *o| o.* = try hexText(a, t);
+    return out;
+}
+
+/// The walk a verdict record carries, read back (O2-1): its items (each topic's judgement as
+/// recorded), `undecided`, `rejected`, `declined`.
+pub fn walkedOf(a: Allocator, v: Value) !Walked {
+    var w = Walked{ .subject = try txidOf(v) };
+    const its = try itemsOf(a, v);
+    const items = try a.alloc(Item, its.len);
+    for (its, items) |it, *o| {
+        const judged = try a.alloc(Judged, it.topics.len);
+        for (it.topics, judged) |j, *x| x.* = .{
+            .topic = j.getText("topic") orelse return error.BadEvent,
+            .previous = try uintList(a, j.get("previousCoins")),
+            .ins = .{ .outputs_to_admit = try uintList(a, j.get("outputsToAdmit")), .coins_to_retain = try uintList(a, j.get("coinsToRetain")), .ancillary_txids = try hexList(a, j.get("ancillaryTxids")) },
+        };
+        o.* = .{ .txid = it.txid, .judged = judged, .subject = it.subject };
+    }
+    w.items = items;
+    w.undecided = try hexList(a, v.get("undecided"));
+    w.rejected = try hexList(a, v.get("rejected"));
+    const ds = v.getArray("declined") orelse &.{};
+    const declined = try a.alloc(Declined, ds.len);
+    for (ds, declined) |x, *o| o.* = .{
+        .txid = c.header.fromHex(x.getText("txid") orelse return error.BadEvent) catch return error.BadEvent,
+        .topic = x.getText("topic") orelse return error.BadEvent,
+    };
+    w.declined = declined;
+    return w;
+}
+
+/// The door's verdict for `subject` among the entry's `door.blocks` (plan-K2 ruling Q4.1): the
+/// dag-cbor record `kind: "submit"` whose `txid` is the subject; a transaction's block (raw) or any
+/// other record is passed over. → its CID and the record, or null.
+pub fn verdictIn(a: Allocator, s: c.store.Store, blocks: []const []const u8, subject: [32]u8) !?struct { cid: []const u8, value: Value } {
+    const want = c.header.toHex(subject);
+    for (blocks) |b| {
+        if (c.store.bitcoinHash(b) != null) continue; // a transaction's or a merkle node's block
+        const v = s.getValue(a, b) catch continue;
+        if (v != .map) continue;
+        if (!eql(u8, v.getText("kind") orelse "", "submit")) continue;
+        if (!eql(u8, v.getText("txid") orelse "", &want)) continue;
+        return .{ .cid = b, .value = v };
+    }
+    return null;
 }
 
 const not_admitted = "NotAdmitted: no topic admitted an output or consumed a previous coin";
@@ -647,14 +729,20 @@ pub const Taken = struct {
 };
 
 /// How the BEEF reached the intake: an arrival the chain stage recorded before the handler
-/// (`recorded`: the row's handler only reads the chain state, 2026-11-30), or the in-VM `intake`
-/// (`ingest`: the chain app's `ingest` called in this step first, verified in full there).
-pub const Arrival = enum { recorded, ingest };
+/// (`recorded`: the row's handler only reads the chain state, 2026-11-30) — on the public row also
+/// judged at the door (`door`: the entry's `door.blocks`, where the check's verdict record is) — or
+/// the in-VM `intake` (`ingest`: the chain app's `ingest` called in this step first, verified in
+/// full there).
+pub const Arrival = union(enum) { recorded, door: []const []const u8, ingest };
 
 /// The intake (SPEC 7; the chain stage, 2026-11-30): the chain app has the BEEF recorded first —
 /// by the chain stage before the handler (`recorded`), or by an in-VM call of its `ingest {beef}`
 /// in this step (`ingest`: the in-VM `intake`), the chain state read again — then the overlay judges
-/// the transactions its own record says it has not judged (`judge`, plan B10). Each transaction
+/// the transactions its own record says it has not judged (`judge`, plan B10) — or, judged once at
+/// the door (`door`, O2-1), takes the check's verdict record from the entry's `door.blocks` and
+/// judges nothing (its items, undecided, rejected and declined from the record; the record is the
+/// submission's event). A subject the chain stage recorded rejected is never admitted (plan-K2 ruling
+/// Q4.2: the admission reads the chain state, `admitHeard`). Each transaction
 /// THIS walk judged and the chain app holds (M18) gets its context (`pending`) and the `chainTx`
 /// subscription; one a topic could not rule on is marked undecided (its fact `undecided`), one no
 /// topic took has its verdict `rejected`, each (transaction, topic) judged with nothing taken is
@@ -677,9 +765,23 @@ pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8, 
         };
         try st.reopenChain(try cx.wire.chainHead(a));
     }
-    const w = try judge(a, cx.caller, st, cx.in, d, topics, off);
-    const ev = try event(a, subject, beef, w.items, off);
-    const submission = try st.store.putValue(a, ev);
+    var w: Walked = undefined;
+    var ev: Value = undefined;
+    var submission: []const u8 = undefined;
+    switch (arrival) {
+        .door => |blocks| {
+            // Judged once, at the door: the verdict the check put, the event this submission keeps.
+            const v = (try verdictIn(a, st.store, blocks, subject)) orelse return error.NoDoorVerdict;
+            w = try walkedOf(a, v.value);
+            ev = v.value;
+            submission = v.cid;
+        },
+        .recorded, .ingest => {
+            w = try judge(a, cx.caller, st, cx.in, d, topics, off);
+            ev = try event(a, subject, beef, w.items, off);
+            submission = try st.store.putValue(a, ev);
+        },
+    }
     // Each transaction THIS walk judged (M18: not one judged before, whose context names its own
     // submission) that the chain app holds: its context and its subscription.
     var walked: std.ArrayList([32]u8) = .empty;

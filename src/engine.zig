@@ -6,8 +6,9 @@
 //!   request /<app>/submit     handler `submit` (role anyone, checks chain.beef + <app>.admits; no
 //!                             recheck: the chain stage's confirm): the body is the envelope chain.beef wrote — the
 //!                             intake (submit.zig `take`): the chain stage recorded it before this
-//!                             handler (no `ingest` here), the overlay judges and admits; answered
-//!                             BRC-22's STEAK
+//!                             handler (no `ingest` here); judged once, at the door: the check's
+//!                             verdict record found in the entry's door.blocks, admitted from it
+//!                             (O2-1); answered BRC-22's STEAK from the verdict
 //!   request /<app>/sync       handler `syncIntake` (role anyone, checks chain.beef; no recheck):
 //!                             what the host fetched from a peer, the same intake, and
 //!                             it may be left undecided; answered {txid, verdict}
@@ -224,13 +225,29 @@ fn intakeStep(a: Allocator, step: Value, args: Value, op: []const u8) !void {
     loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
     const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = &loaded.st, .in = step };
     const served = try calls.servedTopics(a, step);
-    const t = try submit.take(cx, beef, served, null, .recorded);
+    const public = eql(u8, op, "submit");
+    // The public row was judged once, at its door (O2-1): the verdict is among the entry's door.blocks.
+    const arrival: submit.Arrival = if (public) .{ .door = try doorBlocks(a, step) } else .recorded;
+    const t = try submit.take(cx, beef, served, null, arrival);
     var fields: std.ArrayList(cbor.Entry) = .empty;
     try fields.append(a, .{ .key = "outcome", .value = .{ .text = @tagName(t.outcome) } });
     if (t.submission) |sc| try fields.append(a, .{ .key = "submission", .value = .{ .cid = sc } });
-    const answer = if (eql(u8, op, "submit")) try routes.submitAnswer(a, &loaded.st, t, served) else try routes.syncIntakeAnswer(a, t);
+    const verdict: ?Value = if (public and t.submission != null) try vm.store().getValue(a, t.submission.?) else null;
+    const answer = if (public) try routes.submitAnswer(a, &loaded.st, t, verdict, served) else try routes.syncIntakeAnswer(a, t);
     try steppedFields(a, t.stepped, &fields);
     return answeredTail(a, step, &loaded, op, &fields, answer);
+}
+
+/// The blocks the entry's door lists (`door.blocks`: what the row's checks put — the chain app's and,
+/// on the public row, the overlay's verdict record), from the step's `entry`.
+fn doorBlocks(a: Allocator, step: Value) ![]const []const u8 {
+    const ec = step.getCid("entry") orelse return error.BadInput;
+    const entry = try vm.store().getValue(a, ec);
+    const door = entry.get("door") orelse return &.{};
+    const bs = door.getArray("blocks") orelse return &.{};
+    const out = try a.alloc([]const u8, bs.len);
+    for (bs, out) |b, *o| o.* = if (b == .cid) b.cid else return error.BadInput;
+    return out;
 }
 
 /// A launched re-judge step (`{fn: "rejudge", txid}`; submit.zig `rejudge`).

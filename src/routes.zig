@@ -2,8 +2,10 @@
 //! engine (input kind "call"), by `fn`:
 //!
 //!   admits            the check `<app>.admits` on `/<app>/submit` (read only, after chain.beef):
-//!                     {pass: {}} when a served topic admits the BEEF's subject now, else {reject:
-//!                     {status: 422, code: "ERR_NOT_ADMITTED", reason}} — undecided too; nothing persists
+//!                     {pass: {blocks: [<the verdict record's CID>]}} when a served topic admits the
+//!                     BEEF's subject now — judged once, here: the step admits from that record
+//!                     (O2-1) — else {reject: {status: 422, code: "ERR_NOT_ADMITTED", reason}} —
+//!                     undecided too; nothing persists
 //!   lookup            read row `/<app>/lookup` (POST, JSON {service, query}) → {type: "output-list",
 //!                     outputs: [{beef, outputIndex, context?}]}; X-Aggregation: yes → the compact form
 //!   listTopicManagers, listLookupServiceProviders        read rows `/<app>/listTopicManagers`, …
@@ -213,14 +215,23 @@ pub fn call(a: Allocator, call_in: Value) !void {
 
 /// `<app>.admits` (SPEC 7, the public row's second check, after chain.beef): the package's body is
 /// the envelope chain.beef wrote (its blocks visible to this call); judged by every served topic
-/// over the state as committed (submit.zig `admits`). → {pass: {}} | {reject: {status, code, reason}}.
+/// over the state as committed (submit.zig `admits`), ONCE (plan-K2 §4, O2-1): on a pass the verdict
+/// record is put and named in the answer's blocks (the kernel writes it at COMMIT and lists it in the
+/// entry's `door.blocks`; the package is handed back as it came). → {pass: {blocks: [<cid>]}} |
+/// {reject: {status, code, reason}}.
 pub fn admitsCheck(a: Allocator, in: Value, arg: Value) !Value {
     const req = arg.get("request") orelse return reject(a, 400, "admits is a request row's check");
     const body = (req.get("payload") orelse return reject(a, 400, "a request with no payload")).get("body") orelse Value.null;
     const beef = submit_mod.Input.of(body) orelse return reject(a, 400, "the body is no BEEF envelope: chain.beef comes first on the row");
     var st = try load(a, in);
-    if (try submit_mod.admits(a, ev_.caller(), &st, in, beef)) |why| return reject(a, 422, why);
-    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "pass", .value = .{ .map = &.{} } }}) };
+    const verdict = switch (try submit_mod.admits(a, ev_.caller(), &st, in, beef)) {
+        .refused => |why| return reject(a, 422, why),
+        .verdict => |v| v,
+    };
+    const vc = try vm.store().putValue(a, verdict);
+    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "pass", .value = .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "blocks", .value = .{ .array = try a.dupe(Value, &.{.{ .cid = vc }}) } },
+    }) } }}) };
 }
 
 fn reject(a: Allocator, status: u64, reason: []const u8) !Value {
@@ -231,13 +242,31 @@ fn reject(a: Allocator, status: u64, reason: []const u8) !Value {
     }) } }}) };
 }
 
-/// The answer of `/<app>/submit` after the intake (BRC-22): the STEAK from the state when a served
-/// topic applied the subject; 400 when the chain app refused or rejects it; else (no topic took it)
-/// 200 with the empty STEAK.
-pub fn submitAnswer(a: Allocator, st: *State, t: submit_mod.Taken, topics: []const []const u8) !Value {
-    if (try steakAnswer(a, st, t.txid, topics)) |v| return v;
+/// The answer of `/<app>/submit` after the intake (BRC-22; B11 [D]: the door's verdict, whatever the
+/// admission came to): 400 when the chain app rejects the subject (never admitted, plan-K2 ruling
+/// Q4.2) or the body did not decode; else 200 with the STEAK of the verdict record (`verdict`, the
+/// submission's event): per served topic its judgement of the subject there (`coinsRemoved` the
+/// previous coins it does not retain), else — the topic judged it before the door, the verdict
+/// carrying none — its `applied` record, else empty.
+pub fn submitAnswer(a: Allocator, st: *State, t: submit_mod.Taken, verdict: ?Value, topics: []const []const u8) !Value {
     if (t.outcome == .rejected) if (t.reason) |why| if ((try st.ch.holds(t.txid)) == false or (try st.ch.status(t.txid)) == .rejected) return failure(a, 400, why);
-    return emptySteak(a, topics);
+    const v = verdict orelse return emptySteak(a, topics);
+    const js = v.getArray("topics") orelse return error.BadEvent;
+    const entries = try a.alloc([3][]const u64, topics.len);
+    for (topics, entries) |t_, *e| {
+        e.* = .{ &.{}, &.{}, &.{} };
+        for (js) |j| {
+            if (!eql(u8, j.getText("topic") orelse "", t_)) continue;
+            const retain = try uintsJson(a, j.getArray("coinsToRetain") orelse &.{});
+            var removed: std.ArrayList(u64) = .empty;
+            for (try uintsJson(a, j.getArray("previousCoins") orelse &.{})) |p| if (std.mem.indexOfScalar(u64, retain, p) == null) try removed.append(a, p);
+            e.* = .{ try uintsJson(a, j.getArray("outputsToAdmit") orelse &.{}), retain, removed.items };
+            break;
+        } else if (try st.appliedRecord(t_, t.txid)) |rec| {
+            e.* = .{ try uintsJson(a, rec.getArray("outputsToAdmit") orelse &.{}), try uintsJson(a, rec.getArray("coinsToRetain") orelse &.{}), try uintsJson(a, rec.getArray("coinsRemoved") orelse &.{}) };
+        }
+    }
+    return respond(a, 200, "application/json", try jsonOf(a, Steak{ .topics = topics, .entries = entries }));
 }
 
 /// The answer of `/<app>/sync` after the intake: `{txid, verdict: admitted | undecided | repeated |
@@ -310,21 +339,6 @@ fn emptySteak(a: Allocator, topics: []const []const u8) !Value {
     const entries = try a.alloc([3][]const u64, topics.len);
     for (entries) |*e| e.* = .{ &.{}, &.{}, &.{} };
     return respond(a, 200, "application/json", try jsonOf(a, Steak{ .topics = topics, .entries = entries }));
-}
-
-/// 200 with the STEAK from the state (each topic's `applied` record; empty for a topic that took
-/// nothing), or null when no topic has judged it.
-fn steakAnswer(a: Allocator, st: *State, txid: [32]u8, topics: []const []const u8) !?Value {
-    const entries = try a.alloc([3][]const u64, topics.len);
-    var any = false;
-    for (topics, entries) |t, *e| {
-        e.* = .{ &.{}, &.{}, &.{} };
-        const rec = (try st.appliedRecord(t, txid)) orelse continue;
-        any = true;
-        e.* = .{ try uintsJson(a, rec.getArray("outputsToAdmit") orelse &.{}), try uintsJson(a, rec.getArray("coinsToRetain") orelse &.{}), try uintsJson(a, rec.getArray("coinsRemoved") orelse &.{}) };
-    }
-    if (!any) return null;
-    return try respond(a, 200, "application/json", try jsonOf(a, Steak{ .topics = topics, .entries = entries }));
 }
 
 fn uintsJson(a: Allocator, xs: []const Value) ![]u64 {

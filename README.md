@@ -6,7 +6,9 @@
 > - Every BEEF enters through the chain app. Two request rows, both content-proven (`role:
 >   "anyone"`), the body just the BEEF, no topics handed in (every served topic judges):
 >   `/overlay/submit` (checks `chain.beef`, `overlay.admits`; refused unless a topic admits it
->   now, nothing persisted; answered BRC-22's STEAK) and `/overlay/sync` (checks `chain.beef`; may
+>   now, nothing persisted; judged ONCE, at the door: the check puts its verdict record — the
+>   submit event plus the walk's `undecided`, `rejected`, `declined` — the kernel lists it in the
+>   entry's `door.blocks`, the step admits from it; answered BRC-22's STEAK from the verdict) and `/overlay/sync` (checks `chain.beef`; may
 >   be left undecided; answered `{txid, verdict}`). No row recheck: the chain stage's `confirm`
 >   re-checks the spends at COMMIT (2026-11-30).
 > - The chain stage records the BEEF before the handler (2026-11-30); the handler only reads the

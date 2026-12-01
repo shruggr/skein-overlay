@@ -290,6 +290,8 @@ const Instance = struct {
     chain_store: ?Store = null,
     /// The chain stage's records (the chain stage, 2026-11-30): each arrival's subject, in order.
     recorded: std.ArrayList([32]u8) = .empty,
+    /// The verdict record the last passing `overlay.admits` check put (O2-1).
+    verdict: ?Value = null,
 
     fn init(a: Allocator, ms: *c.store.MemStore) !Instance {
         const tp = try a.dupe(u8, &cbor.cidOf("topic-demo"));
@@ -437,7 +439,13 @@ const Instance = struct {
         ch.* = try c.open(self.a, ovl.store(), self.chain_root, .regtest);
         var st = try state.State.load(self.a, ovl.store(), self.ov_root, ch);
         st.now = self.now;
-        return submit.admits(self.a, self.caller(), &st, self.in, input);
+        return switch (try submit.admits(self.a, self.caller(), &st, self.in, input)) {
+            .refused => |why| why,
+            .verdict => |v| {
+                self.verdict = v;
+                return null;
+            },
+        };
     }
     /// The served topics' judgement of a BEEF against the state as it stands (read only, as the check).
     fn judgeOf(self: *Instance, bytes: []const u8) !submit.Walked {
@@ -473,10 +481,13 @@ const Instance = struct {
         return self.takeWith(.{ .bytes = bytes });
     }
     fn takeWith(self: *Instance, input: submit.Input) !submit.Taken {
+        return self.stepWith(input, .recorded);
+    }
+    fn stepWith(self: *Instance, input: submit.Input, arrival: submit.Arrival) !submit.Taken {
         try self.record(input);
         const calls0 = self.wire_.ingested.items.len;
         var st = try self.load();
-        const t = try submit.take(try self.cx(&st), input, self.topics, null, .recorded);
+        const t = try submit.take(try self.cx(&st), input, self.topics, null, arrival);
         try std.testing.expectEqual(calls0, self.wire_.ingested.items.len); // the handler only reads
         self.view_changes = try st.beatChanges();
         self.lookup_beats = st.lookup_beats.items;
@@ -563,14 +574,23 @@ const Instance = struct {
         return false;
     }
 
-    /// The public row: its check passes (a served topic admits it now), then the intake: → what the
-    /// intake step did.
+    /// The public row: its check passes (a served topic admits it now: judged once, its verdict
+    /// record put), COMMIT writes the checks' blocks and lists them in the entry's `door.blocks` (the
+    /// subject's transaction block beside the verdict here), the chain stage records the BEEF, then
+    /// the handler's step admits from the verdict (O2-1): → what the intake step did.
     fn submitted(self: *Instance, bytes: []const u8) !submit.Stepped {
-        if (try self.admits(bytes)) |why| {
+        return (try self.submittedWith(.{ .bytes = bytes })).stepped;
+    }
+    fn submittedWith(self: *Instance, input: submit.Input) !submit.Taken {
+        self.verdict = null;
+        if (try self.admitsWith(input)) |why| {
             std.debug.print("not admitted: {s}\n", .{why});
             return error.NotAdmitted;
         }
-        return (try self.take(bytes)).stepped;
+        const vc = try self.ms.store().putValue(self.a, self.verdict.?);
+        const subject = try submit.txidOf(self.verdict.?);
+        const blocks = try self.a.dupe([]const u8, &.{ try self.a.dupe(u8, &c.store.hashCid(.tx, subject)), vc });
+        return self.stepWith(input, .{ .door = blocks });
     }
 
     /// Submitted and admitted in its intake step.
@@ -1513,9 +1533,9 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     const tok = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
     const done = try inst.admitted(try withFund(a, f, tok), tok.txid);
     try std.testing.expect(done.admitted);
-    // The funding transaction, then the subject (oldest first, skein-overlay#1) — at the check, and
-    // again in the step (skein next: the chain app records first, then the overlay judges; plan B16).
-    try std.testing.expectEqual(@as(usize, 4), inst.count("identify"));
+    // The funding transaction, then the subject (oldest first, skein-overlay#1) — at the check ONLY:
+    // the step admits from the door's verdict (plan-K2 §4, O2-1; before it, judged again in the step).
+    try std.testing.expectEqual(@as(usize, 2), inst.count("identify"));
     var st = try inst.load();
     try std.testing.expect(try st.isApplied("tm_reg", tok.txid));
     try std.testing.expectEqual(@as(usize, 1), (try inst.look(&.{.{ .key = "topic", .value = .{ .text = "tm_reg" } }})).len);
@@ -3615,6 +3635,116 @@ test "doStuff (alignWithChain): the handler's direct run and the subscription's 
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "admitted", "reverted" }), verdicts[0]);
 }
 
+test "O2-1 judged once at the door: identify runs at the check only; the step finds the verdict in door.blocks and admits from it with no topic program reachable; the same state as a run judged in the step; the verdict carries rejected and declined, written by the step; the answer is the verdict's STEAK" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const k = try keys(0x42);
+    // The same submission on two instances: X by the public row (judged at the door), Y by the sync
+    // row (judged in the step). The funding held first (txid-only in the BEEF): the walk is the subject alone.
+    var roots: [2][]const u8 = undefined;
+    for (0..2) |i| {
+        var ms = c.store.MemStore.init(std.testing.allocator);
+        defer ms.deinit();
+        var inst = try Instance.init(a, &ms);
+        const f = try fund(a, 0x6a, 1, &k.p2pkh);
+        try inst.headers(&.{&f.h1});
+        _ = try inst.ingest(try fundBeef(a, f));
+        const t = try spend(a, &f.tx, 0, &.{.{ 1, &k.token }}, k.priv);
+        const wire = try beef.serialize(a, .{ .version = beef.V2, .atomic = t.txid, .bumps = &.{}, .entries = try a.dupe(beef.Entry, &.{
+            .{ .txid = f.txid, .format = .txid_only },
+            .{ .txid = t.txid, .format = .raw, .raw = t.raw, .tx = t.tx },
+        }) });
+        if (i == 0) {
+            try std.testing.expect((try inst.admits(wire)) == null);
+            try std.testing.expectEqual(@as(usize, 1), inst.count("identify"));
+            const v = inst.verdict.?;
+            try std.testing.expectEqualStrings("submit", v.getText("kind").?);
+            try std.testing.expect(v.get("undecided") == null and v.get("rejected") == null and v.get("declined") == null);
+            // COMMIT: the verdict written, listed in door.blocks beside the chain app's blocks.
+            const vc = try ms.store().putValue(a, v);
+            const other = try ms.store().putValue(a, try mapOf(a, &.{ .{ .key = "kind", .value = .{ .text = "submit" } }, .{ .key = "txid", .value = .{ .text = &hdr.toHex(f.txid) } } }));
+            const blocks = try a.dupe([]const u8, &.{ try a.dupe(u8, &c.store.hashCid(.tx, t.txid)), other, vc });
+            // Q4.1: the record kind "submit" with the subject's txid; a transaction's block and another
+            // transaction's record passed over; none → the step refuses to guess.
+            try std.testing.expectEqualSlices(u8, vc, (try submit.verdictIn(a, ms.store(), blocks, t.txid)).?.cid);
+            try std.testing.expect((try submit.verdictIn(a, ms.store(), blocks[0..2], t.txid)) == null);
+            // The step with no topic program reachable: admitted from the verdict alone.
+            inst.topic_prog = try a.dupe(u8, &cbor.cidOf("nowhere"));
+            const tk = try inst.stepWith(.{ .bytes = wire }, .{ .door = blocks });
+            try std.testing.expect(tk.stepped.admitted);
+            try std.testing.expectEqualSlices(u8, vc, tk.submission.?);
+            try std.testing.expectEqual(@as(usize, 1), inst.count("identify")); // once, in total
+            try std.testing.expectError(error.NoDoorVerdict, inst.stepWith(.{ .bytes = wire }, .{ .door = blocks[0..2] }));
+        } else {
+            try std.testing.expect((try inst.take(wire)).stepped.admitted);
+        }
+        try std.testing.expect(try inst.applied(t.txid));
+        roots[i] = try a.dupe(u8, inst.ov_root.?);
+    }
+    try std.testing.expectEqualSlices(u8, roots[0], roots[1]);
+
+    // The walk's other lists ride in the verdict: F carried raw, never judged here — taken by none.
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const f = try fund(a, 0x6b, 1, &k.p2pkh);
+    try inst.headers(&.{&f.h1});
+    const t = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    const tk = try inst.submittedWith(.{ .bytes = try withFund(a, f, t) });
+    try std.testing.expectEqual(@as(usize, 2), inst.count("identify")); // F and t, at the check only
+    const v = inst.verdict.?;
+    try std.testing.expectEqualStrings(&hdr.toHex(f.txid), v.getArray("rejected").?[0].text);
+    try std.testing.expectEqualStrings(&hdr.toHex(f.txid), v.getArray("declined").?[0].getText("txid").?);
+    try std.testing.expectEqualStrings("tm_demo", v.getArray("declined").?[0].getText("topic").?);
+    try std.testing.expect(v.get("undecided") == null);
+    const w = try submit.walkedOf(a, v);
+    try std.testing.expect(w.taken(t.txid) and w.judgedHere(f.txid) and !w.taken(f.txid));
+    var st = try inst.load();
+    try std.testing.expect(try st.isDeclined("tm_demo", f.txid)); // written by the step, from the verdict
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(f.txid));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(t.txid));
+    try std.testing.expectEqualSlices(u8, tk.submission.?, (try st.pendingRecord(t.txid)).?.getCid("event").?);
+    // The answer: the verdict's STEAK (B11 [D]) — also were the admission to have applied nothing.
+    const steak = "{\"tm_demo\":{\"outputsToAdmit\":[0],\"coinsToRetain\":[],\"coinsRemoved\":[]}}";
+    const ans = try routes.submitAnswer(a, &st, tk, v, inst.topics);
+    try std.testing.expectEqual(@as(u64, 200), ans.getUint("status").?);
+    try std.testing.expectEqualStrings(steak, ans.getBytes("body").?);
+    var nothing = tk;
+    nothing.outcome = .rejected;
+    nothing.reason = "NotAdmitted: no topic admitted an output or consumed a previous coin";
+    try std.testing.expectEqualStrings(steak, (try routes.submitAnswer(a, &st, nothing, v, inst.topics)).getBytes("body").?);
+}
+
+test "O2-1 ruling Q4.2: a subject the chain stage records rejected after its door passed is never admitted; the verdict rejected; answered 400" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const k = try keys(0x42);
+    const f = try fund(a, 0x6c, 1, &k.p2pkh);
+    try inst.headers(&.{&f.h1});
+    _ = try inst.ingest(try fundBeef(a, f));
+    const t = try spend(a, &f.tx, 0, &.{.{ 1, &k.token }}, k.priv);
+    const bytes = try withFund(a, f, t);
+    try std.testing.expect((try inst.admits(bytes)) == null);
+    const vc = try ms.store().putValue(a, inst.verdict.?);
+    // Between the door and the step the chain state comes to reject it (a stand-in for the record
+    // finding it rejected: held, then REJECTED).
+    _ = try inst.ingest(bytes);
+    _ = try inst.chainStatus(t.txid, "REJECTED", null);
+    const tk = try inst.stepWith(.{ .bytes = bytes }, .{ .door = &.{vc} });
+    try std.testing.expect(!tk.stepped.admitted);
+    try std.testing.expect(!(try inst.applied(t.txid)));
+    try std.testing.expectEqual(submit.Outcome.rejected, tk.outcome);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(t.txid));
+    var st = try inst.load();
+    const ans = try routes.submitAnswer(a, &st, tk, inst.verdict, inst.topics);
+    try std.testing.expectEqual(@as(u64, 400), ans.getUint("status").?);
+}
+
 /// A token world under the strict rule (a transfer must spend a coin of the topic): F funding (mined
 /// at 1), t1 a mint from F admitted unmined, A spending t1's token admitted unmined.
 const HeldA = struct { k: Keys, f: Fund, t1: Spent, sa: Spent };
@@ -3716,16 +3846,16 @@ test "the proof wins (0.26.0, D4): a subject the chain state marks rejected is a
     // Mined at 2: the BEEF with its proof, submitted again (the public row).
     const m2 = try minedAlone(a, f.h1, 2, t);
     try inst.headers(&.{&m2.header});
-    try std.testing.expect((try inst.admits(m2.beef)) == null);
-    const tk = try inst.take(m2.beef);
+    const tk = try inst.submittedWith(.{ .bytes = m2.beef });
     try std.testing.expect(tk.stepped.admitted);
     var ch = try inst.chain();
     try std.testing.expectEqual(c.state.Status.proven, try ch.status(t.txid));
     try std.testing.expect(try inst.applied(t.txid));
-    // Answered BRC-22's STEAK from the state.
+    // Answered BRC-22's STEAK from the door's verdict (O2-1).
     var st = try inst.load();
-    const ans = try routes.submitAnswer(a, &st, tk, inst.topics);
+    const ans = try routes.submitAnswer(a, &st, tk, inst.verdict, inst.topics);
     try std.testing.expectEqual(@as(u64, 200), ans.getUint("status").?);
+    try std.testing.expectEqualStrings("{\"tm_demo\":{\"outputsToAdmit\":[0],\"coinsToRetain\":[],\"coinsRemoved\":[]}}", ans.getBytes("body").?);
 }
 
 
