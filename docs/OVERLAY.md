@@ -1,44 +1,48 @@
 # Overlay services in the VM (0.28.0)
 
-> **skein next (build C, SPEC.md section 7).** What follows below describes 0.28.1 where it
-> differs from this note; this note is the current shape.
+> **skein next, step 1 (WP-O1, 2026-12-01: the overlay judges at the callback).** What follows
+> below describes earlier shapes where it differs from this note; this note is the current shape.
 >
-> - Every BEEF enters through the chain app. Two request rows, both content-proven (`role:
->   "anyone"`), the body just the BEEF, no topics handed in (every served topic judges):
->   `/overlay/submit` (checks `chain.beef`, `overlay.admits`; refused unless a topic admits it
->   now, nothing persisted; judged ONCE, at the door: the check puts its verdict record — the
->   submit event plus the walk's `undecided`, `rejected`, `declined` — the kernel lists it in the
->   entry's `door.blocks`, the step admits from it; answered BRC-22's STEAK from the verdict) and `/overlay/sync` (checks `chain.beef`; may
->   be left undecided; answered `{txid, verdict}`). The chain stage's `recheck` re-checks the
->   spends at COMMIT (2026-11-30); the submit row has no row recheck. The sync row's recheck
->   `overlay.unjudged` (F1, 2026-11-30): a delivery whose subject every served topic applied, or
->   judged (applied, declined or undecided) with no other transaction in its BEEF unjudged here, is
->   refused 409 `ERR_JUDGED` at COMMIT, nothing written — decided from the overlay's own record;
->   a delivery whose BEEF proves a transaction the chain state holds without a proof (unproven or
->   rejected) is never refused as a repeat.
-> - The chain stage records the BEEF before the handler (2026-11-30); the handler only reads the
->   chain state and calls no `ingest` for its arrival. The overlay judges what its own record says
->   it has not judged (per topic `applied` or `declined`, or `undecided` — never the chain app's
->   holdings), then brings its records in line with the chain once directly and subscribes the
->   same work (`chainTx`) to each judged transaction's later `chain/tx/<txid>` facts. A topic's `MissingParents` leaves the transaction **undecided**: recorded,
->   marked (`pending` `undecided: true`), the fact `{verdict: "undecided"}`. A held-but-undecided
->   source is unheld to the topic (so its child is undecided too); a repeated delivery of an
->   undecided transaction with nothing new is refused (above). When the overlay admits a transaction, each held
->   spender recorded as undecided gets one launched re-judge step (`{fn: "rejudge", txid}`; one
->   transaction per step).
-> - Gone: the pause (`rest`, `wakes`, `wait`, the HTTP wait), self-messages, answers to a
->   submitter, the publish request and `gossip.zig`, the box rows, the filters map, off-chain
->   values on the public row, `X-Topics`, `config.overlay.gossip`, `missingParents` /
->   `heldParents` / `verifyDecoded` / `atomicFor` / `spentInput` (the last is the chain stage's
->   `recheck` now).
+> - The overlay instance holds no chain app. A BEEF reaches the install's chain node through the
+>   instance's own check (`chain.beef`, the kernel's chain service, WP-K5); the node proves it,
+>   claims its inputs, records and broadcasts it. Then the node's EVENT reaches the overlay, in the
+>   node's order, as an entry of the overlay's own log: the event row `overlay/chain` (service
+>   `chain`), handler fn `heard`. The event (skein-chain WP-C1) lists what changed — per
+>   transaction its status (`pending`, `seen`, `mined` with height, block and offset, `rejected`
+>   with reason and cause) — and carries the transactions' blocks; the kernel lists them as the
+>   instance's own. (The manifest's rows change in WP-O2: until then `etc/app.json` still names
+>   the old `submit` / `syncIntake` handlers and the `unjudged` recheck, which are gone.)
+> - **The topic manager runs once per (topic, transaction), at the first event naming it** that the
+>   overlay's own record says that topic has not judged (applied, declined, undecided here, or
+>   carried by its `pending` context). Later events only align: mined places, a reorg puts it back
+>   in the tail, rejected unwinds, a proof after a rejection admits again. A first change that is
+>   `rejected` is the verdict `rejected` and nothing else (no context, no `declined`), so a later
+>   proof is its first judgement.
+> - **A step reads only what its instance holds**: its own records and the blocks the node's events
+>   carried — never the node's state. New maps: `heard` (txid → the node's last word on it: what
+>   "held", "mined where" and "rejected" mean to a step), `consumed` (topic ‖ outpoint ‖ spender: one
+>   row per input of every transaction the topic applied — `counted`), `waiting` (parent ‖ child: a
+>   row under every input source of a transaction left undecided). The header exception (11-30)
+>   stays for the anchors: the header map and headers at the root the event names (`headers`).
+>   Reads (unlogged) may read the node's current state.
+> - **Undecided**: a topic's `MissingParents` marks the transaction undecided (`pending` `undecided:
+>   true`, the fact `{verdict: "undecided"}`) and it waits in `waiting`; a source not heard here, or
+>   undecided here, is unheld to the topic. When the overlay admits a transaction, its `waiting` rows
+>   are taken and each child still undecided gets one launched re-judge step (`{fn: "rejudge", txid,
+>   headers}`: one transaction per step, the launching step's header map root). No subscription to
+>   a parent.
+> - Gone: `chainTx` and every `on("chain/tx/<txid>")` subscription; the in-VM `intake` and the
+>   overlay's `ingest` wiring (a validator registers at the node, step 3); the request handlers
+>   `submit` / `syncIntake` and their answers (WP-O2's `submitted` / `synced` read rows answer from
+>   the overlay's records); the door verdict path (`walkedOf`, `verdictIn`); F1 (`unjudged`,
+>   ERR_JUDGED: a repeated registration is the node's `ERR_KNOWN`); the applied record's `beef` and
+>   the context's `beef` / `offChainValues` (the overlay is handed no BEEF; a record names only blocks
+>   the instance holds; a lookup's BEEF is assembled from the node's state).
+> - Kept until WP-O2: the check `overlay.admits` (it reads the node's state, judges the BEEF, puts its
+>   verdict record); WP-O2 makes it the lenient gate.
 > - The `admitted` verdict fact carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`; the
->   host announces. `subscribe {topic}` / `unsubscribe {topic}` are membership only.
-> - Commands are request rows with `role: "root"` (`/overlay/register` checks `chain.beef`: its
->   `seed` is taken in in that step); reads are read rows with `role: "anyone"`
->   (`/overlay/lookup`, the listings and documentation, `/overlay/holds`, `/overlay/anchors`,
->   `/overlay/admitted`, `/overlay/syncFrame`).
-> - The in-VM `intake` refuses a would-be-undecided swap before recording (`{state:
->   "undecided", waiting}`).
+>   host announces. Commands are request rows with `role: "root"`; reads are read rows with `role:
+>   "anyone"`.
 
 
 An overlay is an app (skein docs/APPS.md §6). It judges transactions with

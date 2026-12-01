@@ -33,7 +33,7 @@ const Store = c.store.Store;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
-/// The overlay's state as a step loads it (engine_vm.zig `load`): `head` the CID it loaded.
+/// The overlay's state as a step loads it (engine_vm.zig `loadStep`: no chain state, WP-O1): `head` the CID it loaded.
 pub const Loaded = struct { st: state.State, head: ?[]const u8 };
 
 /// What a registration reads and writes: the store and heads, the calls of topic and lookup

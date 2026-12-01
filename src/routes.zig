@@ -6,10 +6,6 @@
 //!                     BEEF's subject now — judged once, here: the step admits from that record
 //!                     (O2-1) — else {reject: {status: 422, code: "ERR_NOT_ADMITTED", reason}} —
 //!                     undecided too; nothing persists
-//!   unjudged          the recheck `<app>.unjudged` on `/<app>/sync` (F1; at COMMIT, read only):
-//!                     {pass: {}} unless the overlay judged everything in the delivery already (its
-//!                     own record) and the BEEF proves nothing the chain state holds unproven —
-//!                     then {reject: {status: 409, code: "ERR_JUDGED", reason}}, nothing written
 //!   lookup            read row `/<app>/lookup` (POST, JSON {service, query}) → {type: "output-list",
 //!                     outputs: [{beef, outputIndex, context?}]}; X-Aggregation: yes → the compact form
 //!   listTopicManagers, listLookupServiceProviders        read rows `/<app>/listTopicManagers`, …
@@ -18,8 +14,6 @@
 //!   anchors (?topic=…&heights=…), admitted (?topic=…&fromHeight=…&toHeight=…&limit=…)   read rows
 //!   sync              read row `/<app>/syncFrame` (0.15.0): the request body one dag-cbor frame of the
 //!                     sync protocol, the answer one frame (`syncAnswer`)
-//!   intake            in-VM, from a program of the instance in its step (skein-amm's amm-validator):
-//!                     {app, beef, topics, offChainValues?} → the verdict (submit.zig `intake`)
 //!   register / deregister / registerLookup / deregisterLookup   in-VM, from a program of the
 //!                     instance in its step (registry.zig `byCall`) → {fn, result} | {fn, error}
 //!
@@ -188,13 +182,10 @@ pub fn call(a: Allocator, call_in: Value) !void {
     const arg = try vm.callArg(a, call_in);
     // 0.18.0 (skein-overlay#10): a registration by a program of the instance, in its step.
     if (registry.isRegistration(func)) return vm.answer(a, try registry.byCall(a, ev_.effects(), call_in, func, arg));
-    // 0.28.0: a program of the instance's submission in its own step (submit.zig `intake`).
-    if (eql(u8, func, "intake")) return vm.answer(a, try intakeCall(a, call_in, arg));
     // The topics, lookup services and programs: the app record's (#72, config.zig: the app the
     // row's handler names), else the genesis's.
     const in = try ev_.configured(a, call_in, arg);
     if (eql(u8, func, "admits")) return vm.answer(a, try admitsCheck(a, in, arg));
-    if (eql(u8, func, "unjudged")) return vm.answer(a, try unjudgedCheck(a, in, arg));
     const out = if (eql(u8, func, "lookup"))
         try lookup(a, in, arg)
     else if (eql(u8, func, "listTopicManagers"))
@@ -239,25 +230,6 @@ pub fn admitsCheck(a: Allocator, in: Value, arg: Value) !Value {
     }) } }}) };
 }
 
-/// `<app>.unjudged` (F1, build-review-2026-11-30 item 4): the sync row's recheck, at COMMIT, at the
-/// tip, read only. The package's body is the envelope chain.beef wrote (its blocks visible); passed
-/// unless the overlay judged everything in the delivery already by its own record and the BEEF
-/// proves nothing the chain state holds unproven (submit.zig `judgedAlready`) → {pass: {}} |
-/// {reject: {status: 409, code: "ERR_JUDGED", reason}}. Puts nothing.
-pub fn unjudgedCheck(a: Allocator, in: Value, arg: Value) !Value {
-    const req = arg.get("request") orelse return reject(a, 400, "unjudged is a request row's recheck");
-    const body = (req.get("payload") orelse return reject(a, 400, "a request with no payload")).get("body") orelse Value.null;
-    const beef = submit_mod.Input.of(body) orelse return reject(a, 400, "the body is no BEEF envelope: chain.beef comes first on the row");
-    var st = try load(a, in);
-    const why = (try submit_mod.judgedAlready(a, &st, try calls.servedTopics(a, in), beef)) orelse
-        return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "pass", .value = .{ .map = &.{} } }}) };
-    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "reject", .value = .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "status", .value = .{ .uint = 409 } },
-        .{ .key = "code", .value = .{ .text = "ERR_JUDGED" } },
-        .{ .key = "reason", .value = .{ .text = why } },
-    }) } }}) };
-}
-
 fn reject(a: Allocator, status: u64, reason: []const u8) !Value {
     return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "reject", .value = .{ .map = try a.dupe(cbor.Entry, &.{
         .{ .key = "status", .value = .{ .uint = status } },
@@ -266,82 +238,6 @@ fn reject(a: Allocator, status: u64, reason: []const u8) !Value {
     }) } }}) };
 }
 
-/// The answer of `/<app>/submit` after the intake (BRC-22; B11 [D]: the door's verdict, whatever the
-/// admission came to): 400 when the chain app rejects the subject (never admitted, plan-K2 ruling
-/// Q4.2) or the body did not decode; else 200 with the STEAK of the verdict record (`verdict`, the
-/// submission's event): per served topic its judgement of the subject there (`coinsRemoved` the
-/// previous coins it does not retain), else — the topic judged it before the door, the verdict
-/// carrying none — its `applied` record, else empty.
-pub fn submitAnswer(a: Allocator, st: *State, t: submit_mod.Taken, verdict: ?Value, topics: []const []const u8) !Value {
-    if (t.outcome == .rejected) if (t.reason) |why| if ((try st.ch.holds(t.txid)) == false or (try st.ch.status(t.txid)) == .rejected) return failure(a, 400, why);
-    const v = verdict orelse return emptySteak(a, topics);
-    const js = v.getArray("topics") orelse return error.BadEvent;
-    const entries = try a.alloc([3][]const u64, topics.len);
-    for (topics, entries) |t_, *e| {
-        e.* = .{ &.{}, &.{}, &.{} };
-        for (js) |j| {
-            if (!eql(u8, j.getText("topic") orelse "", t_)) continue;
-            const retain = try uintsJson(a, j.getArray("coinsToRetain") orelse &.{});
-            var removed: std.ArrayList(u64) = .empty;
-            for (try uintsJson(a, j.getArray("previousCoins") orelse &.{})) |p| if (std.mem.indexOfScalar(u64, retain, p) == null) try removed.append(a, p);
-            e.* = .{ try uintsJson(a, j.getArray("outputsToAdmit") orelse &.{}), retain, removed.items };
-            break;
-        } else if (try st.appliedRecord(t_, t.txid)) |rec| {
-            e.* = .{ try uintsJson(a, rec.getArray("outputsToAdmit") orelse &.{}), try uintsJson(a, rec.getArray("coinsToRetain") orelse &.{}), try uintsJson(a, rec.getArray("coinsRemoved") orelse &.{}) };
-        }
-    }
-    return respond(a, 200, "application/json", try jsonOf(a, Steak{ .topics = topics, .entries = entries }));
-}
-
-/// The answer of `/<app>/sync` after the intake: `{txid, verdict: admitted | undecided | repeated |
-/// rejected, reason?}` (dag-cbor).
-pub fn syncIntakeAnswer(a: Allocator, t: submit_mod.Taken) !Value {
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(t.txid)) } },
-        .{ .key = "verdict", .value = .{ .text = @tagName(t.outcome) } },
-    });
-    if (t.reason) |r| try es.append(a, .{ .key = "reason", .value = .{ .text = r } });
-    return cborAnswer(a, 200, .{ .map = es.items });
-}
-
-/// A call that admitted ended (the in-VM `intake`): the records it wrote kept, the beats
-/// re-declared, the state saved (the head advanced when it changed), its result record kept — all
-/// the calling step's.
-fn callTail(a: Allocator, in: Value, loaded: anytype, op: []const u8, done: ?submit_mod.Stepped) !void {
-    const engine = @import("engine.zig");
-    var fields: std.ArrayList(cbor.Entry) = .empty;
-    if (done) |d| try engine.steppedFields(a, d, &fields);
-    const beats = try engine.emitBeats(a, in, &loaded.st);
-    if (beats > 0) try fields.append(a, .{ .key = "beats", .value = .{ .uint = beats } });
-    const new_state = try loaded.st.save();
-    if (loaded.head == null or !eql(u8, loaded.head.?, new_state)) try vm.advance(try ev_.stateHead(a, in), new_state);
-    try fields.append(a, .{ .key = "state", .value = .{ .cid = new_state } });
-    try vm.keep(try vm.store().putValue(a, try registry.resultRecord(a, op, fields.items)));
-}
-
-/// fn "intake" (0.28.0): a program of the instance's submission in its own step, run as every
-/// submission is (submit.zig `intake`) and answered with the verdict. `args.app` names the app whose
-/// overlay it is; its configuration is that app's record, its engine the role `overlay`. The writes
-/// are the engine's own scope's (the kernel's rule for a callee). A kernel call (no step) is refused:
-/// it writes.
-fn intakeCall(a: Allocator, call_in: Value, arg: Value) !Value {
-    const sv = call_in.get("step") orelse return error.IntakeWrites;
-    const app = arg.getText("app") orelse return error.IntakeNamesNoApp;
-    const match = try mapOf(a, &.{.{ .key = "match", .value = try mapOf(a, &.{.{ .key = "app", .value = .{ .text = app } }}) }});
-    if ((try config.matchedApp(a, ev_.heads(), vm.store(), call_in, match)) == null) return error.NoOverlayEngine;
-    const in = try ev_.configured(a, call_in, match);
-    var loaded = try ev_.load(a, in);
-    loaded.st.now = @intCast(sv.getUint("at") orelse 0);
-    const cx = submit_mod.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(in), .st = &loaded.st, .in = in };
-    const got = try submit_mod.intake(cx, arg);
-    try callTail(a, in, &loaded, "intake", got.done);
-    return got.result;
-}
-
-fn mapOf(a: Allocator, es: []const cbor.Entry) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, es) };
-}
 
 /// BRC-22's STEAK: `{<topic>: {outputsToAdmit, coinsToRetain, coinsRemoved}}`.
 const Steak = struct {
@@ -414,7 +310,7 @@ fn lookup(a: Allocator, in: Value, req: Value) !Value {
             if (eql(u8, &t, &txid)) break;
         } else try txids.append(a, txid);
     }
-    try out.appendSlice(a, try state.beefOfMany(st.ch, txids.items));
+    try out.appendSlice(a, try state.beefOfMany(try st.chainRead(), txids.items));
     return respond(a, 200, "application/octet-stream", out.items);
 }
 
@@ -468,7 +364,7 @@ fn holds(a: Allocator, in: Value, req: Value) !Value {
 /// build one (an ancestor it does not hold).
 pub fn heldAnswer(a: Allocator, st: *State, h: state.Held) !Value {
     const v = try heldValue(a, h);
-    const bytes = state.beefFor(st.ch, h.txid) catch return v;
+    const bytes = state.beefFor(try st.chainRead(), h.txid) catch return v;
     return .{ .map = try std.mem.concat(a, cbor.Entry, &.{ v.map, &.{.{ .key = "beef", .value = .{ .text = try vm.hexAlloc(a, bytes) } }} }) };
 }
 
@@ -715,7 +611,7 @@ fn syncTx(a: Allocator, st: *State, served_topics: []const []const u8, req: Valu
         .{ .key = "txid", .value = .{ .text = txid_hex } },
     });
     if (try st.holds(served_topics, txid)) |h| {
-        if (state.beefFor(st.ch, h.txid)) |bytes| {
+        if (state.beefFor(try st.chainRead(), h.txid)) |bytes| {
             try es.append(a, .{ .key = "beef", .value = .{ .bytes = bytes } });
         } else |_| {}
     }
