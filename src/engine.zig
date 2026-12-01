@@ -4,7 +4,7 @@
 //! (`intake`, the registrations by call); stepped, it is:
 //!
 //!   request /<app>/submit     handler `submit` (role anyone, checks chain.beef + <app>.admits; no
-//!                             recheck: the chain stage's confirm): the body is the envelope chain.beef wrote — the
+//!                             recheck: the chain stage's recheck): the body is the envelope chain.beef wrote — the
 //!                             intake (submit.zig `take`): the chain stage recorded it before this
 //!                             handler (no `ingest` here); judged once, at the door: the check's
 //!                             verdict record found in the entry's door.blocks, admitted from it

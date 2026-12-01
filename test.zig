@@ -2247,7 +2247,7 @@ test "a parent admitted at its intake (0.28.0: nothing in flight, skein-overlay#
 
 
 
-test "the manifest (skein next, SPEC 3 and 7): the two content-proven request rows with their checks and no recheck (the chain stage's confirm), the commands with role root, the reads with role anyone; no row of the old forms" {
+test "the manifest (skein next, SPEC 3 and 7): the two content-proven request rows with their checks and no recheck (the chain stage's recheck), the commands with role root, the reads with role anyone; no row of the old forms" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2267,7 +2267,7 @@ test "the manifest (skein next, SPEC 3 and 7): the two content-proven request ro
     try std.testing.expectEqualStrings("request", sub.get("kind").?.string);
     try std.testing.expectEqualStrings("anyone", sub.get("role").?.string);
     try expectStrings(sub.get("checks").?, &.{ "chain.beef", "overlay.overlay.admits" });
-    // The chain stage (2026-11-30): the spends are re-checked by the chain app's `confirm`, not a row's recheck.
+    // The chain stage (2026-11-30): the spends are re-checked by the chain app's `recheck` (the chain stage's), not a row's recheck.
     try std.testing.expect(sub.get("recheck") == null);
     try std.testing.expectEqualStrings("overlay.overlay.submit", sub.get("handler").?.string);
     const syn = (try manifestRow(a, "/overlay/sync")).?;
@@ -3358,7 +3358,7 @@ test "decided with what is here (0.19.0): a mined funding-only transaction and a
     _ = try inst.submitted(try atomic(a, s1));
     _ = try inst.ingest(try atomic(a, s1));
     try std.testing.expect(try inst.applied(s1.txid)); // 0.28.0: admitted at intake
-    // skein next: the second spend of a held coin is the chain stage's (its `confirm`, at COMMIT,
+    // skein next: the second spend of a held coin is the chain stage's (its `recheck`, at COMMIT,
     // before any entry: skein-chain's test); the topic's judgement alone (0.26.0: spent-ness
     // is chain state) still sees the coin — decided, never undecided.
     const s2 = try spend(a, &mint.tx, 0, &.{.{ 2, &x.k.token }}, x.k.priv);
@@ -3771,7 +3771,7 @@ fn provenAgainstHeld(a: Allocator) !void {
     const sb = try spend(a, &x.t1.tx, 0, &.{.{ 2, &x.k.token }}, x.k.priv);
     const m2 = try minedAlone(a, x.f.h1, 2, sb);
     try inst.headers(&.{&m2.header});
-    // Not refused (proven: the chain stage's confirm passes a mined one), and judged WITH the coin: B's token
+    // Not refused (proven: the chain stage's recheck passes a mined one), and judged WITH the coin: B's token
     // output admitted, the coin retained (the sync row's intake).
     const r = try inst.take(m2.beef);
     try std.testing.expectEqual(submit.Outcome.admitted, r.outcome);
@@ -3892,7 +3892,7 @@ test "the in-VM intake (0.28.0, David 2026-11-11): a program of the instance han
     try std.testing.expectEqual(n, inst.count("identify"));
 
     // A spend of t1's token: admitted. (skein next: a second spender of a held coin is refused by the
-    // chain stage's `confirm` at the arrival's COMMIT, not by the intake.)
+    // chain stage's `recheck` at the arrival's COMMIT, not by the intake.)
     try std.testing.expectEqualStrings("admitted", (try inst.intake(try submitArgs(a, try atomic(a, x.t2)))).getText("state").?);
     const calls1 = inst.wire_.ingested.items.len;
 

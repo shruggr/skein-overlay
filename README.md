@@ -9,7 +9,7 @@
 >   now, nothing persisted; judged ONCE, at the door: the check puts its verdict record — the
 >   submit event plus the walk's `undecided`, `rejected`, `declined` — the kernel lists it in the
 >   entry's `door.blocks`, the step admits from it; answered BRC-22's STEAK from the verdict) and `/overlay/sync` (checks `chain.beef`; may
->   be left undecided; answered `{txid, verdict}`). No row recheck: the chain stage's `confirm`
+>   be left undecided; answered `{txid, verdict}`). No row recheck: the chain stage's `recheck`
 >   re-checks the spends at COMMIT (2026-11-30).
 > - The chain stage records the BEEF before the handler (2026-11-30); the handler only reads the
 >   chain state and calls no `ingest` for its arrival. The overlay judges what its own record says
@@ -25,7 +25,7 @@
 >   submitter, the publish request and `gossip.zig`, the box rows, the filters map, off-chain
 >   values on the public row, `X-Topics`, `config.overlay.gossip`, `missingParents` /
 >   `heldParents` / `verifyDecoded` / `atomicFor` / `spentInput` (the last is the chain stage's
->   `confirm` now).
+>   `recheck` now).
 > - The `admitted` verdict fact carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`; the
 >   host announces. `subscribe {topic}` / `unsubscribe {topic}` are membership only.
 > - Commands are request rows with `role: "root"` (`/overlay/register` checks `chain.beef`: its
