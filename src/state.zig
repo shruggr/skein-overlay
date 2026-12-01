@@ -417,7 +417,7 @@ pub const State = struct {
     /// The input indices of `tx` that spend an output the topic admitted: BRC-22's `previousCoins`.
     /// 0.26.0 (David 2026-11-09: "spent-ness is chain state, not topic state"): the topic's judgement
     /// alone — another held spender of the output does not take it out (an unproven conflicting
-    /// transaction never gets here, refused at COMMIT by the chain app's `chain.unspent`; a proven one wins: its proof).
+    /// transaction never gets here, refused at COMMIT by the chain stage's `confirm`; a proven one wins: its proof).
     pub fn previousCoins(self: *State, t: []const u8, tx: Transaction) ![]u32 {
         return self.previousCoinsWith(t, tx, &.{});
     }

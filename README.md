@@ -5,10 +5,10 @@
 >
 > - Every BEEF enters through the chain app. Two request rows, both content-proven (`role:
 >   "anyone"`), the body just the BEEF, no topics handed in (every served topic judges):
->   `/overlay/submit` (checks `chain.beef`, `overlay.admits`; recheck `chain.unspent`; refused
->   unless a topic admits it now, nothing persisted; answered BRC-22's STEAK) and `/overlay/sync`
->   (checks `chain.beef`; recheck `chain.unspent`; may be left undecided; answered `{txid,
->   verdict}`).
+>   `/overlay/submit` (checks `chain.beef`, `overlay.admits`; refused unless a topic admits it
+>   now, nothing persisted; answered BRC-22's STEAK) and `/overlay/sync` (checks `chain.beef`; may
+>   be left undecided; answered `{txid, verdict}`). No row recheck: the chain stage's `confirm`
+>   re-checks the spends at COMMIT (2026-11-30).
 > - In the step the chain app records the BEEF first (an in-VM call of its `ingest`), then the
 >   overlay judges. A topic's `MissingParents` leaves the transaction **undecided**: recorded,
 >   marked (`pending` `undecided: true`), the fact `{verdict: "undecided"}`. A held-but-undecided
@@ -19,8 +19,8 @@
 > - Gone: the pause (`rest`, `wakes`, `wait`, the HTTP wait), self-messages, answers to a
 >   submitter, the publish request and `gossip.zig`, the box rows, the filters map, off-chain
 >   values on the public row, `X-Topics`, `config.overlay.gossip`, `missingParents` /
->   `heldParents` / `verifyDecoded` / `atomicFor` / `spentInput` (the last is the chain app's
->   `chain.unspent` now).
+>   `heldParents` / `verifyDecoded` / `atomicFor` / `spentInput` (the last is the chain stage's
+>   `confirm` now).
 > - The `admitted` verdict fact carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`; the
 >   host announces. `subscribe {topic}` / `unsubscribe {topic}` are membership only.
 > - Commands are request rows with `role: "root"` (`/overlay/register` checks `chain.beef`: its

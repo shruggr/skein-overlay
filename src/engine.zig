@@ -3,12 +3,12 @@
 //! documentation, `holds`, `anchors`, `admitted`, the sync read, `lookup`) and its in-VM entries
 //! (`intake`, the registrations by call); stepped, it is:
 //!
-//!   request /<app>/submit     handler `submit` (role anyone, checks chain.beef + <app>.admits,
-//!                             recheck chain.unspent): the body is the envelope chain.beef wrote — the
+//!   request /<app>/submit     handler `submit` (role anyone, checks chain.beef + <app>.admits; no
+//!                             recheck: the chain stage's confirm): the body is the envelope chain.beef wrote — the
 //!                             intake (submit.zig `take`): the chain app records it, the overlay
 //!                             judges and admits; answered BRC-22's STEAK
-//!   request /<app>/sync       handler `syncIntake` (role anyone, checks chain.beef, recheck
-//!                             chain.unspent): what the host fetched from a peer, the same intake, and
+//!   request /<app>/sync       handler `syncIntake` (role anyone, checks chain.beef; no recheck):
+//!                             what the host fetched from a peer, the same intake, and
 //!                             it may be left undecided; answered {txid, verdict}
 //!   request /<app>/register,  handlers `register`, `deregister`, `registerLookup`, `deregisterLookup`
 //!   …                         (role root): body dag-cbor {topic, program} / {topic} / {service,
