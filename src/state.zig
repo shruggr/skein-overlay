@@ -103,7 +103,8 @@ pub const Instructions = topic.Instructions;
 pub const Chain = c.state.State;
 pub const Network = c.chain.Network;
 
-/// The head the chain state lives under: the chain app's (its name is `chain`).
+/// The head the chain state lives under in an instance with its own chain app. WP-O2: the overlay
+/// reads it nowhere (a read asks the `chain` import for the node's current root, `openRead`).
 pub const chain_head = "chain/state";
 
 pub const map_names = [_][]const u8{ "admitted", "applied", "pending", "views", "ancillary", "mined", "placed", "anchors", "tips", "declined", "heard", "consumed", "waiting" };
@@ -115,8 +116,9 @@ const MEntry = std.meta.Elem(@FieldType(MV, "map"));
 /// A transaction's status as the node's callback last told it (`heard`).
 pub const HeardStatus = enum { pending, seen, mined, rejected };
 
-/// The `heard` row of a transaction: its status, and where it is mined (`mined`).
-pub const Heard = struct { status: HeardStatus, place: ?Placed = null };
+/// The `heard` row of a transaction: its status, where it is mined (`mined`), and the node's reason
+/// (`rejected`, `seen`; WP-O2: the answer reads `submitted` / `synced` give it).
+pub const Heard = struct { status: HeardStatus, place: ?Placed = null, reason: ?[]const u8 = null };
 
 /// A transaction's place in its block, as the chain state proves it (`mined`, `placed`).
 pub const Placed = struct { height: u32, offset: u64, block: [32]u8 };
@@ -325,6 +327,16 @@ pub fn subjectOf(a: Allocator, s: Store, txid: [32]u8) !Subject {
     return .{ .txid = txid, .cid = tc, .tx = Transaction.parse(a, raw) catch return error.InvalidBeef };
 }
 
+/// A READ's state (WP-O2): the overlay's own state record `own` (null: a new one) over the chain state
+/// at `chain_root`, read only — an unlogged read's `chain` import answer, the node's CURRENT state (null:
+/// none yet: an empty chain state). Its blocks are read through `s` (on a view of the instance the host
+/// falls back to the node's set). Never in a step.
+pub fn openRead(a: Allocator, s: Store, own: ?[]const u8, chain_root: ?[]const u8, network: Network) !State {
+    const ch = try a.create(Chain);
+    ch.* = try c.open(a, s, chain_root, network);
+    return State.load(a, s, own, ch);
+}
+
 pub const State = struct {
     arena: Allocator,
     store: Store,
@@ -462,7 +474,7 @@ pub const State = struct {
     pub fn heardOf(self: *State, txid: [32]u8) !?Heard {
         const v = (try self.map("heard").get(&txid)) orelse return null;
         const status = std.meta.stringToEnum(HeardStatus, MV.str(v.get("status")) orelse return error.BadIndex) orelse return error.BadIndex;
-        var out: Heard = .{ .status = status };
+        var out: Heard = .{ .status = status, .reason = MV.str(v.get("reason")) };
         if (status == .mined) {
             const h = MV.intOf(v.get("height")) orelse return error.BadIndex;
             const o = MV.intOf(v.get("offset")) orelse return error.BadIndex;
@@ -1258,46 +1270,6 @@ pub fn decode(a: Allocator, s: Store, by: ?JudgedBy, bytes: []const u8) !Decoded
         try txs.append(a, .{ .txid = e.txid, .raw = raw });
     }
     return .{ .subject = subject, .txs = txs.items, .nodes = nodes.items, .bumps = bumps.items, .proven = proven.items, .txid_only = txid_only.items };
-}
-
-/// A submission the kernel's door decoded (shruggr/skein#121, #146): its envelope `{form, beef:
-/// <pointer record>, subject?, vout?}` and the pointer record it names, read. The transactions are
-/// blocks in the store already; every BUMP was checked against the chain state's headers at the
-/// door, so `proven` names the transactions its BUMPs prove (the record's `proves`) and nothing is
-/// proven again (`verifyDecoded`'s `door`). The subject is the envelope's (an Atomic, Outpoint or
-/// Subject BEEF), else the record's last transaction (skein-sdk `record.subjectOf`). A txid-only
-/// subject is refused. The transactions are sorted parents-first (`parentsFirst`); the record keeps
-/// the wire's order. The chain stage (plan B10): every raw entry but the subject that the overlay
-/// judged already for every topic in question (`by`) is read as its txid-only entry (its block not
-/// read), as `decode` does; the chain app's holdings are not consulted.
-pub fn decodeRecord(a: Allocator, s: Store, judged: ?JudgedBy, envelope: Value) !Decoded {
-    const env = c.record.envelopeOf(envelope) orelse return error.InvalidBeef;
-    const rec = s.getValue(a, env.beef) catch return error.InvalidBeef;
-    if (!c.record.isRecord(rec)) return error.InvalidBeef;
-    const subject = c.record.subjectOf(env, rec) orelse return error.InvalidBeef;
-    const tv = rec.getArray("txs") orelse return error.InvalidBeef;
-    const marks = rec.getArray("marks") orelse return error.InvalidBeef;
-    if (marks.len != tv.len) return error.InvalidBeef;
-    const by = c.record.provenBy(a, rec) catch return error.InvalidBeef;
-    const bv = rec.getArray("bumps") orelse &.{};
-    var txs: std.ArrayList(DecodedTx) = .empty;
-    var proven: std.ArrayList(Proven) = .empty;
-    var txid_only: std.ArrayList([32]u8) = .empty;
-    var has_subject = false;
-    for (tv, marks, by) |t, m, p| {
-        const tc = if (t == .cid) t.cid else return error.InvalidBeef;
-        const txid = store_mod.bitcoinHash(tc) orelse return error.InvalidBeef;
-        if (m == .text or (!std.mem.eql(u8, &txid, &subject) and judged != null and try judged.?.all(txid))) {
-            try txid_only.append(a, txid);
-            continue;
-        }
-        const raw = s.get(a, tc) catch return error.InvalidBeef;
-        try txs.append(a, .{ .txid = txid, .raw = raw });
-        has_subject = has_subject or std.mem.eql(u8, &txid, &subject);
-        if (p) |i| try proven.append(a, .{ .txid = txid, .height = @intCast(bv[i].getUint("height") orelse return error.InvalidBeef), .pos = .{ .depth = 0, .offset = 0 } });
-    }
-    if (!has_subject) return error.InvalidBeef; // a txid-only subject
-    return .{ .subject = subject, .txs = try parentsFirst(a, txs.items), .nodes = &.{}, .bumps = &.{}, .proven = proven.items, .txid_only = txid_only.items };
 }
 
 /// The decoders' "already judged" (plan B10): the overlay's own record of the topics in question.

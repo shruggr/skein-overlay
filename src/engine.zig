@@ -1,7 +1,8 @@
 //! overlay: the overlay engine (issues #36, #50, #57; re-split by skein #79; skein next, SPEC.md
-//! section 7; step 1, WP-O1). Called, it is the overlay's checks and reads (routes.zig: `admits`, the
-//! listings and documentation, `holds`, `anchors`, `admitted`, the sync read, `lookup`) and the
-//! registrations by call; stepped, it is:
+//! section 7; step 1, WP-O1, WP-O2). Called, it is the overlay's checks and reads (routes.zig:
+//! `admits` — the lenient gate —, the answer reads `submitted` and `synced`, the listings and
+//! documentation, `holds`, `anchors`, `admitted`, the sync read, `lookup`) and the registrations by
+//! call; stepped, it is:
 //!
 //!   event overlay/chain       handler `heard` (the node's callback, service `chain`; WP-O1): the
 //!                             install's chain node's event for the transactions this instance

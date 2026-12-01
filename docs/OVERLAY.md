@@ -1,6 +1,6 @@
 # Overlay services in the VM (0.28.0)
 
-> **skein next, step 1 (WP-O1, 2026-12-01: the overlay judges at the callback).** What follows
+> **skein next, step 1 (WP-O1, WP-O2, 2026-12-01: the overlay judges at the callback; its rows).** What follows
 > below describes earlier shapes where it differs from this note; this note is the current shape.
 >
 > - The overlay instance holds no chain app. A BEEF reaches the install's chain node through the
@@ -10,8 +10,18 @@
 >   `chain`), handler fn `heard`. The event (skein-chain WP-C1) lists what changed — per
 >   transaction its status (`pending`, `seen`, `mined` with height, block and offset, `rejected`
 >   with reason and cause) — and carries the transactions' blocks; the kernel lists them as the
->   instance's own. (The manifest's rows change in WP-O2: until then `etc/app.json` still names
->   the old `submit` / `syncIntake` handlers and the `unjudged` recheck, which are gone.)
+>   instance's own.
+> - **The rows (WP-O2, `etc/app.json`)**: `services: ["chain"]` (no `requires`). `/overlay/submit`
+>   and `/overlay/sync` have NO handler: submit's checks are `overlay.overlay.admits` (the lenient
+>   gate) then `chain.beef`, sync's `chain.beef`; both name the callback `overlay/chain` (the event
+>   row, `service: "chain"`, handler `heard`) and the read row the host answers the submitter from
+>   after the callback's commit: `/overlay/submitted` (BRC-22's STEAK from the overlay's own records;
+>   400 with the node's reason when the node rejected it; 404 when not heard here yet) and
+>   `/overlay/synced` (`{txid, verdict, reason?}`).
+> - **The lenient gate** (`overlay.overlay.admits`): refused (`ERR_NOT_ADMITTED`) only when the body
+>   is not a BEEF (400 / 422), no topic is served (422), or every served topic has judged the subject
+>   and took nothing (422). Anything else passes — a subject a topic cannot rule on yet too, a chain
+>   status is the node's to judge. It writes nothing and keeps no verdict.
 > - **The topic manager runs once per (topic, transaction), at the first event naming it** that the
 >   overlay's own record says that topic has not judged (applied, declined, undecided here, or
 >   carried by its `pending` context). Later events only align: mined places, a reorg puts it back
@@ -24,7 +34,9 @@
 >   row per input of every transaction the topic applied — `counted`), `waiting` (parent ‖ child: a
 >   row under every input source of a transaction left undecided). The header exception (11-30)
 >   stays for the anchors: the header map and headers at the root the event names (`headers`).
->   Reads (unlogged) may read the node's current state.
+>   Reads (unlogged) read the node's CURRENT state: the `chain` import (`{op: "state"}` → its root;
+>   the gate, the lookup program and the compact form's BEEF, `/holds`, `/admitted`, `/syncFrame`).
+>   `/anchors`, `submitted`, `synced` read none and do not ask.
 > - **Undecided**: a topic's `MissingParents` marks the transaction undecided (`pending` `undecided:
 >   true`, the fact `{verdict: "undecided"}`) and it waits in `waiting`; a source not heard here, or
 >   undecided here, is unheld to the topic. When the overlay admits a transaction, its `waiting` rows
@@ -38,8 +50,6 @@
 >   ERR_JUDGED: a repeated registration is the node's `ERR_KNOWN`); the applied record's `beef` and
 >   the context's `beef` / `offChainValues` (the overlay is handed no BEEF; a record names only blocks
 >   the instance holds; a lookup's BEEF is assembled from the node's state).
-> - Kept until WP-O2: the check `overlay.admits` (it reads the node's state, judges the BEEF, puts its
->   verdict record); WP-O2 makes it the lenient gate.
 > - The `admitted` verdict fact carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`; the
 >   host announces. Commands are request rows with `role: "root"`; reads are read rows with `role:
 >   "anyone"`.

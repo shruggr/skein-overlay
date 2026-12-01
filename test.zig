@@ -6,8 +6,9 @@
 //! (`chainStatus`, a proof, a reorg) reaches the overlay as one event (`hear`, `answer`). Every event
 //! is delivered as the kernel does (WP-K4): its blocks into the instance's own set, then the
 //! callback's step (`submit.heard`) over a STEP's state — the instance's own blocks and the host
-//! chain's headers only, no chain state, no edges. The check `overlay.admits` (until WP-O2) and the
-//! reads run over the node's state (unlogged). The tm_demo topic and the ls_demo lookup service are
+//! chain's headers only, no chain state, no edges. The gate `overlay.admits` (WP-O2: lenient) and the
+//! reads run over the node's chain state at the root the `chain` import would give (`state.openRead`,
+//! unlogged); the answer reads `submitted` / `synced` over the overlay's own records. The tm_demo topic and the ls_demo lookup service are
 //! called through a dispatch table in place of the VM's `call`; the facts and the launched re-judge
 //! steps are recorded. Checked: the topic runs once per (topic, transaction), at the first event
 //! naming it; later events align (placed, unwound, admitted again); undecided transactions wait in
@@ -421,8 +422,6 @@ const Instance = struct {
     ls_spec: lookup.Spec = ls.spec,
     /// The node's registrations (the chain stage at the node): each BEEF's subject, in order.
     recorded: std.ArrayList([32]u8) = .empty,
-    /// The verdict record the last passing `overlay.admits` check put (O2-1; until WP-O2).
-    verdict: ?Value = null,
     /// The node's events this instance heard, in order (their records).
     heard_events: std.ArrayList(Value) = .empty,
 
@@ -556,37 +555,36 @@ const Instance = struct {
 
     // ------------------------------------------------ the overlay
 
-    /// The public row's check `overlay.admits` (a call over a write cache of its own, dropped
-    /// afterwards; it reads the node's state): null when a served topic admits the BEEF now, else why not.
+    /// The public row's check `overlay.admits`, the lenient gate (WP-O2; a call over a write cache of
+    /// its own, dropped afterwards): the overlay's records over the node's chain state at the root the
+    /// `chain` import would answer (the node's current one, `state.openRead`). null: it passes; else why not.
     fn admits(self: *Instance, bytes: []const u8) !?[]const u8 {
-        return self.admitsWith(.{ .bytes = bytes });
+        return switch (try self.gateOf(.{ .bytes = bytes })) {
+            .pass => null,
+            .refused => |r| r.reason,
+        };
     }
-    fn admitsWith(self: *Instance, input: submit.Input) !?[]const u8 {
+    /// The gate over a request body as the check is handed it, the node's chain state at its current root.
+    fn gateOf(self: *Instance, body: Value) !submit.Gate {
+        return self.gateAt(body, self.node.root);
+    }
+    /// The gate with the chain state opened at `root` (what the `chain` import answered).
+    fn gateAt(self: *Instance, body: Value, root: ?[]const u8) !submit.Gate {
         var ovl = Overlay{ .inner = self.readStore(), .arena = self.a };
         self.current = ovl.store();
         defer self.current = self.ms.store();
-        const ch = try self.a.create(state.Chain);
-        ch.* = try c.open(self.a, ovl.store(), self.node.root, .regtest);
-        var st = try state.State.load(self.a, ovl.store(), self.ov_root, ch);
+        var st = try state.openRead(self.a, ovl.store(), self.ov_root, root, .regtest);
         st.now = self.now;
-        return switch (try submit.admits(self.a, self.caller(), &st, self.in, input)) {
-            .refused => |why| why,
-            .verdict => |v| {
-                self.verdict = v;
-                return null;
-            },
-        };
+        return submit.gate(self.a, self.caller(), &st, self.in, body);
     }
     /// The served topics' judgement of a BEEF against the state as it stands (read only, as the check).
     fn judgeOf(self: *Instance, bytes: []const u8) !submit.Walked {
         var ovl = Overlay{ .inner = self.readStore(), .arena = self.a };
         self.current = ovl.store();
         defer self.current = self.ms.store();
-        const ch = try self.a.create(state.Chain);
-        ch.* = try c.open(self.a, ovl.store(), self.node.root, .regtest);
-        var st = try state.State.load(self.a, ovl.store(), self.ov_root, ch);
+        var st = try state.openRead(self.a, ovl.store(), self.ov_root, self.node.root, .regtest);
         st.now = self.now;
-        const d = try submit.decodeInput(self.a, &st, self.topics, .{ .bytes = bytes });
+        const d = try submit.decodeBytes(self.a, &st, self.topics, bytes);
         return submit.judgeDecoded(self.a, self.caller(), &st, self.in, d, self.topics);
     }
 
@@ -606,9 +604,7 @@ const Instance = struct {
     /// A READ's state (an unlogged read, the test's assertions): over the node's chain state.
     fn load(self: *Instance) !state.State {
         self.current = self.ms.store();
-        const ch = try self.a.create(state.Chain);
-        ch.* = try c.open(self.a, self.readStore(), self.node.root, .regtest);
-        var st = try state.State.load(self.a, self.readStore(), self.ov_root, ch);
+        var st = try state.openRead(self.a, self.readStore(), self.ov_root, self.node.root, .regtest);
         st.now = self.now;
         return st;
     }
@@ -739,10 +735,9 @@ const Instance = struct {
         return false;
     }
 
-    /// The public row (until WP-O2): its check passes (a served topic admits it now), then the
-    /// registration and the callback (`take`): → what the callback did.
+    /// The public row (WP-O2): its gate passes, then the registration and the callback (`take`): →
+    /// what the callback did.
     fn submitted(self: *Instance, bytes: []const u8) !submit.Stepped {
-        self.verdict = null;
         if (try self.admits(bytes)) |why| {
             std.debug.print("not admitted: {s}\n", .{why});
             return error.NotAdmitted;
@@ -959,8 +954,11 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         // The view digest: T2's token out, T1's back in — the same view as before T2.
         try std.testing.expect((try st.view("tm_demo")).eql(viewOf(&.{.{ t1.txid, 0 }})));
         try std.testing.expectEqual(@as(usize, 1), inst.view_changes.len);
-        // Resubmitting it admits nothing: refused at the check.
-        try std.testing.expectEqualStrings("TransactionRejected", (try inst.admits(try atomic(a, t2))).?);
+        // Resubmitting it: WP-O2, the lenient gate passes it (a chain status is the node's to judge;
+        // the node's check refuses it or its answer reaches the submitter); nothing written.
+        const before_t2 = ms.count();
+        try std.testing.expect((try inst.admits(try atomic(a, t2))) == null);
+        try std.testing.expectEqual(before_t2, ms.count());
     }
 
     // ------------------------------------------------ T3 spends the token and admits none: the coin removed
@@ -1053,8 +1051,12 @@ test "the intake (0.28.0, David 2026-11-11; the chain stage 2026-11-30): admitte
         try std.testing.expect(!(try inst.applied(tb.txid)));
         try std.testing.expectEqual(live - 1, try inst.lookTopic());
         try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "admitted", "reverted" }), inst.wire_.verdicts(tb.txid));
-        // A copy now: the chain state refuses it (rejected), nothing admitted.
-        try std.testing.expectEqualStrings("TransactionRejected", (try inst.admits(bytes)).?);
+        // A copy now: WP-O2, the lenient gate passes it (the node holds it rejected: the node's to
+        // judge); nothing admitted, nothing written.
+        const before_copy = ms.count();
+        try std.testing.expect((try inst.admits(bytes)) == null);
+        try std.testing.expectEqual(before_copy, ms.count());
+        try std.testing.expect(!(try inst.applied(tb.txid)));
         // Mined after all (a proof overrides a rejection): the subscription's step admits it again,
         // from the context its record keeps.
         try inst.headers(&.{&h3});
@@ -1447,6 +1449,27 @@ test "the configuration (skein #72, #79): an installed engine's config.overlay f
     try std.testing.expectEqual(@as(usize, 1), (try calls.configObject(a, read, "overlayTopics")).count());
     try std.testing.expectEqualSlices(u8, amm_engine, read.getCid("engine").?);
 
+    // WP-O2: a check of a request row with NO handler (the submit and sync rows: the gate
+    // `overlay.overlay.admits`): the kernel's call names no program; the row's callback, under its app's
+    // own name, names the app — its record's config, its engine.
+    const handlerless = try mapOf(a, &.{.{ .key = "row", .value = try mapOf(a, &.{
+        .{ .key = "kind", .value = .{ .text = "request" } },
+        .{ .key = "path", .value = .{ .text = "/amm/submit" } },
+        .{ .key = "role", .value = .{ .text = "anyone" } },
+        .{ .key = "checks", .value = .{ .array = try a.dupe(Value, &.{ .{ .text = "amm.overlay.admits" }, .{ .text = "chain.beef" } }) } },
+        .{ .key = "callback", .value = .{ .text = "amm/chain" } },
+        .{ .key = "answer", .value = .{ .text = "/amm/submitted" } },
+    }) }});
+    const gated = try config.resolve(a, s, hm.heads(), genesis_in, handlerless);
+    try std.testing.expectEqualStrings("amm", calls.appOf(gated));
+    try std.testing.expectEqual(@as(usize, 1), (try calls.configObject(a, gated, "overlayTopics")).count());
+    try std.testing.expectEqualSlices(u8, amm_engine, gated.getCid("engine").?);
+    try std.testing.expectEqualStrings("overlay", config.rowApp(try mapOf(a, &.{.{ .key = "callback", .value = .{ .text = "overlay" } }})).?);
+    try std.testing.expect(config.rowApp(try mapOf(a, &.{.{ .key = "callback", .value = .{ .text = "/x" } }})) == null);
+    // Without the callback's app (the rule before WP-O2): the genesis defaults — no served topic of the app.
+    const no_app = try config.resolve(a, s, hm.heads(), genesis_in, try mapOf(a, &.{.{ .key = "row", .value = try mapOf(a, &.{.{ .key = "kind", .value = .{ .text = "request" } }}) }}));
+    try std.testing.expect((try calls.configObject(a, no_app, "overlayTopics")).contains("tm_genesis"));
+
     // A genesis-wired engine (its record names no app), or a host's call: the genesis defaults; its name the program's.
     const wired = try config.resolve(a, s, hm.heads(), try withThread(a, s, genesis_in, genesis_engine), null);
     try std.testing.expect((try calls.configObject(a, wired, "overlayTopics")).contains("tm_genesis"));
@@ -1470,56 +1493,6 @@ test "the configuration (skein #72, #79): an installed engine's config.overlay f
     const after = try config.resolve(a, s, hm.heads(), genesis_in, arg);
     const now_topics = try calls.configObject(a, after, "overlayTopics");
     try std.testing.expect(!now_topics.contains("tm_demo") and now_topics.contains("tm_two"));
-}
-
-/// The envelope the kernel's door would put where `wire` was (skein kernel-zig/src/beef.zig
-/// `envelope`, #146: {form, beef: <pointer record>, subject?, vout?}) beside the pointer record it
-/// writes (`record`, the BEEF alone), its blocks put: each transaction under its txid, each BUMP's
-/// bytes as a raw block, and every BUMP proving what it holds (the door checked it against chain/state).
-fn pointerOf(a: Allocator, s: Store, wire: []const u8) !Value {
-    const b = try beef.parse(a, wire);
-    const txs = try a.alloc(Value, b.entries.len);
-    const marks = try a.alloc(Value, b.entries.len);
-    for (b.entries, txs, marks) |e, *t, *m| {
-        const tc = try a.dupe(u8, &c.store.hashCid(.tx, e.txid));
-        if (e.raw) |r| try s.putBlock(tc, r);
-        t.* = .{ .cid = tc };
-        m.* = switch (e.format) {
-            .txid_only => .{ .text = "txid" },
-            .raw_with_bump => .{ .uint = e.bump.? },
-            .raw => .null,
-        };
-    }
-    const bumps = try a.alloc(Value, b.bumps.len);
-    for (b.bumps, bumps, 0..) |*p, *v, i| {
-        const pb = try p.bytes(a);
-        var d: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(pb, &d, .{});
-        const pc = try a.dupe(u8, &([_]u8{ 0x01, 0x55, 0x12, 0x20 } ++ d));
-        try s.putBlock(pc, pb);
-        var proves: std.ArrayList(Value) = .empty;
-        for (b.entries, 0..) |e, k| if (e.bump == i or (e.format == .raw and beef.bumpHas(p.*, e.txid))) try proves.append(a, .{ .uint = k });
-        v.* = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "height", .value = .{ .uint = p.block_height } },
-            .{ .key = "path", .value = .{ .cid = pc } },
-            .{ .key = "block", .value = .null },
-            .{ .key = "proves", .value = .{ .array = proves.items } },
-        }) };
-    }
-    const rc = try s.putValue(a, .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "kind", .value = .{ .text = "beef" } },
-        .{ .key = "version", .value = .{ .uint = if (b.version == beef.V1) 1 else 2 } },
-        .{ .key = "txs", .value = .{ .array = txs } },
-        .{ .key = "marks", .value = .{ .array = marks } },
-        .{ .key = "bumps", .value = .{ .array = bumps } },
-    }) });
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "form", .value = .{ .text = if (b.atomic != null) "atomic" else "beef" } },
-        .{ .key = "beef", .value = .{ .cid = rc } },
-    });
-    if (b.atomic) |t| try es.append(a, .{ .key = "subject", .value = .{ .cid = try a.dupe(u8, &c.store.hashCid(.tx, t)) } });
-    return .{ .map = es.items };
 }
 
 test "register and deregister (skein #120): the set under <app>/topics, the events with their handler, idempotent, an unknown role refused; a registered topic judged and seen by a lookup with no topic list" {
@@ -2329,45 +2302,74 @@ test "a parent admitted at its intake (0.28.0: nothing in flight, skein-overlay#
 
 
 
-test "the manifest (skein next, SPEC 3 and 7): the two content-proven request rows with their checks — the submit row no recheck (the chain stage's recheck), the sync row's recheck overlay.unjudged (F1) — the commands with role root, the reads with role anyone; no row of the old forms" {
+test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2): services [chain], no requires; the submit and sync rows with NO handler — the gate then the chain's check on submit, the chain's check on sync — their callback overlay/chain and answer rows; the callback event row taking the chain service (handler heard); the two answer reads; the commands with role root, the reads with role anyone; no row of the old forms" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    // CF3: every function this app's rows name is `<app>.<program>.<fn>` (the app has three
-    // programs: the kernel resolves `<app>.<fn>` only for a one-program app, on.zig handlerOf).
-    {
-        const j0 = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
-        for (j0.object.get("routes").?.array.items) |r| {
-            try std.testing.expect(std.mem.startsWith(u8, r.object.get("handler").?.string, "overlay.overlay."));
-            if (r.object.get("checks")) |cs| for (cs.array.items) |ch| {
-                if (std.mem.startsWith(u8, ch.string, "overlay.")) try std.testing.expect(std.mem.startsWith(u8, ch.string, "overlay.overlay."));
-            };
-        }
+    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
+    // The chain service (WP-K5) replaces `requires: ["chain/1"]` (no installed app provides it here).
+    try std.testing.expect(j.object.get("requires") == null);
+    try expectStrings(j.object.get("services").?, &.{"chain"});
+    // The rows in this order (the kernel's A5 fixture's order).
+    const order = [_][]const u8{
+        "/overlay/submit",                                  "/overlay/sync",
+        "overlay/chain",                                    "/overlay/submitted",
+        "/overlay/synced",                                  "/overlay/register",
+        "/overlay/deregister",                              "/overlay/registerLookup",
+        "/overlay/deregisterLookup",                        "/overlay/lookup",
+        "/overlay/listTopicManagers",                       "/overlay/listLookupServiceProviders",
+        "/overlay/getDocumentationForTopicManager",         "/overlay/getDocumentationForLookupServiceProvider",
+        "/overlay/holds",                                   "/overlay/anchors",
+        "/overlay/admitted",                                "/overlay/syncFrame",
+    };
+    const rows = j.object.get("routes").?.array.items;
+    try std.testing.expectEqual(order.len, rows.len);
+    for (order, rows) |w, r| try std.testing.expectEqualStrings(w, (r.object.get("path") orelse r.object.get("name").?).string);
+    // CF3: every function this app's rows name is `<app>.<program>.<fn>` (the app has four programs);
+    // a row with no handler names its callback under the app's own name.
+    for (rows) |r| {
+        if (r.object.get("handler")) |h| {
+            try std.testing.expect(std.mem.startsWith(u8, h.string, "overlay.overlay."));
+        } else try std.testing.expect(std.mem.startsWith(u8, r.object.get("callback").?.string, "overlay/"));
+        if (r.object.get("checks")) |cs| for (cs.array.items) |ch| {
+            if (std.mem.startsWith(u8, ch.string, "overlay.")) try std.testing.expect(std.mem.startsWith(u8, ch.string, "overlay.overlay."));
+        };
+        try std.testing.expect(r.object.get("recheck") == null);
     }
-    // The two BEEF rows: role anyone, content-proven, the body just the BEEF.
+    // The two BEEF rows: role anyone, content-proven, the body just the BEEF; no handler of their own.
     const sub = (try manifestRow(a, "/overlay/submit")).?;
     try std.testing.expectEqualStrings("request", sub.get("kind").?.string);
     try std.testing.expectEqualStrings("anyone", sub.get("role").?.string);
-    try expectStrings(sub.get("checks").?, &.{ "chain.beef", "overlay.overlay.admits" });
-    // The chain stage (2026-11-30): the spends are re-checked by the chain app's `recheck` (the chain stage's), not a row's recheck.
-    try std.testing.expect(sub.get("recheck") == null);
-    try std.testing.expectEqualStrings("overlay.overlay.submit", sub.get("handler").?.string);
+    try expectStrings(sub.get("checks").?, &.{ "overlay.overlay.admits", "chain.beef" });
+    try std.testing.expect(sub.get("handler") == null);
+    try std.testing.expectEqualStrings("overlay/chain", sub.get("callback").?.string);
+    try std.testing.expectEqualStrings("/overlay/submitted", sub.get("answer").?.string);
     const syn = (try manifestRow(a, "/overlay/sync")).?;
+    try std.testing.expectEqualStrings("request", syn.get("kind").?.string);
     try std.testing.expectEqualStrings("anyone", syn.get("role").?.string);
     try expectStrings(syn.get("checks").?, &.{"chain.beef"});
-    // F1: the sync row's recheck, at COMMIT — a delivery judged already refused, nothing written.
-    try std.testing.expectEqualStrings("overlay.overlay.unjudged", syn.get("recheck").?.string);
-    try std.testing.expectEqualStrings("overlay.overlay.syncIntake", syn.get("handler").?.string);
+    try std.testing.expect(syn.get("handler") == null);
+    try std.testing.expectEqualStrings("overlay/chain", syn.get("callback").?.string);
+    try std.testing.expectEqualStrings("/overlay/synced", syn.get("answer").?.string);
+    // The callback: the event row taking only the chain service's arrivals, its handler `heard`.
+    const ev = rows[2].object;
+    try std.testing.expectEqualStrings("event", ev.get("kind").?.string);
+    try std.testing.expectEqualStrings("overlay/chain", ev.get("name").?.string);
+    try std.testing.expectEqualStrings("chain", ev.get("service").?.string);
+    try std.testing.expectEqualStrings("overlay.overlay.heard", ev.get("handler").?.string);
+    try std.testing.expectEqualStrings(submit.heard_fn, "heard");
     // The commands: role root, no checks (CF1: register takes no BEEF).
     for ([_][]const u8{ "register", "deregister", "registerLookup", "deregisterLookup" }) |f| {
         const r = (try manifestRow(a, try std.fmt.allocPrint(a, "/overlay/{s}", .{f}))).?;
         try std.testing.expectEqualStrings("request", r.get("kind").?.string);
         try std.testing.expectEqualStrings("root", r.get("role").?.string);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.overlay.{s}", .{f}), r.get("handler").?.string);
+        try std.testing.expect(r.get("checks") == null);
     }
-    try std.testing.expect((try manifestRow(a, "/overlay/register")).?.get("checks") == null);
-    // The reads: role anyone, no checks, the engine's function the handler.
+    // The reads: role anyone, no checks, no service, the engine's function the handler.
     const want = [_][2][]const u8{
+        .{ "/overlay/submitted", "submitted" },
+        .{ "/overlay/synced", "synced" },
         .{ "/overlay/lookup", "lookup" },
         .{ "/overlay/listTopicManagers", "listTopicManagers" },
         .{ "/overlay/listLookupServiceProviders", "listLookupServiceProviders" },
@@ -2382,13 +2384,20 @@ test "the manifest (skein next, SPEC 3 and 7): the two content-proven request ro
         const r = (try manifestRow(a, w[0])).?;
         try std.testing.expectEqualStrings("read", r.get("kind").?.string);
         try std.testing.expectEqualStrings("anyone", r.get("role").?.string);
-        try std.testing.expect(r.get("checks") == null and r.get("recheck") == null);
+        try std.testing.expect(r.get("checks") == null and r.get("recheck") == null and r.get("service") == null);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.overlay.{s}", .{w[1]}), r.get("handler").?.string);
     }
-    // No config.overlay.gossip, no filters map.
-    const j = try std.json.parseFromSliceLeaky(std.json.Value, a, @embedFile("etc/app.json"), .{});
+    // No row of the old forms: no handler submit / syncIntake, no recheck unjudged.
+    const text = @embedFile("etc/app.json");
+    for ([_][]const u8{ "overlay.overlay.submit\"", "overlay.overlay.syncIntake", "overlay.overlay.unjudged", "chain/1" }) |gone|
+        try std.testing.expect(std.mem.indexOf(u8, text, gone) == null);
+    // The configuration as before: the demo topics and lookup; no config.overlay.gossip, no filters map.
     try std.testing.expect(j.object.get("filters") == null);
-    try std.testing.expect(j.object.get("config").?.object.get("overlay").?.object.get("gossip") == null);
+    const ov = j.object.get("config").?.object.get("overlay").?.object;
+    try std.testing.expect(ov.get("gossip") == null);
+    try std.testing.expectEqualStrings("topic-demo", ov.get("topics").?.object.get("tm_demo").?.string);
+    try std.testing.expectEqualStrings("topic-chain-demo", ov.get("topics").?.object.get("tm_chain_demo").?.string);
+    try std.testing.expectEqualStrings("lookup-demo", ov.get("lookups").?.object.get("ls_demo").?.object.get("program").?.string);
 }
 
 
@@ -3833,7 +3842,8 @@ test "G-6 / WP-O1 the proof wins: a transaction whose FIRST change is `rejected`
     // The node holds t (another instance's registration) and rejects it.
     _ = try inst.ingest(bytes);
     _ = try inst.chainStatus(t.txid, "REJECTED", null);
-    try std.testing.expectEqualStrings("TransactionRejected", (try inst.admits(bytes)).?);
+    // WP-O2: the lenient gate passes it (the node's status is the node's to judge).
+    try std.testing.expect((try inst.admits(bytes)) == null);
     // This instance registers it: one event, F mined, t rejected.
     const n0 = inst.count("identify");
     const tk = try inst.take(bytes);
@@ -3906,9 +3916,9 @@ const HeldRun = struct { admits: bool, items: usize, identify: usize, admitted: 
 /// The funding proven and held; N plain spends over it held unmined by the chain app alone (never
 /// judged here), each with a failing script (put straight into the chain state: never run again);
 /// a new subject minting a token from the last. Submitted with the held entries raw (`raw_held`) or
-/// txid-only, as bytes or by the door's envelope. Then (`again_*`) a second BEEF carrying the same
+/// txid-only, as bytes. Then (`again_*`) a second BEEF carrying the same
 /// entries the same way, the first subject and a new subject spending its change.
-fn heldRun(n: usize, raw_held: bool, envelope: bool) !HeldRun {
+fn heldRun(n: usize, raw_held: bool) !HeldRun {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -3935,8 +3945,7 @@ fn heldRun(n: usize, raw_held: bool, envelope: bool) !HeldRun {
     for (held.items) |t| try es.append(a, if (raw_held) .{ .txid = t.txid, .format = .raw, .raw = t.raw, .tx = t.tx } else .{ .txid = t.txid, .format = .txid_only });
     try es.append(a, .{ .txid = s.txid, .format = .raw, .raw = s.raw, .tx = s.tx });
     const wire = try beef.serialize(a, .{ .version = beef.V2, .atomic = s.txid, .bumps = if (raw_held) f.bumps else &.{}, .entries = es.items });
-    const input: submit.Input = if (envelope) .{ .envelope = try pointerOf(a, inst.readStore(), wire) } else .{ .bytes = wire };
-    const ok = (try inst.admitsWith(input)) == null;
+    const ok = (try inst.admits(wire)) == null;
     var out: HeldRun = .{ .admits = ok, .items = 0, .identify = inst.count("identify"), .admitted = false, .records = 0, .keeps = 0, .subject_items = 0 };
     if (!ok) return out;
     var kc = KeepCount{ .inner = inst.node.store() };
@@ -3970,9 +3979,11 @@ fn heldRun(n: usize, raw_held: bool, envelope: bool) !HeldRun {
 }
 
 test "plan B10 / WP-O1: N entries the node holds but the overlay never heard — raw or txid-only (M7: the node's event lists a txid-only one too, with its block) — are judged once each (declined) at the first event naming them; the second BEEF's event names only the new subject; their scripts never run here; no item for them" {
-    inline for (.{ false, true }) |envelope| {
+    // WP-O2: the gate is in front of the chain's check, so it is handed the BEEF's bytes only (the
+    // 11-30 door's envelope variant is gone with it).
+    {
         for ([_]usize{ 1, 6 }) |n| for ([_]bool{ false, true }) |raw_held| {
-            const r = try heldRun(n, raw_held, envelope);
+            const r = try heldRun(n, raw_held);
             try std.testing.expect(r.admits);
             try std.testing.expectEqual(@as(usize, 1), r.items); // the subject alone
             try std.testing.expectEqual(@as(usize, 1), r.subject_items);
@@ -4051,7 +4062,7 @@ fn factCount(inst: *Instance) usize {
     return inst.wire_.facts.items.len;
 }
 
-test "skein next: the public row's check refuses what a topic cannot rule on now (undecided), nothing persisted (until WP-O2 makes it the lenient gate)" {
+test "WP-O2 the lenient gate passes what a topic cannot rule on yet (undecided), nothing written (it was refused before WP-O2); the registration records it undecided; `submitted` answers the STEAK as it stands (every entry empty, 200), `synced` undecided" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4061,12 +4072,22 @@ test "skein next: the public row's check refuses what a topic cannot rule on now
     const x = try strictChain(a, &inst);
     _ = try inst.take(x.bf); // F recorded (the sync row): no token, taken by none
     const before = try inst.snapshot();
-    const why = (try inst.admits(x.b2)).?;
-    try std.testing.expect(std.mem.startsWith(u8, why, "Undecided"));
+    try std.testing.expect((try inst.gateOf(.{ .bytes = x.b2 })) == .pass);
     try std.testing.expectEqual(before.count(), ms.count());
     var ch = try inst.chain();
     try std.testing.expect(!(try ch.holds(x.t2.txid)));
     try std.testing.expect(!(try inst.pending(x.t2.txid)));
+    // Registered (the node records it: proven), heard: undecided, waiting on t1.
+    _ = try inst.take(x.b2);
+    try std.testing.expect(try inst.undecided(x.t2.txid));
+    var st = try inst.load();
+    const served = try calls.servedTopics(a, inst.in);
+    const sub = try routes.submittedAnswer(a, &st, served, x.b2);
+    try std.testing.expectEqual(@as(u64, 200), sub.getUint("status").?);
+    try std.testing.expectEqualStrings("{\"tm_demo\":{\"outputsToAdmit\":[],\"coinsToRetain\":[],\"coinsRemoved\":[]}}", sub.getBytes("body").?);
+    const syn = try cbor.decode(a, (try routes.syncedAnswer(a, &st, served, x.b2)).getBytes("body").?);
+    try std.testing.expectEqualStrings("undecided", syn.getText("verdict").?);
+    try std.testing.expect(syn.get("reason") == null);
 }
 
 test "skein next: sync leaves a child undecided before its parent (recorded first, marked); the parent's admission launches its re-judge, a separate step; a repeated delivery changes nothing; a rejected spender is not admitted" {
@@ -4610,4 +4631,211 @@ test "WP-O1 judged per topic (Q8): a topic served after a transaction was judged
     try inst.headers(&.{ &h2b, &h3b });
     _ = try inst.hear();
     try std.testing.expectEqual(n0 + 1, inst.count("identify"));
+}
+
+// ---------------------------------------------------------------- WP-O2: the gate, the answer reads, the unlogged reads
+
+test "WP-O2 the lenient gate refuses only what the overlay can already tell — a body that is not a BEEF's bytes (400), bytes that are no BEEF (422), no topic served (422), a subject every served topic judged and took nothing (422) — each ERR_NOT_ADMITTED, nothing written; a pass is {pass: {}} (nothing handed on, nothing kept)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const x = try strictChain(a, &inst);
+    const n0 = ms.count();
+    const expectRefused = struct {
+        fn f(al: Allocator, g: submit.Gate, status: u64, why: []const u8) !void {
+            try std.testing.expect(g == .refused);
+            try std.testing.expectEqual(status, g.refused.status);
+            try std.testing.expect(std.mem.startsWith(u8, g.refused.reason, why));
+            const ans = (try routes.gateAnswer(al, g)).get("reject").?;
+            try std.testing.expectEqual(status, ans.getUint("status").?);
+            try std.testing.expectEqualStrings("ERR_NOT_ADMITTED", ans.getText("code").?);
+            try std.testing.expectEqualStrings(g.refused.reason, ans.getText("reason").?);
+        }
+    }.f;
+    try expectRefused(a, try inst.gateOf(.{ .text = "beef" }), 400, "the body is not a BEEF's bytes");
+    try expectRefused(a, try inst.gateOf(.{ .bytes = &.{ 1, 2, 3 } }), 422, "InvalidBeef");
+    // F alone (no token output): the one served topic judges it and takes nothing.
+    try expectRefused(a, try inst.gateOf(.{ .bytes = x.bf }), 422, "NotAdmitted");
+    // No topic served.
+    const served_in = inst.in;
+    inst.in = try mapOf(a, &.{
+        .{ .key = "defaults", .value = try mapOf(a, &.{
+            .{ .key = "walletNetwork", .value = .{ .text = "regtest" } },
+            .{ .key = "overlayTopics", .value = .{ .text = "{}" } },
+        }) },
+        .{ .key = "programs", .value = served_in.get("programs").? },
+    });
+    try expectRefused(a, try inst.gateOf(.{ .bytes = x.b1 }), 422, "NotAdmitted: no topic is served here");
+    inst.in = served_in;
+    // A pass: the mint with its funding parent in the BEEF.
+    const mint = try spend(a, &x.f.tx, 0, &.{ .{ 1, &x.k.token }, .{ 9_000, &x.k.p2pkh } }, x.k.priv);
+    const g = try inst.gateOf(.{ .bytes = try withFund(a, x.f, mint) });
+    try std.testing.expect(g == .pass);
+    const pass = try routes.gateAnswer(a, g);
+    try std.testing.expectEqual(@as(usize, 1), pass.map.len);
+    try std.testing.expectEqual(@as(usize, 0), pass.get("pass").?.map.len);
+    try std.testing.expectEqual(n0, ms.count());
+}
+
+test "WP-O2 the gate passes a repeat of an admitted subject (the node answers ERR_KNOWN; the submitter is answered from `submitted`) and reads the node's chain state at the root the `chain` import gives: a child whose parent only the node holds is judged against it (refused: its token is no coin here), and with no chain state the parent is unheld (undecided: passes)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const x = try strictChain(a, &inst);
+    // t1 recorded by the node alone (another instance's registration): this overlay never heard of it.
+    _ = try inst.ingest(x.b1);
+    const n0 = ms.count();
+    // At the node's root: t1 is held, so the topic reads it — its token is no coin of the topic: refused.
+    const at_node = try inst.gateAt(.{ .bytes = x.b2 }, inst.node.root);
+    try std.testing.expect(at_node == .refused);
+    try std.testing.expectEqual(@as(u64, 422), at_node.refused.status);
+    // With no chain state (a null root): t1 is unheld, the topic cannot rule on it: passes.
+    try std.testing.expect((try inst.gateAt(.{ .bytes = x.b2 }, null)) == .pass);
+    try std.testing.expectEqual(n0, ms.count());
+
+    // A repeat of an admitted subject passes.
+    const mint = try spend(a, &x.f.tx, 0, &.{ .{ 1, &x.k.token }, .{ 9_000, &x.k.p2pkh } }, x.k.priv);
+    const mb = try withFund(a, x.f, mint);
+    _ = try inst.admitted(mb, mint.txid);
+    try std.testing.expect((try inst.gateOf(.{ .bytes = mb })) == .pass);
+}
+
+test "WP-O2 `submitted` and `synced` answer from the overlay's own records: admitted — the STEAK / admitted; a repeat after the node's ERR_KNOWN the same; declined — the empty STEAK / rejected NotAdmitted; rejected by the node — 400 with its reason / rejected; not heard here yet — 404 from both; a body that is no BEEF — 400" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const served = try calls.servedTopics(a, inst.in);
+    const k = try keys(0x63);
+    const f = try fund(a, 0x64, 2, &k.p2pkh);
+    try inst.headers(&.{&f.h1});
+    const tok = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    const tb = try withFund(a, f, tok);
+    const verdictOf = struct {
+        fn f_(al: Allocator, st: *state.State, ts: []const []const u8, body: []const u8) !Value {
+            const ans = try routes.syncedAnswer(al, st, ts, body);
+            try std.testing.expectEqual(@as(u64, 200), ans.getUint("status").?);
+            try std.testing.expectEqualStrings("application/cbor", ans.getText("type").?);
+            return cbor.decode(al, ans.getBytes("body").?);
+        }
+    }.f_;
+
+    // Not heard here yet: 404 from both, the plain message.
+    {
+        var st = try inst.load();
+        const want = try std.fmt.allocPrint(a, "{{\"status\":\"error\",\"message\":\"{s}: not heard here yet\"}}", .{hdr.toHex(tok.txid)});
+        for ([_]Value{ try routes.submittedAnswer(a, &st, served, tb), try routes.syncedAnswer(a, &st, served, tb) }) |ans| {
+            try std.testing.expectEqual(@as(u64, 404), ans.getUint("status").?);
+            try std.testing.expectEqualStrings(want, ans.getBytes("body").?);
+        }
+        try std.testing.expectEqual(@as(u64, 400), (try routes.submittedAnswer(a, &st, served, &.{ 1, 2 })).getUint("status").?);
+        try std.testing.expectEqual(@as(u64, 400), (try routes.syncedAnswer(a, &st, served, null)).getUint("status").?);
+    }
+    // Admitted: the STEAK from the applied record.
+    _ = try inst.admitted(tb, tok.txid);
+    const j = try inst.judged(tok.txid);
+    const steak = try std.fmt.allocPrint(a, "{{\"tm_demo\":{{\"outputsToAdmit\":{f},\"coinsToRetain\":{f},\"coinsRemoved\":[]}}}}", .{ std.json.fmt(j.outputs_to_admit, .{}), std.json.fmt(j.coins_to_retain, .{}) });
+    {
+        var st = try inst.load();
+        const ans = try routes.submittedAnswer(a, &st, served, tb);
+        try std.testing.expectEqual(@as(u64, 200), ans.getUint("status").?);
+        try std.testing.expectEqualStrings("application/json", ans.getText("type").?);
+        try std.testing.expectEqualStrings(steak, ans.getBytes("body").?);
+        try std.testing.expect(j.outputs_to_admit.len > 0);
+        const v = try verdictOf(a, &st, served, tb);
+        try std.testing.expectEqualStrings(&hdr.toHex(tok.txid), v.getText("txid").?);
+        try std.testing.expectEqualStrings("admitted", v.getText("verdict").?);
+        try std.testing.expect(v.get("reason") == null);
+    }
+    // The same BEEF again: the node's ERR_KNOWN (no event), the same answer.
+    try std.testing.expectEqual(Outcome.repeated, (try inst.take(tb)).outcome);
+    {
+        var st = try inst.load();
+        try std.testing.expectEqualStrings(steak, (try routes.submittedAnswer(a, &st, served, tb)).getBytes("body").?);
+    }
+    // Declined: a plain spend of the funding's other output, judged and taken by none.
+    const plain = try spend(a, &f.tx, 1, &.{.{ 9_000, &k.p2pkh }}, k.priv);
+    const pb = try withFund(a, f, plain);
+    _ = try inst.take(pb);
+    try std.testing.expect(!(try inst.applied(plain.txid)));
+    {
+        var st = try inst.load();
+        const ans = try routes.submittedAnswer(a, &st, served, pb);
+        try std.testing.expectEqual(@as(u64, 200), ans.getUint("status").?);
+        try std.testing.expectEqualStrings("{\"tm_demo\":{\"outputsToAdmit\":[],\"coinsToRetain\":[],\"coinsRemoved\":[]}}", ans.getBytes("body").?);
+        const v = try verdictOf(a, &st, served, pb);
+        try std.testing.expectEqualStrings("rejected", v.getText("verdict").?);
+        try std.testing.expect(std.mem.startsWith(u8, v.getText("reason").?, "NotAdmitted"));
+    }
+    // Rejected by the node after its admission: unwound; 400 with the node's reason / rejected.
+    _ = try inst.chainStatus(tok.txid, "REJECTED", null);
+    _ = try inst.watched(tok.txid);
+    try std.testing.expect(!(try inst.applied(tok.txid)));
+    {
+        var st = try inst.load();
+        const h = (try st.heardOf(tok.txid)).?;
+        try std.testing.expectEqual(state.HeardStatus.rejected, h.status);
+        const why = h.reason orelse "rejected";
+        const ans = try routes.submittedAnswer(a, &st, served, tb);
+        try std.testing.expectEqual(@as(u64, 400), ans.getUint("status").?);
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"status\":\"error\",\"message\":\"{s}\"}}", .{why}), ans.getBytes("body").?);
+        const v = try verdictOf(a, &st, served, tb);
+        try std.testing.expectEqualStrings("rejected", v.getText("verdict").?);
+        try std.testing.expectEqualStrings(why, v.getText("reason").?);
+    }
+}
+
+test "WP-O2 the unlogged reads stand on the chain state at the root the `chain` import gives (the node's current one; the instance holds none): ls_demo's lookup and the compact form's BEEF, /holds and syncFrame `tx` with the BEEF; with no chain state the BEEF is not there; /anchors reads no chain state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const served = try calls.servedTopics(a, inst.in);
+    const k = try keys(0x66);
+    const f = try fund(a, 0x67, 1, &k.p2pkh);
+    try inst.headers(&.{&f.h1});
+    const tok = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+    _ = try inst.admitted(try withFund(a, f, tok), tok.txid);
+    // The instance's own store holds no chain state record: only the node's root names one.
+    try std.testing.expect(inst.node.root != null);
+    try std.testing.expect(ms.store().tryGet(a, inst.node.root.?) == null);
+
+    var at_node = try state.openRead(a, inst.readStore(), inst.ov_root, inst.node.root, .regtest);
+    var none = try state.openRead(a, inst.readStore(), inst.ov_root, null, .regtest);
+    // ls_demo's lookup (the lookup program, fn "lookup", the chain state's root given): the output with its BEEF.
+    const query = try mapOf(a, &.{.{ .key = "topic", .value = .{ .text = "tm_demo" } }});
+    const outs = try inst.look(&.{.{ .key = "topic", .value = .{ .text = "tm_demo" } }});
+    try std.testing.expectEqual(@as(usize, 1), outs.len);
+    const want_beef = (try (try at_node.chainRead()).beefOf(tok.txid)).?;
+    try std.testing.expectEqualSlices(u8, want_beef, outs[0].getBytes("beef").?);
+    try std.testing.expectError(error.UnknownTransaction, lookup.handle(a, ls.spec, inst.readStore(), .regtest, inst.ls_state, null, "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query)));
+    // The compact form's one BEEF of them all.
+    const many = try state.beefOfMany(try at_node.chainRead(), &.{tok.txid});
+    try std.testing.expectEqual(tok.txid, (try beef.parse(a, many)).subject().?);
+    try std.testing.expect(std.meta.isError(state.beefOfMany(try none.chainRead(), &.{tok.txid})));
+    // /holds: the BEEF at the node's root; none without chain state.
+    const h = (try at_node.holds(served, tok.txid)).?;
+    try std.testing.expect((try routes.heldAnswer(a, &at_node, h)).get("beef") != null);
+    try std.testing.expect((try routes.heldAnswer(a, &none, h)).get("beef") == null);
+    // syncFrame `tx`: the same.
+    const frame = try cbor.encode(a, try mapOf(a, &.{
+        .{ .key = "kind", .value = .{ .text = "tx" } },
+        .{ .key = "topic", .value = .{ .text = "tm_demo" } },
+        .{ .key = "txid", .value = .{ .text = &hdr.toHex(tok.txid) } },
+    }));
+    try std.testing.expect((try routes.syncAnswer(a, &at_node, served, frame)).get("beef") != null);
+    try std.testing.expect((try routes.syncAnswer(a, &none, served, frame)).get("beef") == null);
+    // /anchors: the overlay's own state alone (no chain state opened) answers as over the node's.
+    var own = try state.State.load(a, inst.readStore(), inst.ov_root, null);
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, try routes.anchorsAnswer(a, &at_node, "tm_demo", null)), try cbor.encode(a, try routes.anchorsAnswer(a, &own, "tm_demo", null)));
 }

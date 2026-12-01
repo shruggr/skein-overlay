@@ -3,7 +3,8 @@
 //! topics and lookup services (`call`), the facts, the launched re-judge steps (skein next:
 //! `launch`, not awaited), and the overlay's state as a step loads it (`loadStep`: no chain state —
 //! WP-O1, a step reads only what its instance holds — and the header map at a given root) or a read
-//! loads it (`load`: over the chain state, read only). skein next: no messages to the instance
+//! loads it (`load`: over the node's current chain state, the `chain` import's root, read only — WP-O2;
+//! `loadOwn`: a read that reads no chain state). skein next: no messages to the instance
 //! itself, no answers to a submitter, no address book, no gossip out, no subscription, no in-VM call
 //! of a chain app. wasm32-wasi only.
 const std = @import("std");
@@ -81,16 +82,20 @@ pub fn stateHead(a: Allocator, in: Value) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/state", .{calls.appOf(in)});
 }
 
-/// A READ's overlay state (`<app>/state`) over the chain state (`chain/state`, read only; WP-O2
-/// takes it from the `chain` service's root), as the store sees them now; `head` the overlay
-/// state's CID it loaded. Never in a step (`loadStep`).
+/// A READ's overlay state (`<app>/state`) over the node's chain state as it is NOW (WP-O2: the root the
+/// `chain` import answers, `vm.chainRoot` — the install's node through the kernel's chain service, the
+/// instance holding no chain state of its own), read only (`state.openRead`); `head` the overlay state's
+/// CID it loaded. Never in a step (`loadStep`), where the import is refused.
 pub fn load(a: Allocator, in: Value) !struct { st: state.State, head: ?[]const u8 } {
     const s = vm.store();
-    // The chain app's state, read only, through the SDK's one opener (shruggr/skein-sdk#1).
-    const ch = try a.create(state.Chain);
-    ch.* = try c.open(a, s, try vm.head(a, state.chain_head), try network(in));
     const h = try vm.head(a, try stateHead(a, in));
-    return .{ .st = try state.State.load(a, s, h, ch), .head = h };
+    return .{ .st = try state.openRead(a, s, h, try vm.chainRoot(a), try network(in)), .head = h };
+}
+
+/// A READ that reads no chain state (WP-O2: `/anchors`, `submitted`, `synced`): the overlay's own
+/// state alone; the chain service is not asked (a chain read fails `NoChainInStep`).
+pub fn loadOwn(a: Allocator, in: Value) !state.State {
+    return state.State.load(a, vm.store(), try vm.head(a, try stateHead(a, in)), null);
 }
 
 /// A STEP's overlay state (WP-O1): no chain state (a step reads only what its instance holds; a

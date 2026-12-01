@@ -42,20 +42,18 @@
 //!   to announce the admission (SPEC 7 [P]) — and `<app>/topic/output/<txid>.<vout>` `{state:
 //!   admitted | spent | reverted, spentBy?}`. Nobody is answered by message; nothing is published by
 //!   the instance (the host announces).
-//! - **The check** (`admits`, the public row's `overlay.admits`, read only; WP-O2 makes it the
-//!   lenient gate): the BEEF decoded, its transactions judged oldest first by the served topics
-//!   against the state as committed, the node's state read for what it holds.
+//! - **The gate** (`gate`, the public submit row's check `overlay.admits`, in FRONT of the chain's
+//!   check `chain.beef`; WP-O2): the LENIENT gate — refused only what the overlay can already tell it
+//!   does not want (the body is not a BEEF; no topic is served; every served topic has judged the
+//!   subject and took nothing), everything else passes, a subject a topic cannot rule on yet too. The
+//!   BEEF decoded, its transactions judged oldest first by the served topics against the overlay's own
+//!   records and the node's current chain state (what it holds). Nothing written, nothing kept.
 //!
 //! The context record (a walk's judgements, put in the store; a `pending` record names it):
 //!
 //!   {kind: "submit", txid (hex: the walk's last transaction),
 //!    topics: [{topic, previousCoins, outputsToAdmit, coinsToRetain, ancillaryTxids?}] (that one's),
 //!    earlier?: [{txid, topics}] (the items before it, oldest first)}
-//!
-//! The door's verdict record (O2-1; the check's, until WP-O2) is that record, plus the rest of the
-//! walk (each absent when empty):
-//!
-//!   undecided?: [txid hex], rejected?: [txid hex], declined?: [{txid (hex), topic}]
 const std = @import("std");
 const c = @import("chain");
 const topic_mod = @import("topic");
@@ -208,6 +206,16 @@ pub const Walked = struct {
         for (w.items) |it| if (eql(u8, &it.txid, &txid) and it.judged.len > 0) return true;
         return false;
     }
+    /// Whether topic `t` took `txid` in this walk (WP-O2, the gate).
+    pub fn takenBy(w: Walked, t: []const u8, txid: [32]u8) bool {
+        for (w.items) |it| if (eql(u8, &it.txid, &txid)) for (it.judged) |j| if (eql(u8, j.topic, t)) return true;
+        return false;
+    }
+    /// Whether topic `t` judged `txid` in this walk and took nothing (WP-O2, the gate).
+    pub fn declinedBy(w: Walked, t: []const u8, txid: [32]u8) bool {
+        for (w.declined) |x| if (eql(u8, &x.txid, &txid) and eql(u8, x.topic, t)) return true;
+        return false;
+    }
     pub fn isUndecided(w: Walked, txid: [32]u8) bool {
         return contains(w.undecided, txid);
     }
@@ -219,16 +227,11 @@ pub const Walked = struct {
     }
 };
 
-/// The BEEF as the engine was handed it, decoded: an envelope's pointer record read (the chain app's
-/// check put its blocks), or bytes (the in-VM intake: the swap a validator built) decoded and their
-/// blocks put. Against the overlay's own record (plan B10, never the chain app's holdings): a
-/// transaction, not the subject, every one of `topics` judged already reads as txid-only.
-pub fn decodeInput(a: Allocator, st: *State, topics: []const []const u8, beef: Input) !state.Decoded {
-    const by = state.JudgedBy{ .st = st, .topics = topics };
-    return switch (beef) {
-        .envelope => |e| state.decodeRecord(a, st.store, by, e),
-        .bytes => |b| state.decode(a, st.store, by, b),
-    };
+/// A BEEF's bytes decoded (`state.decode`, its blocks put — in a check, into the call's own write
+/// cache, dropped afterwards). Against the overlay's own record (plan B10, never the node's holdings):
+/// a transaction, not the subject, every one of `topics` judged already reads as txid-only.
+pub fn decodeBytes(a: Allocator, st: *State, topics: []const []const u8, bytes: []const u8) !state.Decoded {
+    return state.decode(a, st.store, .{ .st = st, .topics = topics }, bytes);
 }
 
 /// The served topics' judgement of transactions `txids`, oldest first (the last is the subject),
@@ -311,29 +314,46 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, txids: [
     return w;
 }
 
-/// What the door's check came to: refused (why), or admitted with the verdict record to carry.
-pub const Admits = union(enum) { refused: []const u8, verdict: Value };
+/// What the gate came to (WP-O2): pass, or refused with the status to answer and why.
+pub const Gate = union(enum) { pass, refused: struct { status: u64, reason: []const u8 } };
 
-/// `overlay.admits` (the public row's check, before the entry, read only; WP-O2 makes it the lenient
-/// gate): the verdict record (`verdictRecord`) when a served topic admits the BEEF's subject NOW —
-/// takes it, or took it before — else the refusal's reason: a BEEF that does not decode, a subject
-/// the node's chain state rejects (and the BEEF does not prove), one a topic cannot rule on yet
-/// (undecided), one no topic takes. Read against the node's chain state (a check may) and the BEEF.
-pub fn admits(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: Input) !Admits {
+fn gateRefused(status: u64, reason: []const u8) Gate {
+    return .{ .refused = .{ .status = status, .reason = reason } };
+}
+
+/// `overlay.admits`, the overlay's LENIENT gate in front of the chain's check on the public submit row
+/// (design "Submissions the topic does not want"; step 1, WP-O2): refused only what the overlay can
+/// already tell it does not want — the body is not a BEEF's bytes (400) or does not decode (422, the
+/// decoder's error), no topic is served (422), or EVERY served topic has judged the subject and took
+/// nothing (422, the topics' reasons) — and everything else passes: a subject a topic took now or
+/// took before, one a topic cannot rule on yet (MissingParents, or undecided here already), one a topic
+/// has not judged. The served topics judge the BEEF's transactions oldest first against the overlay's
+/// own records and the node's CURRENT chain state (`st.ch`, the `chain` import's root: what it holds is
+/// held for the walk, as is what the BEEF carries). A chain status is not judged here: the node's check
+/// does. Nothing is written and the judgement is not kept: the callback's verdict is the one written.
+pub fn gate(a: Allocator, caller: calls.Caller, st: *State, in: Value, body: Value) !Gate {
+    const bytes = switch (body) {
+        .bytes => |b| b,
+        else => return gateRefused(400, "the body is not a BEEF's bytes"),
+    };
     const topics = try calls.servedTopics(a, in);
-    if (topics.len == 0) return .{ .refused = "NotAdmitted: no topic is served here" };
-    const d = decodeInput(a, st, topics, beef) catch |e| return .{ .refused = @errorName(e) };
-    if ((try (try st.chainRead()).status(d.subject)) == .rejected and !state.provenIn(d, d.subject)) return .{ .refused = "TransactionRejected" };
+    if (topics.len == 0) return gateRefused(422, "NotAdmitted: no topic is served here");
+    const d = decodeBytes(a, st, topics, bytes) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        else => return gateRefused(422, @errorName(e)),
+    };
     const w = try judge(a, caller, st, in, try walkOf(a, d), try checkHolds(a, st, d), topics, null);
-    if (w.taken(d.subject)) return .{ .verdict = try verdictRecord(a, w) };
-    if (w.unchanged) {
-        for (topics) |t| if (try st.appliedRecord(t, d.subject)) |rec| {
-            if (tookSomething(rec)) return .{ .verdict = try verdictRecord(a, w) };
-        };
-        return .{ .refused = not_admitted };
+    if (w.isUndecided(d.subject)) return .pass;
+    for (topics) |t| {
+        if (w.takenBy(t, d.subject)) return .pass;
+        if (try st.appliedRecord(t, d.subject)) |rec| {
+            if (tookSomething(rec)) return .pass;
+            continue;
+        }
+        if (w.declinedBy(t, d.subject)) continue;
+        return .pass; // this topic has not judged it
     }
-    if (w.isUndecided(d.subject)) return .{ .refused = "Undecided: a topic cannot rule on it yet (MissingParents): not admitted now" };
-    return .{ .refused = w.why orelse not_admitted };
+    return gateRefused(422, w.why orelse not_admitted);
 }
 
 /// A decoded BEEF's transactions, parents first, up to and including its subject (the walk's list).
@@ -352,33 +372,7 @@ pub fn judgeDecoded(a: Allocator, caller: calls.Caller, st: *State, in: Value, d
 }
 
 
-/// The door's verdict record (O2-1; the check's until WP-O2): the context record of the walk
-/// (`event`), plus its `undecided`, `rejected` (txid hex lists) and `declined` (`[{txid, topic}]`),
-/// each absent when empty.
-pub fn verdictRecord(a: Allocator, w: Walked) !Value {
-    const ev = try event(a, w.subject, w.items);
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, ev.map);
-    if (w.undecided.len > 0) try es.append(a, .{ .key = "undecided", .value = .{ .array = try hexValues(a, w.undecided) } });
-    if (w.rejected.len > 0) try es.append(a, .{ .key = "rejected", .value = .{ .array = try hexValues(a, w.rejected) } });
-    if (w.declined.len > 0) {
-        const xs = try a.alloc(Value, w.declined.len);
-        for (w.declined, xs) |x, *v| v.* = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "txid", .value = try hexText(a, x.txid) },
-            .{ .key = "topic", .value = .{ .text = x.topic } },
-        }) };
-        try es.append(a, .{ .key = "declined", .value = .{ .array = xs } });
-    }
-    return .{ .map = es.items };
-}
-
-fn hexValues(a: Allocator, txids: []const [32]u8) ![]Value {
-    const out = try a.alloc(Value, txids.len);
-    for (txids, out) |t, *o| o.* = try hexText(a, t);
-    return out;
-}
-
-const not_admitted = "NotAdmitted: no topic admitted an output or consumed a previous coin";
+pub const not_admitted = "NotAdmitted: no topic admitted an output or consumed a previous coin";
 
 /// Whether an applied record took something: an output admitted, or a previous coin consumed.
 fn tookSomething(rec: Value) bool {
@@ -386,46 +380,6 @@ fn tookSomething(rec: Value) bool {
     for ([_][]const u8{ "outputsToAdmit", "coinsToRetain", "coinsRemoved" }) |k| if ((rec.getArray(k) orelse empty).len > 0) return true;
     return false;
 }
-
-/// A submission's BEEF: the envelope the kernel's door put where the bytes were (shruggr/skein#121,
-/// #146: `{form, beef: <pointer record CID>, subject?, vout?}` — the transactions and BUMPs are
-/// blocks in the store already, every BUMP checked against the chain state's headers at the door;
-/// the pointer record is the BEEF alone, the envelope beside it) — or the bytes (a body framed with
-/// off-chain values, whose leading bytes are no BEEF pattern; a gossip message's `beef`, inside
-/// its dag-cbor body, which the door does not reach; a host with no door), decoded and checked here
-/// as before.
-pub const Input = union(enum) {
-    envelope: Value,
-    bytes: []const u8,
-
-    /// The value the submit event and the ingest message carry: the envelope, or the bytes.
-    pub fn value(self: Input) Value {
-        return switch (self) {
-            .envelope => |e| e,
-            .bytes => |b| .{ .bytes = b },
-        };
-    }
-
-    /// An event's or a message's `beef` field read back: an envelope, or bytes.
-    pub fn of(v: ?Value) ?Input {
-        const x = v orelse return null;
-        return switch (x) {
-            .map => if (c.record.envelopeOf(x) != null) .{ .envelope = x } else null,
-            .bytes => |b| .{ .bytes = b },
-            else => null,
-        };
-    }
-
-    /// The bytes as received: an envelope's exact wire bytes (skein-sdk `chain.record.wireOf`: its
-    /// prefix, then the BEEF its pointer record stands for), or the bytes.
-    pub fn wire(self: Input, a: Allocator, s: c.store.Store) ![]const u8 {
-        return switch (self) {
-            .envelope => |e| c.record.wireOf(a, s, e),
-            .bytes => |b| b,
-        };
-    }
-};
-
 
 /// The transactions a topic's failed `identify` names as missing parents (topic.zig
 /// `MissingParents`, 0.19.0) — the VM's call fails `ImportFailed` with the callee's error line; a
@@ -1016,41 +970,6 @@ fn admitHeard(cx: Ctx, ev: Value, out: *Stepped, at_intake: bool) !void {
 fn appliedNothing(adm: Admission) bool {
     for (adm.applied) |ap| if (ap.dupe or ap.records.len > 0) return false;
     return true;
-}
-
-fn steakEntry(a: Allocator, outs: []const u32, retain: []const u32, removed: []const u32) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "outputsToAdmit", .value = .{ .array = try uints(a, outs) } },
-        .{ .key = "coinsToRetain", .value = .{ .array = try uints(a, retain) } },
-        .{ .key = "coinsRemoved", .value = .{ .array = try uints(a, removed) } },
-    }) };
-}
-
-/// **admitted**: `{txid, state: "admitted", status: "pending" | "proven", steak: {<topic>:
-/// {outputsToAdmit, coinsToRetain, coinsRemoved}}}`.
-fn admittedResult(a: Allocator, txid: [32]u8, status: []const u8, steak: []const cbor.Entry) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "txid", .value = try hexText(a, txid) },
-        .{ .key = "state", .value = .{ .text = "admitted" } },
-        .{ .key = "status", .value = .{ .text = status } },
-        .{ .key = "steak", .value = .{ .map = try a.dupe(cbor.Entry, steak) } },
-    }) };
-}
-
-/// **admitted**, read from the state: the STEAK per topic from its `applied` record (empty for a
-/// topic that took nothing), `status` proven or pending.
-fn judgedResult(cx: Ctx, txid: [32]u8, topics: []const []const u8) !Value {
-    const a = cx.a;
-    var steak: std.ArrayList(cbor.Entry) = .empty;
-    for (topics) |t| {
-        const rec = (try cx.st.appliedRecord(t, txid)) orelse {
-            try steak.append(a, .{ .key = t, .value = try steakEntry(a, &.{}, &.{}, &.{}) });
-            continue;
-        };
-        try steak.append(a, .{ .key = t, .value = try steakEntry(a, try uintList(a, rec.get("outputsToAdmit")), try uintList(a, rec.get("coinsToRetain")), try uintList(a, rec.get("coinsRemoved"))) });
-    }
-    const proven = (try cx.st.ch.status(txid)) == .proven;
-    return admittedResult(a, txid, if (proven) "proven" else "pending", steak.items);
 }
 
 /// The admission of one item: each topic's judgement recorded (`applied`; the admittances), and the

@@ -188,8 +188,8 @@ pub fn resolve(a: Allocator, s: Store, heads: Heads, in: Value, arg: ?Value) !Va
 pub const engine_role = "overlay";
 
 /// A call of the engine that names no program of its own — a read row's handler, a row's check
-/// (skein next: the call's `arg.row`, the row it matched: its `handler` / the check is the app's,
-/// `<app>.<fn>`), or the in-VM intake's `{match: {app}}` — the app record that name gives, its name
+/// (skein next: the call's `arg.row`, the row it matched: its `handler`, or a handler-less row's
+/// `callback`, names the app; `rowApp`), or the in-VM intake's `{match: {app}}` — the app record that name gives, its name
 /// and its engine (its role `overlay`); null for a step, or no app record.
 pub fn matchedApp(a: Allocator, heads: Heads, s: Store, in: Value, arg: ?Value) !?struct { app: Value, name: []const u8, engine: ?[]const u8 } {
     if (in.getCid("thread") != null) return null;
@@ -200,12 +200,20 @@ pub fn matchedApp(a: Allocator, heads: Heads, s: Store, in: Value, arg: ?Value) 
     return .{ .app = app, .name = name, .engine = engine };
 }
 
-/// The app a row's handler names (`<app>.<fn>` or `<app>.<role>.<fn>`): the text before its first dot.
-fn rowApp(row: Value) ?[]const u8 {
-    const h = row.getText("handler") orelse return null;
-    const dot = std.mem.indexOfScalar(u8, h, '.') orelse return null;
-    if (dot == 0) return null;
-    return h[0..dot];
+/// The app a row names: its handler's (`<app>.<fn>` or `<app>.<role>.<fn>`: the text before its first
+/// dot), or — a request row with no handler (WP-K4; the submit and sync rows, WP-O2) — its callback's
+/// (`<app>` or `<app>/<rest>`: the text before its first `/`; the kernel's install rule puts a
+/// handler-less row's callback under its own app's name, skein kernel-zig `boot_manifest.zig`).
+pub fn rowApp(row: Value) ?[]const u8 {
+    if (row.getText("handler")) |h| {
+        const dot = std.mem.indexOfScalar(u8, h, '.') orelse return null;
+        if (dot == 0) return null;
+        return h[0..dot];
+    }
+    const cb = row.getText("callback") orelse return null;
+    const end = std.mem.indexOfScalar(u8, cb, '/') orelse cb.len;
+    if (end == 0) return null;
+    return cb[0..end];
 }
 
 /// The app record at `<name>/app`, or null.

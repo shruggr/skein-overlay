@@ -83,7 +83,8 @@ const Map = c.store.Map;
 const Transaction = c.bsvz.transaction.Transaction;
 const Allocator = std.mem.Allocator;
 
-/// The head the chain state lives under (the chain app's).
+/// The head the chain state lives under in an instance with its own chain app. WP-O2: no lookup reads
+/// it any more (`main` asks the `chain` import); kept for the apps whose sources name it.
 pub const chain_head = "chain/state";
 
 pub const Output = struct { txid: [32]u8, vout: u32, context: ?[]const u8 = null };
@@ -355,8 +356,9 @@ pub fn answerRecord(a: Allocator, spec: Spec, svc: *Service, ch: *Chain, args: V
 pub const Handled = struct { answer: Value, state: ?[]const u8 = null };
 
 /// One call of the service (fn "lookup" or a hook) over its storage (`state`:
-/// its head's record) and, for a lookup, the chain state (`chain`: the head
-/// `chain/state`'s record; its network is its own, else `network`). What
+/// its head's record) and, for a lookup, the chain state (`chain`: the chain state record's CID — in
+/// `main` the `chain` import's root, the node's current state, WP-O2; its network is its own, else
+/// `network`). What
 /// `main` runs; the tests call it directly.
 pub fn handle(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, state: ?[]const u8, chain: ?[]const u8, func: []const u8, arg: Value) !Handled {
     return handleWith(a, spec, s, network, state, chain, func, arg, null);
@@ -419,7 +421,9 @@ pub fn main(comptime spec: Spec) u8 {
             if (std.mem.eql(u8, func, "metadata") or std.mem.eql(u8, func, "documentation"))
                 return vm.answer(a, try describe(a, @import("root"), func, arg));
             const head = try headName(a, appOf(arg), try indexOf(a, spec, arg));
-            const chain_state = if (std.mem.eql(u8, func, "lookup")) try vm.head(a, chain_head) else null;
+            // WP-O2: a lookup reads the node's CURRENT chain state (the `chain` import's root; the
+            // instance holds none of its own); nothing else here reads chain state.
+            const chain_state = if (std.mem.eql(u8, func, "lookup")) try vm.chainRoot(a) else null;
             const net_name = if (in.get("defaults")) |d| d.getText("walletNetwork") orelse "main" else "main";
             const network = c.chain.Network.parse(net_name) orelse return error.BadConfig;
             const h = try handleWith(a, spec, vm.store(), network, try vm.head(a, head), chain_state, func, arg, vm_kernel);

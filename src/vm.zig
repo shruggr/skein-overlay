@@ -30,6 +30,8 @@ pub const sk = struct {
     pub extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     /// The event index read (skein 0.5.0): `{name | prefix, after?, limit?, latest?}` → `[{name, place, cid, record}]`.
     pub extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
+    /// skein next, step 1 (WP-K5): the `chain` import, frame dag-cbor `{op: "state"}` → `{root: <CID> | null}`.
+    pub extern "skein" fn chain(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
 /// The last failed import's error (a failed call's: its callee's last stderr line). 64 KiB: a
@@ -201,6 +203,29 @@ pub fn selfKey(in: Value) ?[]const u8 {
 pub fn events(a: std.mem.Allocator, query: Value) !Value {
     const q = try cbor.encode(a, query);
     return cbor.decode(a, try result(a, sk.events, .{ q.ptr, @as(u32, @intCast(q.len)) }));
+}
+
+/// The chain state an unlogged read stands on (skein next, step 1, WP-O2): the `chain` import with
+/// `{op: "state"}` → the root CID of the chain state record, or null (no chain state yet). In an
+/// instance with no app `chain` the kernel's chain service answers it (the install's node, its current
+/// state); with one, the instance's own head `chain/state`. Allowed in a row's check at CHECK, a read
+/// row's handler and calls nested in either; refused in a step and a recheck (a step reads only what
+/// its instance holds). Not recorded. The twin of skein-sdk `lib/sk.zig` `chainRoot` (this package's
+/// `sk` is its own vm.zig).
+pub fn chainRoot(a: std.mem.Allocator) !?[]const u8 {
+    const q = try cbor.encode(a, .{ .map = &.{.{ .key = "op", .value = .{ .text = "state" } }} });
+    const ans = try cbor.decode(a, try result(a, sk.chain, .{ q.ptr, @as(u32, @intCast(q.len)) }));
+    const root = ans.get("root") orelse return badChainAnswer("chain: bad answer (no root)");
+    return switch (root) {
+        .null => null,
+        .cid => |cv| cv,
+        else => badChainAnswer("chain: bad answer (root is not a CID)"),
+    };
+}
+
+fn badChainAnswer(text: []const u8) error{ImportFailed} {
+    noteError(text);
+    return error.ImportFailed;
 }
 
 /// A line for the step's error (the engine's `main` writes it after the error's name), e.g. the
