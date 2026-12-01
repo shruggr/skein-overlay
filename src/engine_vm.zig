@@ -1,6 +1,7 @@
 //! The engine's wiring over the `skein` imports (the `sk` module, vm.zig):
 //! its configuration (config.zig, through the `head` import), its calls of
-//! topics and lookup services (`call`), the chain app's ingest (an in-VM call), the facts, the
+//! topics and lookup services (`call`), the chain app's ingest (an in-VM call: the in-VM `intake`
+//! alone; an arrival's BEEF the chain stage recorded before the handler), the facts, the
 //! subscriptions (0.28.0, `on(name, fn)`), the launched re-judge steps (skein next: `launch`, not
 //! awaited), and the chain state and the overlay's state as a step or a call loads them. skein
 //! next: no messages to the instance itself, no answers to a submitter, no address book, no gossip

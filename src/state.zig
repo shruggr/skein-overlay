@@ -24,8 +24,9 @@
 //!                 lookup's BEEF is the chain state's, `beefFor`)
 //!   pending    txid → {kind: "submission", txid, submission, event?, undecided?: true}
 //!                0.28.0 (David 2026-11-11: no thread is held open per transaction): for each
-//!                transaction a submission handed to the chain app and the chain app holds, the
-//!                context its subscription's step reads (`chain/tx/<txid>` → fn `chainTx`) —
+//!                transaction a submission's walk judged (plan B10 M18: not one judged before) and
+//!                the chain app holds, the context its subscription's step reads (`chain/tx/<txid>`
+//!                → fn `chainTx`) —
 //!                `submission` the submission's subject (hex), `event` its submit event; kept for the
 //!                transaction's life. skein next (SPEC 7): `undecided: true` — a topic could not rule
 //!                on it (its `MissingParents`): recorded by the chain app, judged again (`rejudge`, a

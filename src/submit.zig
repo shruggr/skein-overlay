@@ -11,13 +11,17 @@
 //!   transactions judged oldest first by the served topics (`judge`) against the state as
 //!   committed: a topic admits the subject NOW, else refused — undecided too — and nothing persists.
 //! - **The intake** (`take`, the step of `/overlay/submit`, `/overlay/sync`,
-//!   the in-VM `intake`): the chain app records the BEEF FIRST (an in-VM call of its `ingest`: its
-//!   transactions, its proofs, the broadcast of each unproven one), then the overlay judges, the
-//!   chain state read again. Each transaction the walk reaches gets its context (`pending`: the
-//!   submission and its submit event) and the app's `chainTx` subscription on its `chain/tx/<txid>`;
-//!   every one a topic takes and the chain state holds and does not reject is admitted in this step,
-//!   oldest first — each topic's judgement recorded (`applied`), the lookup services' hooks called,
-//!   the facts emitted.
+//!   the in-VM `intake`): the chain app has the BEEF recorded FIRST — for an arrival, the chain stage
+//!   recorded it before the handler (its `record` step over the entry's `door.chain`, 2026-11-30: the
+//!   handler only reads; it does not call `ingest` for its arrival); for the in-VM `intake`, an
+//!   in-VM call of the chain app's `ingest` in this step (its transactions, its proofs, the
+//!   broadcast of each unproven one). Then the overlay judges what its own record says it has not
+//!   judged (plan B10). Each transaction THIS walk judged gets its context (`pending`: the submission
+//!   and its submit event) and the app's `chainTx` subscription on its `chain/tx/<txid>`; then the
+//!   overlay's records for them are brought in line with the chain (`alignWithChain`, run directly
+//!   here and by that subscription later: every one a topic takes and the chain state holds and
+//!   does not reject is admitted in this step, oldest first — each topic's judgement recorded
+//!   (`applied`), the lookup services' hooks called, the facts emitted).
 //! - **Undecided** (David 2026-11-12): a valid BEEF a topic cannot rule on (its `MissingParents`) is
 //!   recorded by the chain app and marked here (`pending` `undecided: true`), the fact
 //!   `<app>/topic/tx/<txid>` `{verdict: "undecided"}`. A source held here but undecided is named to
@@ -28,10 +32,11 @@
 //!   recorded as undecided, one step judging it again (`rejudge`: launched, not awaited; one
 //!   transaction per step; each admission launches its own spenders). Nothing is launched for a
 //!   spender already decided.
-//! - **Later** (`heard`, the subscription's step, fn `chainTx`): the chain app's next fact about a
-//!   transaction — mined places it, seen (after a reorg) puts it back in the tail, rejected unwinds
-//!   it (`State.unapply`, the lookup services' `rejected`, the verdict `reverted`); not admitted, a
-//!   later fact the chain state no longer rejects on admits it.
+//! - **Later** (`alignWithChain`, the subscription's step, fn `chainTx`): the chain app's next fact
+//!   about a transaction steps the same work, the chain state read (not the fact) — held or mined
+//!   places it (mined, or back in the tail), rejected unwinds it (`State.unapply`, the lookup
+//!   services' `rejected`, the verdict `reverted`); not admitted, a chain state that no longer
+//!   rejects it admits it.
 //! - **The facts**: `<app>/topic/tx/<txid>` `{verdict: undecided | admitted | rejected | reverted}`
 //!   — `admitted` carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`, what the host needs
 //!   to announce the admission (SPEC 7 [P]) — and `<app>/topic/output/<txid>.<vout>` `{state:
@@ -424,7 +429,8 @@ pub fn txidOf(ev: Value) ![32]u8 {
 
 /// What a step reaches beyond its own state: the facts it emits (`<app>/topic/tx/<txid>`,
 /// `<app>/topic/output/<outpoint>`), the app's subscriptions (`on(name, fn)`), the launched
-/// re-judge steps, the chain app's `ingest` (an in-VM call) and its state as the step sees it now.
+/// re-judge steps, the chain app's `ingest` (an in-VM call: the in-VM `intake` alone — an arrival's
+/// BEEF the chain stage recorded before the handler) and its state as the step sees it now.
 pub const Wire = struct {
     ctx: *anyopaque,
     /// A fact `{event: <name>, …fields}`.
@@ -640,32 +646,43 @@ pub const Taken = struct {
     submission: ?[]const u8 = null,
 };
 
-/// The intake (SPEC 7): in this step the chain app records the BEEF first — `ingest {beef}` (an
-/// in-VM call: its transactions, proofs and broadcasts; an envelope chain.beef wrote for this entry
-/// is not proven again) — then the overlay judges, the chain state read again (`judge` over the
-/// BEEF as decoded before the call: what it held already reads as txid-only). Each transaction the
-/// walk reached and the chain app holds gets its context (`pending`) and the `chainTx`
+/// How the BEEF reached the intake: an arrival the chain stage recorded before the handler
+/// (`recorded`: the row's handler only reads the chain state, 2026-11-30), or the in-VM `intake`
+/// (`ingest`: the chain app's `ingest` called in this step first, verified in full there).
+pub const Arrival = enum { recorded, ingest };
+
+/// The intake (SPEC 7; the chain stage, 2026-11-30): the chain app has the BEEF recorded first —
+/// by the chain stage before the handler (`recorded`), or by an in-VM call of its `ingest {beef}`
+/// in this step (`ingest`: the in-VM `intake`), the chain state read again — then the overlay judges
+/// the transactions its own record says it has not judged (`judge`, plan B10). Each transaction
+/// THIS walk judged and the chain app holds (M18) gets its context (`pending`) and the `chainTx`
 /// subscription; one a topic could not rule on is marked undecided (its fact `undecided`), one no
-/// topic took has its verdict `rejected`; every one taken is admitted, oldest first, each admission
-/// launching a re-judge of its held undecided spenders. `topics`: the served topics that judge it.
-pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8) !Taken {
+/// topic took has its verdict `rejected`, each (transaction, topic) judged with nothing taken is
+/// marked `declined`. Then the overlay's records for them are brought in line with the chain once,
+/// directly (`alignWithChain`, at intake — the subscription did not exist when the chain app made
+/// its first announcement): every one taken is admitted, oldest first, each admission launching a
+/// re-judge of its held undecided spenders. `topics`: the served topics that judge it.
+pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8, arrival: Arrival) !Taken {
     const a = cx.a;
     const st = cx.st;
     const d = decodeInput(a, st, topics, beef) catch |e| return .{ .txid = .{0} ** 32, .outcome = .rejected, .reason = @errorName(e), .stepped = .{ .txid = .{0} ** 32 } };
     const subject = d.subject;
     const repeated = try st.isUndecided(subject);
-    // Records first: the chain app's ingest of the BEEF, in this step.
-    _ = cx.wire.ingest(a, try ingestArg(a, beef)) catch |e| {
-        const why = try a.dupe(u8, cx.wire.ingestError(e));
-        try emitVerdict(cx, subject, .rejected, null);
-        return .{ .txid = subject, .outcome = .rejected, .reason = why, .stepped = .{ .txid = subject, .heard = "failed" } };
-    };
-    try st.reopenChain(try cx.wire.chainHead(a));
+    if (arrival == .ingest) {
+        // Records first: the chain app's ingest of the BEEF, in this step.
+        _ = cx.wire.ingest(a, try ingestArg(a, beef)) catch |e| {
+            const why = try a.dupe(u8, cx.wire.ingestError(e));
+            try emitVerdict(cx, subject, .rejected, null);
+            return .{ .txid = subject, .outcome = .rejected, .reason = why, .stepped = .{ .txid = subject, .heard = "failed" } };
+        };
+        try st.reopenChain(try cx.wire.chainHead(a));
+    }
     const w = try judge(a, cx.caller, st, cx.in, d, topics, off);
     const ev = try event(a, subject, beef, w.items, off);
     const submission = try st.store.putValue(a, ev);
     // Each transaction THIS walk judged (M18: not one judged before, whose context names its own
     // submission) that the chain app holds: its context and its subscription.
+    var walked: std.ArrayList([32]u8) = .empty;
     for (d.txs) |dt| {
         if (!w.judgedHere(dt.txid)) continue;
         if (try st.isUndecided(dt.txid)) continue; // undecided here already: nothing changes
@@ -673,13 +690,15 @@ pub fn take(cx: Ctx, beef: Input, topics: []const []const u8, off: ?[]const u8) 
         const unsure = w.isUndecided(dt.txid);
         try st.putPending(dt.txid, .{ .submission = subject, .event = submission, .undecided = unsure });
         try cx.wire.subscribe(a, try chainTxName(a, dt.txid));
+        try walked.append(a, dt.txid);
         if (unsure) try emitVerdict(cx, dt.txid, .undecided, null);
         if (eql(u8, &dt.txid, &subject)) break;
     }
     for (w.rejected) |t| try emitVerdict(cx, t, .rejected, null);
     for (w.declined) |x| try st.putDeclined(x.topic, x.txid);
-    var out = Stepped{ .txid = subject, .heard = "ingested" };
-    try admitHeard(cx, ev, &out, true);
+    var out = try alignWithChain(cx, ev, walked.items, true);
+    out.txid = if (out.admitted) out.txid else subject;
+    out.heard = if (arrival == .ingest) "ingested" else "recorded";
     var outcome: Outcome = .rejected;
     for (topics) |t| if (try st.isApplied(t, subject)) if (try st.appliedRecord(t, subject)) |rec| {
         if (tookSomething(rec)) outcome = .admitted;
@@ -766,43 +785,6 @@ pub fn rejudge(cx: Ctx, txid: [32]u8) !Stepped {
     return out;
 }
 
-/// The chain app's fact `chain/tx/<txid>` as the subscription's step acts on it (skein-chain
-/// 0.12.0: `pending`, `seen` — only with reason "reorged" after a reorg, acted on as an unmined-again
-/// transaction is —, `mined` with its `height`, `rejected` with its reason and `by`), or a failed
-/// ingest call (`failed`).
-pub const Answer = union(enum) {
-    pending,
-    seen,
-    /// `result`: what to relay to the submitter as its proof (`height`; the block is read from the chain state).
-    mined: struct { result: ?Value = null },
-    rejected: []const u8,
-    failed: []const u8,
-    /// Anything else: nothing to act on.
-    other,
-};
-
-/// The fact `chain/tx/<txid>` read: its `status` (and `height`); a rejection's reason (and the
-/// transaction `by`, a double spend's winner or an input's rejected root) from the fact, else the
-/// chain state's settlement record.
-pub fn factOf(a: Allocator, st: *State, txid: [32]u8, fact: Value) !Answer {
-    const s = fact.getText("status") orelse return .other;
-    if (eql(u8, s, "pending")) return .pending;
-    if (eql(u8, s, "seen")) return .seen;
-    if (eql(u8, s, "mined")) {
-        const h = fact.getUint("height") orelse return .{ .mined = .{} };
-        return .{ .mined = .{ .result = .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "height", .value = .{ .uint = h } }}) } } };
-    }
-    if (eql(u8, s, "rejected")) {
-        const reason = fact.getText("reason") orelse blk: {
-            const sc = (try st.ch.settlementCid(txid)) orelse break :blk "rejected";
-            break :blk (try st.store.getValue(a, sc)).getText("reason") orelse "rejected";
-        };
-        if (fact.getText("by")) |by| return .{ .rejected = try std.fmt.allocPrint(a, "{s} by {s}", .{ reason, by }) };
-        return .{ .rejected = reason };
-    }
-    return .other;
-}
-
 /// One transaction admitted in a step: its topics and each one's judgement as recorded.
 pub const Admission = struct { txid: [32]u8, topics: []const []const u8, applied: []const state.Applied };
 
@@ -849,46 +831,48 @@ fn chainNow(st: *State, txid: [32]u8) !ChainNow {
     };
 }
 
-/// The step of a transaction's subscription (fn `chainTx`, 0.28.0) on the chain app's fact
-/// `chain/tx/<txid>` about it — `ev` the submission it came in (its `pending` record's `event`).
-/// The item admitted already (one of its topics applied it): mined places it (`mined`, the
-/// anchors); seen (reorged) places it back in the topic's tail; rejected unwinds it (the facts
-/// `reverted`). Not admitted: rejected is the fact `rejected`. Then, oldest first, every item the
-/// chain state holds and does not reject and that is not admitted is admitted (`admitHeard`: a
-/// proof overrides a rejection; a revived item), up to the first it does not.
-pub fn heard(cx: Ctx, ev: Value, txid: [32]u8, ans: Answer) !Stepped {
+/// doStuff (David 2026-11-30: `doStuff(); onChange(doStuff)`): the overlay's records for the
+/// transactions `txids` of the submission `ev` (its `pending` record's `event`) brought in line with
+/// the chain, the chain state read (`chainNow`) — run directly by the handler that judged them
+/// (`at_intake`) and by the subscription `chainTx` on each one's later `chain/tx/<txid>` facts (the
+/// fact itself is not read: its `reason` and `by` were never used). An item admitted already (one
+/// of its topics applied it): held or mined places it (`settleMined`, idempotent: mined, or back in
+/// the tail after a reorg); rejected unwinds it (the facts `reverted`). Not admitted: rejected is
+/// the fact `rejected`. Then, oldest first, every item the chain state holds and does not reject and
+/// that is not admitted is admitted (`admitHeard`: a proof overrides a rejection; a revived item),
+/// up to the first it does not. `heard`: the chain state's word for the last of `txids`.
+pub fn alignWithChain(cx: Ctx, ev: Value, txids: []const [32]u8, at_intake: bool) !Stepped {
     const a = cx.a;
     const st = cx.st;
-    const subject = try txidOf(ev);
-    var out = Stepped{ .txid = subject, .heard = @tagName(ans) };
+    var out = Stepped{ .txid = try txidOf(ev) };
     const its = try itemsOf(a, ev);
     var unapplied: std.ArrayList(state.Unapplied) = .empty;
-    for (its) |it| {
-        if (!eql(u8, &it.txid, &txid)) continue;
-        out.txid = it.txid;
-        if (try itemApplied(st, it)) {
-            // Admitted already: what the chain app says later.
-            switch (ans) {
-                .mined => _ = try st.settleMined(try calls.servedTopics(a, cx.in), it.txid),
-                // Unmined again (a reorg: `seen`, reason "reorged"): back in the tail where it was mined.
-                .seen => _ = try st.settleMined(try calls.servedTopics(a, cx.in), it.txid),
-                .rejected => |why| {
-                    var o = Stepped{ .txid = it.txid };
-                    try unwind(cx, it.txid, &o);
-                    _ = why;
-                    try unapplied.appendSlice(a, o.unapplied);
-                },
-                .pending, .failed, .other => {},
+    for (txids) |txid| {
+        const now = try chainNow(st, txid);
+        out.heard = @tagName(now);
+        for (its) |it| {
+            if (!eql(u8, &it.txid, &txid)) continue;
+            out.txid = it.txid;
+            if (try itemApplied(st, it)) {
+                // Admitted already: what the chain state says now.
+                switch (now) {
+                    .mined, .held => _ = try st.settleMined(try calls.servedTopics(a, cx.in), it.txid),
+                    .rejected => {
+                        var o = Stepped{ .txid = it.txid };
+                        try unwind(cx, it.txid, &o);
+                        try unapplied.appendSlice(a, o.unapplied);
+                    },
+                    .absent => {},
+                }
+            } else if (now == .rejected) {
+                // Not admitted: the verdict `rejected`; nothing deleted (a later proof admits it).
+                try emitVerdict(cx, it.txid, .rejected, null);
             }
-        } else switch (ans) {
-            // Not admitted: the verdict `rejected`; nothing deleted (a later proof admits it).
-            .rejected, .failed => try emitVerdict(cx, it.txid, .rejected, null),
-            .mined, .pending, .seen, .other => {},
+            break;
         }
-        break;
     }
     out.unapplied = unapplied.items;
-    try admitHeard(cx, ev, &out, false);
+    try admitHeard(cx, ev, &out, at_intake);
     return out;
 }
 
@@ -967,7 +951,7 @@ pub fn intake(cx: Ctx, args: Value) !struct { result: Value, done: ?Stepped } {
         const sub = try state.subjectOf(a, cx.st.store, d.subject);
         return .{ .result = try undecidedResult(a, d.subject, try unheldOf(a, cx.st, d, sub.tx, w.undecided)), .done = null };
     }
-    const t = try take(cx, beef, topics, off);
+    const t = try take(cx, beef, topics, off, .ingest);
     return .{ .result = switch (t.outcome) {
         .admitted => try judgedResult(cx, t.txid, topics),
         else => try rejectedResult(a, if (eql(u8, &t.txid, &(.{0} ** 32))) null else t.txid, t.reason orelse not_admitted),

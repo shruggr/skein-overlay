@@ -9,8 +9,11 @@
 >   now, nothing persisted; answered BRC-22's STEAK) and `/overlay/sync` (checks `chain.beef`; may
 >   be left undecided; answered `{txid, verdict}`). No row recheck: the chain stage's `confirm`
 >   re-checks the spends at COMMIT (2026-11-30).
-> - In the step the chain app records the BEEF first (an in-VM call of its `ingest`), then the
->   overlay judges. A topic's `MissingParents` leaves the transaction **undecided**: recorded,
+> - The chain stage records the BEEF before the handler (2026-11-30); the handler only reads the
+>   chain state and calls no `ingest` for its arrival. The overlay judges what its own record says
+>   it has not judged (per topic `applied` or `declined`, or `undecided` — never the chain app's
+>   holdings), then brings its records in line with the chain once directly and subscribes the
+>   same work (`chainTx`) to each judged transaction's later `chain/tx/<txid>` facts. A topic's `MissingParents` leaves the transaction **undecided**: recorded,
 >   marked (`pending` `undecided: true`), the fact `{verdict: "undecided"}`. A held-but-undecided
 >   source is unheld to the topic (so its child is undecided too); a repeated delivery of an
 >   undecided transaction changes nothing. When the overlay admits a transaction, each held

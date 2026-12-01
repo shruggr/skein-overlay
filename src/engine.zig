@@ -5,8 +5,9 @@
 //!
 //!   request /<app>/submit     handler `submit` (role anyone, checks chain.beef + <app>.admits; no
 //!                             recheck: the chain stage's confirm): the body is the envelope chain.beef wrote — the
-//!                             intake (submit.zig `take`): the chain app records it, the overlay
-//!                             judges and admits; answered BRC-22's STEAK
+//!                             intake (submit.zig `take`): the chain stage recorded it before this
+//!                             handler (no `ingest` here), the overlay judges and admits; answered
+//!                             BRC-22's STEAK
 //!   request /<app>/sync       handler `syncIntake` (role anyone, checks chain.beef; no recheck):
 //!                             what the host fetched from a peer, the same intake, and
 //!                             it may be left undecided; answered {txid, verdict}
@@ -17,7 +18,7 @@
 //!                             {fn, result} | {fn, error}
 //!   fn `chainTx`              the step of the app's subscription to a transaction's `chain/tx/<txid>`,
 //!                             made at its intake (args {event, box: <the name>, fn}): the chain state
-//!                             read (submit.zig `heard`)
+//!                             read, the same work the intake ran directly (submit.zig `alignWithChain`)
 //!   fn `rejudge`              a launched step `{fn: "rejudge", txid}` (submit.zig `rejudge`): one
 //!                             transaction recorded as undecided judged again, when a transaction it
 //!                             spends from was admitted
@@ -214,14 +215,16 @@ fn run(a: Allocator) anyerror!void {
 }
 
 /// `/<app>/submit` (`submit`) or `/<app>/sync` (`syncIntake`): the body is the envelope chain.beef
-/// wrote; the intake (submit.zig `take`) by every served topic; answered from the state.
+/// wrote; the chain stage recorded the BEEF before this handler (the chain stage, 2026-11-30: no
+/// `ingest` of the arrival here); the intake (submit.zig `take`) by every served topic; answered
+/// from the state.
 fn intakeStep(a: Allocator, step: Value, args: Value, op: []const u8) !void {
     const beef = submit.Input.of(args.get("body")) orelse return answerOnly(a, op, try routes.failure(a, 400, "the body is no BEEF envelope (the row's check chain.beef writes one)"));
     var loaded = try ev_.load(a, step);
     loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
     const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = &loaded.st, .in = step };
     const served = try calls.servedTopics(a, step);
-    const t = try submit.take(cx, beef, served, null);
+    const t = try submit.take(cx, beef, served, null, .recorded);
     var fields: std.ArrayList(cbor.Entry) = .empty;
     try fields.append(a, .{ .key = "outcome", .value = .{ .text = @tagName(t.outcome) } });
     if (t.submission) |sc| try fields.append(a, .{ .key = "submission", .value = .{ .cid = sc } });
@@ -289,8 +292,9 @@ fn answeredTail(a: Allocator, step: Value, loaded: anytype, op: []const u8, fiel
 
 /// 0.28.0: an item's `chain/tx/<txid>` subscription's step (fn `chainTx`, made at its intake;
 /// args `{event: <the fact's record>, box: <the name>, fn}`): its context read from state — the
-/// item's `pending` record names the submit event it came in — and the chain state acted on
-/// (submit.zig `heard`). No record (a transaction this engine never took in): nothing.
+/// item's `pending` record names the submit event it came in — and the overlay's records brought in
+/// line with the chain state (submit.zig `alignWithChain`, the work the intake ran directly; the
+/// fact's record is not read). No record (a transaction this engine never took in): nothing.
 fn chainTxStep(a: Allocator, step: Value, args: Value) !void {
     const s = vm.store();
     const name = args.getText("box") orelse return error.BadInput;
@@ -305,8 +309,7 @@ fn chainTxStep(a: Allocator, step: Value, args: Value) !void {
     const ev = try s.getValue(a, current);
     try fields.append(a, .{ .key = "submission", .value = .{ .cid = current } });
     const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = st, .in = step };
-    const fact = try s.getValue(a, args.getCid("event").?);
-    const done = try submit.heard(cx, ev, txid, try submit.factOf(a, st, txid, fact));
+    const done = try submit.alignWithChain(cx, ev, &.{txid}, false);
     return steppedTail(a, step, &loaded, "heard", done, &fields);
 }
 
