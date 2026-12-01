@@ -9,8 +9,13 @@
 >   now, nothing persisted; judged ONCE, at the door: the check puts its verdict record — the
 >   submit event plus the walk's `undecided`, `rejected`, `declined` — the kernel lists it in the
 >   entry's `door.blocks`, the step admits from it; answered BRC-22's STEAK from the verdict) and `/overlay/sync` (checks `chain.beef`; may
->   be left undecided; answered `{txid, verdict}`). No row recheck: the chain stage's `recheck`
->   re-checks the spends at COMMIT (2026-11-30).
+>   be left undecided; answered `{txid, verdict}`). The chain stage's `recheck` re-checks the
+>   spends at COMMIT (2026-11-30); the submit row has no row recheck. The sync row's recheck
+>   `overlay.unjudged` (F1, 2026-11-30): a delivery whose subject every served topic applied, or
+>   judged (applied, declined or undecided) with no other transaction in its BEEF unjudged here, is
+>   refused 409 `ERR_JUDGED` at COMMIT, nothing written — decided from the overlay's own record;
+>   a delivery whose BEEF proves a transaction the chain state holds without a proof (unproven or
+>   rejected) is never refused as a repeat.
 > - The chain stage records the BEEF before the handler (2026-11-30); the handler only reads the
 >   chain state and calls no `ingest` for its arrival. The overlay judges what its own record says
 >   it has not judged (per topic `applied` or `declined`, or `undecided` — never the chain app's
@@ -18,7 +23,7 @@
 >   same work (`chainTx`) to each judged transaction's later `chain/tx/<txid>` facts. A topic's `MissingParents` leaves the transaction **undecided**: recorded,
 >   marked (`pending` `undecided: true`), the fact `{verdict: "undecided"}`. A held-but-undecided
 >   source is unheld to the topic (so its child is undecided too); a repeated delivery of an
->   undecided transaction changes nothing. When the overlay admits a transaction, each held
+>   undecided transaction with nothing new is refused (above). When the overlay admits a transaction, each held
 >   spender recorded as undecided gets one launched re-judge step (`{fn: "rejudge", txid}`; one
 >   transaction per step).
 > - Gone: the pause (`rest`, `wakes`, `wait`, the HTTP wait), self-messages, answers to a

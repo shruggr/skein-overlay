@@ -6,6 +6,10 @@
 //!                     BEEF's subject now — judged once, here: the step admits from that record
 //!                     (O2-1) — else {reject: {status: 422, code: "ERR_NOT_ADMITTED", reason}} —
 //!                     undecided too; nothing persists
+//!   unjudged          the recheck `<app>.unjudged` on `/<app>/sync` (F1; at COMMIT, read only):
+//!                     {pass: {}} unless the overlay judged everything in the delivery already (its
+//!                     own record) and the BEEF proves nothing the chain state holds unproven —
+//!                     then {reject: {status: 409, code: "ERR_JUDGED", reason}}, nothing written
 //!   lookup            read row `/<app>/lookup` (POST, JSON {service, query}) → {type: "output-list",
 //!                     outputs: [{beef, outputIndex, context?}]}; X-Aggregation: yes → the compact form
 //!   listTopicManagers, listLookupServiceProviders        read rows `/<app>/listTopicManagers`, …
@@ -190,6 +194,7 @@ pub fn call(a: Allocator, call_in: Value) !void {
     // row's handler names), else the genesis's.
     const in = try ev_.configured(a, call_in, arg);
     if (eql(u8, func, "admits")) return vm.answer(a, try admitsCheck(a, in, arg));
+    if (eql(u8, func, "unjudged")) return vm.answer(a, try unjudgedCheck(a, in, arg));
     const out = if (eql(u8, func, "lookup"))
         try lookup(a, in, arg)
     else if (eql(u8, func, "listTopicManagers"))
@@ -231,6 +236,25 @@ pub fn admitsCheck(a: Allocator, in: Value, arg: Value) !Value {
     const vc = try vm.store().putValue(a, verdict);
     return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "pass", .value = .{ .map = try a.dupe(cbor.Entry, &.{
         .{ .key = "blocks", .value = .{ .array = try a.dupe(Value, &.{.{ .cid = vc }}) } },
+    }) } }}) };
+}
+
+/// `<app>.unjudged` (F1, build-review-2026-11-30 item 4): the sync row's recheck, at COMMIT, at the
+/// tip, read only. The package's body is the envelope chain.beef wrote (its blocks visible); passed
+/// unless the overlay judged everything in the delivery already by its own record and the BEEF
+/// proves nothing the chain state holds unproven (submit.zig `judgedAlready`) → {pass: {}} |
+/// {reject: {status: 409, code: "ERR_JUDGED", reason}}. Puts nothing.
+pub fn unjudgedCheck(a: Allocator, in: Value, arg: Value) !Value {
+    const req = arg.get("request") orelse return reject(a, 400, "unjudged is a request row's recheck");
+    const body = (req.get("payload") orelse return reject(a, 400, "a request with no payload")).get("body") orelse Value.null;
+    const beef = submit_mod.Input.of(body) orelse return reject(a, 400, "the body is no BEEF envelope: chain.beef comes first on the row");
+    var st = try load(a, in);
+    const why = (try submit_mod.judgedAlready(a, &st, try calls.servedTopics(a, in), beef)) orelse
+        return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "pass", .value = .{ .map = &.{} } }}) };
+    return .{ .map = try a.dupe(cbor.Entry, &.{.{ .key = "reject", .value = .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "status", .value = .{ .uint = 409 } },
+        .{ .key = "code", .value = .{ .text = "ERR_JUDGED" } },
+        .{ .key = "reason", .value = .{ .text = why } },
     }) } }}) };
 }
 

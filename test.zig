@@ -447,6 +447,24 @@ const Instance = struct {
             },
         };
     }
+    /// The sync row's recheck `overlay.unjudged` (F1; at COMMIT, read only: a call over a write cache
+    /// of its own, dropped afterwards): null lets the delivery in, else why it is refused (409 ERR_JUDGED).
+    fn unjudged(self: *Instance, bytes: []const u8) !?[]const u8 {
+        return self.unjudgedWith(.{ .bytes = bytes });
+    }
+    fn unjudgedWith(self: *Instance, input: submit.Input) !?[]const u8 {
+        var ovl = Overlay{ .inner = self.ms.store(), .arena = self.a };
+        self.current = ovl.store();
+        defer self.current = self.ms.store();
+        const ch = try self.a.create(state.Chain);
+        ch.* = try c.open(self.a, ovl.store(), self.chain_root, .regtest);
+        var st = try state.State.load(self.a, ovl.store(), self.ov_root, ch);
+        st.now = self.now;
+        const n0 = self.count("identify");
+        const why = try submit.judgedAlready(self.a, &st, self.topics, input);
+        try std.testing.expectEqual(n0, self.count("identify")); // it judges nothing
+        return why;
+    }
     /// The served topics' judgement of a BEEF against the state as it stands (read only, as the check).
     fn judgeOf(self: *Instance, bytes: []const u8) !submit.Walked {
         var ovl = Overlay{ .inner = self.ms.store(), .arena = self.a };
@@ -2247,7 +2265,7 @@ test "a parent admitted at its intake (0.28.0: nothing in flight, skein-overlay#
 
 
 
-test "the manifest (skein next, SPEC 3 and 7): the two content-proven request rows with their checks and no recheck (the chain stage's recheck), the commands with role root, the reads with role anyone; no row of the old forms" {
+test "the manifest (skein next, SPEC 3 and 7): the two content-proven request rows with their checks — the submit row no recheck (the chain stage's recheck), the sync row's recheck overlay.unjudged (F1) — the commands with role root, the reads with role anyone; no row of the old forms" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2273,7 +2291,8 @@ test "the manifest (skein next, SPEC 3 and 7): the two content-proven request ro
     const syn = (try manifestRow(a, "/overlay/sync")).?;
     try std.testing.expectEqualStrings("anyone", syn.get("role").?.string);
     try expectStrings(syn.get("checks").?, &.{"chain.beef"});
-    try std.testing.expect(syn.get("recheck") == null);
+    // F1: the sync row's recheck, at COMMIT — a delivery judged already refused, nothing written.
+    try std.testing.expectEqualStrings("overlay.overlay.unjudged", syn.get("recheck").?.string);
     try std.testing.expectEqualStrings("overlay.overlay.syncIntake", syn.get("handler").?.string);
     // The commands: role root, no checks (CF1: register takes no BEEF).
     for ([_][]const u8{ "register", "deregister", "registerLookup", "deregisterLookup" }) |f| {
@@ -3551,9 +3570,12 @@ test "the chain stage, sync: a parent and a child both new in one BEEF, recorded
     var inst = try Instance.init(a, &ms);
     const x = try chain3(a, &inst);
     const two = try chainBeef(a, x);
+    try std.testing.expect((try inst.unjudged(two)) == null); // F1: a first delivery is let in
     const t = try inst.take(two);
     try std.testing.expectEqual(submit.Outcome.admitted, t.outcome);
     try std.testing.expectEqual(@as(usize, 3), inst.count("identify")); // fund (declined), t1, t2
+    // F1: the same BEEF again is refused by the row's recheck (the subject applied, nothing proven anew).
+    try std.testing.expect(std.mem.startsWith(u8, (try inst.unjudged(two)).?, "Judged: "));
     try std.testing.expectEqual(@as(usize, 0), inst.wire_.ingested.items.len);
     try std.testing.expectEqual(@as(usize, 2), t.stepped.admissions.len);
     try std.testing.expect(try inst.applied(x.t1.txid));
@@ -3568,6 +3590,115 @@ test "the chain stage, sync: a parent and a child both new in one BEEF, recorded
     try std.testing.expect(!again.stepped.admitted);
     try std.testing.expectEqual(facts, factCount(&inst));
     try std.testing.expectEqualSlices(u8, root, inst.ov_root.?);
+}
+
+test "F1 the sync row's recheck (overlay.unjudged): a repeat whose subject every topic applied is refused, also when its BEEF carries an ancestor never judged here (the walk would judge nothing); a first delivery let in" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const x = try chain3(a, &inst);
+    // F held by the chain app (recorded alone), never judged by the overlay.
+    try inst.record(.{ .bytes = try fundBeef(a, x.f) });
+    const t1_only = try beef.serialize(a, .{ .version = beef.V2, .bumps = &.{}, .entries = try a.dupe(beef.Entry, &.{
+        .{ .txid = x.f.txid, .format = .txid_only },
+        .{ .txid = x.t1.txid, .format = .raw, .raw = x.t1.raw, .tx = x.t1.tx },
+    }) });
+    try std.testing.expect((try inst.unjudged(t1_only)) == null);
+    try std.testing.expectEqual(submit.Outcome.admitted, (try inst.take(t1_only)).outcome);
+    var st = try inst.load();
+    try std.testing.expect(!(try st.judgedByAll(inst.topics, x.f.txid)));
+    // The same subject again, now with F raw (never judged here): refused — every topic applied t1.
+    const with_f = try withFund(a, x.f, x.t1);
+    try std.testing.expect(std.mem.startsWith(u8, (try inst.unjudged(with_f)).?, "Judged: "));
+    try std.testing.expect(std.mem.indexOf(u8, (try inst.unjudged(t1_only)).?, "applied") != null);
+    // By the door's envelope (the row's own input): the same.
+    try std.testing.expect((try inst.unjudgedWith(.{ .envelope = try pointerOf(a, ms.store(), with_f) })) != null);
+    // A new subject spending it: let in.
+    try std.testing.expect((try inst.unjudged(try chainBeef(a, x))) == null);
+}
+
+test "F1 the sync row's recheck: an undecided subject alone again is refused; with an ancestor never judged here let in (the walk judges it); a subject every topic declined again refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    const x = try strictChain(a, &inst);
+    // F alone: no topic takes it — declined. Again: refused (judged; its proof the chain's already).
+    try std.testing.expect((try inst.unjudged(x.bf)) == null);
+    _ = try inst.take(x.bf);
+    var st0 = try inst.load();
+    try std.testing.expect(try st0.isDeclined("tm_demo", x.f.txid));
+    const why_f = (try inst.unjudged(x.bf)).?;
+    try std.testing.expect(std.mem.indexOf(u8, why_f, "applied or declined") != null);
+    // t2 alone (its parent t1 not held): undecided. Again alone: refused.
+    try std.testing.expectEqual(submit.Outcome.undecided, (try inst.take(x.b2)).outcome);
+    const why_t2 = (try inst.unjudged(x.b2)).?;
+    try std.testing.expect(std.mem.indexOf(u8, why_t2, "undecided") != null);
+    try std.testing.expect((try inst.unjudgedWith(.{ .envelope = try pointerOf(a, ms.store(), x.b2) })) != null);
+    // t2 again with its parent t1 raw (never judged here): let in; the walk judges t1 (admitted) and
+    // launches t2's re-judge; t2 itself is not judged in this step. (t2 carries its BUMP at 3.)
+    const t1_t2 = try beef.serialize(a, .{ .version = beef.V2, .bumps = (try beef.parse(a, x.b2)).bumps, .entries = try a.dupe(beef.Entry, &.{
+        .{ .txid = x.t1.txid, .format = .raw, .raw = x.t1.raw, .tx = x.t1.tx },
+        .{ .txid = x.t2.txid, .format = .raw_with_bump, .bump = 0, .raw = x.t2.raw, .tx = x.t2.tx },
+    }) });
+    try std.testing.expect((try inst.unjudged(t1_t2)) == null);
+    try std.testing.expect((try inst.unjudgedWith(.{ .envelope = try pointerOf(a, ms.store(), t1_t2) })) == null);
+    const ids = inst.count("identify");
+    const r = try inst.take(t1_t2);
+    try std.testing.expectEqual(submit.Outcome.repeated, r.outcome);
+    try std.testing.expectEqual(ids + 1, inst.count("identify")); // t1 alone
+    try std.testing.expect(try inst.applied(x.t1.txid));
+    try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
+}
+
+test "F1 the sync row's recheck: a proof is never refused as a repeat — a BEEF proving a transaction the chain state holds unproven, or holds rejected (unwound here), is let in; the same without the proof refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try Instance.init(a, &ms);
+    // Held unproven: t1, t2 applied, unmined. The same BEEF again: refused; t2 with its proof: let in.
+    const x = try chain3(a, &inst);
+    const two = try chainBeef(a, x);
+    _ = try inst.take(two);
+    try std.testing.expect((try inst.unjudged(two)) != null);
+    const m2 = try minedAlone(a, x.f.h1, 2, x.t2);
+    try inst.headers(&.{&m2.header});
+    try std.testing.expect((try inst.unjudged(m2.beef)) == null);
+    try std.testing.expect((try inst.unjudgedWith(.{ .envelope = try pointerOf(a, ms.store(), m2.beef) })) == null);
+    // Recorded (the chain stage): t2 proven now — the same proof again is a repeat, refused.
+    _ = try inst.take(m2.beef);
+    var ch = try inst.chain();
+    try std.testing.expectEqual(c.state.Status.proven, try ch.status(x.t2.txid));
+    try std.testing.expect((try inst.unjudged(m2.beef)) != null);
+
+    // Held rejected: t admitted, then rejected — unwound (declined here). Again without a proof:
+    // refused; with its proof: let in (and admitted again by the walk, the proof over the rejection).
+    var ms2 = c.store.MemStore.init(std.testing.allocator);
+    defer ms2.deinit();
+    var y = try Instance.init(a, &ms2);
+    const k = try keys(0x42);
+    const f = try fund(a, 0x66, 1, &k.p2pkh);
+    try y.headers(&.{&f.h1});
+    const t = try spend(a, &f.tx, 0, &.{.{ 1, &k.token }}, k.priv);
+    const bytes = try withFund(a, f, t);
+    try std.testing.expectEqual(submit.Outcome.admitted, (try y.take(bytes)).outcome);
+    _ = try y.chainStatus(t.txid, "REJECTED", null);
+    _ = try y.answer(t.txid);
+    var yst = try y.load();
+    try std.testing.expect(!(try yst.isApplied("tm_demo", t.txid)) and try yst.judgedByAll(y.topics, t.txid));
+    try std.testing.expect(std.mem.startsWith(u8, (try y.unjudged(bytes)).?, "Judged: "));
+    const mt = try minedAlone(a, f.h1, 2, t);
+    try y.headers(&.{&mt.header});
+    try std.testing.expect((try y.unjudged(mt.beef)) == null);
+    try std.testing.expect((try y.unjudgedWith(.{ .envelope = try pointerOf(a, ms2.store(), mt.beef) })) == null);
+    try std.testing.expectEqual(submit.Outcome.admitted, (try y.take(mt.beef)).outcome);
 }
 
 test "doStuff (alignWithChain): the handler's direct run and the subscription's step are the same work — mined known at intake places it as a later proof does; a rejection unwinds it the same by either" {

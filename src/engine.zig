@@ -9,8 +9,9 @@
 //!                             handler (no `ingest` here); judged once, at the door: the check's
 //!                             verdict record found in the entry's door.blocks, admitted from it
 //!                             (O2-1); answered BRC-22's STEAK from the verdict
-//!   request /<app>/sync       handler `syncIntake` (role anyone, checks chain.beef; no recheck):
-//!                             what the host fetched from a peer, the same intake, and
+//!   request /<app>/sync       handler `syncIntake` (role anyone, checks chain.beef; recheck <app>.unjudged:
+//!                             a delivery judged already refused 409 ERR_JUDGED, F1): what the
+//!                             host fetched from a peer, the same intake, and
 //!                             it may be left undecided; answered {txid, verdict}
 //!   request /<app>/register,  handlers `register`, `deregister`, `registerLookup`, `deregisterLookup`
 //!   …                         (role root): body dag-cbor {topic, program} / {topic} / {service,

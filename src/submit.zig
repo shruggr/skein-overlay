@@ -32,7 +32,8 @@
 //!   `<app>/topic/tx/<txid>` `{verdict: "undecided"}`. A source held here but undecided is named to
 //!   the topic as unheld (`unheldOf`), as is one undecided earlier in the same walk: a child of an
 //!   undecided parent is undecided too. A delivery of a transaction already undecided here changes
-//!   nothing. The way out, with no token knowledge: when the overlay ADMITS a transaction it asks
+//!   nothing (on the sync row such a repeat with nothing new is refused at COMMIT, `judgedAlready`,
+//!   F1). The way out, with no token knowledge: when the overlay ADMITS a transaction it asks
 //!   the chain state what spends its outputs (`spendersOfTx`) and launches, for each held spender
 //!   recorded as undecided, one step judging it again (`rejudge`: launched, not awaited; one
 //!   transaction per step; each admission launches its own spenders). Nothing is launched for a
@@ -276,6 +277,63 @@ pub fn admits(a: Allocator, caller: calls.Caller, st: *State, in: Value, beef: I
     }
     if (w.isUndecided(d.subject)) return .{ .refused = "Undecided: a topic cannot rule on it yet (MissingParents): not admitted now" };
     return .{ .refused = w.why orelse not_admitted };
+}
+
+/// `overlay.unjudged`, the sync row's recheck (F1, build-review-2026-11-30 item 4; run at COMMIT, at
+/// the tip, read only): null lets the delivery in; else why it is refused (409 ERR_JUDGED) — the
+/// overlay judged everything in it already, by its OWN record (`applied`, `declined`, the
+/// `undecided` marker; never the chain app's holdings):
+///   (A) every served topic applied the subject — `judge` would walk nothing (`unchanged`); or
+///   (B) every served topic judged the subject (`judgedByAll`: undecided here, or each applied or
+///       declined it) and the BEEF carries no other transaction the overlay has not judged (the
+///       decoder reads every judged non-subject entry txid-only: the subject is all that is left).
+/// A proof is never refused as a repeat (planner's ruling F1-Q2): a delivery whose BEEF proves (a BUMP
+/// proves it) a transaction the chain state holds without a proof — unproven, or rejected — is let
+/// in (`newProof`: the chain state read for that one question). No served topic, or a BEEF that
+/// does not decode: let in (the handler answers it as today).
+pub fn judgedAlready(a: Allocator, st: *State, topics: []const []const u8, beef: Input) !?[]const u8 {
+    if (topics.len == 0) return null;
+    const d = decodeInput(a, st, topics, beef) catch return null;
+    const subject = d.subject;
+    const all_applied = try allApplied(st, topics, subject);
+    if (!all_applied) {
+        if (!(try st.judgedByAll(topics, subject))) return null;
+        for (d.txs) |dt| if (!eql(u8, &dt.txid, &subject)) return null;
+    }
+    if (try newProof(a, st, beef)) return null;
+    const how = if (all_applied) "applied" else if (try st.isUndecided(subject)) "undecided" else "applied or declined";
+    return try std.fmt.allocPrint(a, "Judged: {s} is judged here already ({s} for every served topic); nothing in this delivery is new to the overlay", .{ &c.header.toHex(subject), how });
+}
+
+/// Whether the BEEF proves a transaction the chain state holds without a proof (unproven, or
+/// rejected): for an envelope, what its pointer record says its BUMPs prove (`proves`, read as the
+/// chain app's own recheck reads it, skein-sdk `record.provenBy`); for bytes, the transactions the
+/// decoded BUMPs prove. Each such transaction's status read from the chain state at the tip.
+fn newProof(a: Allocator, st: *State, beef: Input) !bool {
+    switch (beef) {
+        .envelope => |env| {
+            const e = c.record.envelopeOf(env) orelse return false;
+            const rec = st.store.getValue(a, e.beef) catch return false;
+            const txs = rec.getArray("txs") orelse return false;
+            const by = c.record.provenBy(a, rec) catch return false;
+            for (txs, by) |t, p| {
+                if (p == null or t != .cid) continue;
+                const txid = c.store.bitcoinHash(t.cid) orelse continue;
+                if (try heldUnproven(st, txid)) return true;
+            }
+        },
+        .bytes => |b| {
+            const d = state.decode(a, st.store, null, b) catch return false;
+            for (d.proven) |p| if (try heldUnproven(st, p.txid)) return true;
+        },
+    }
+    return false;
+}
+
+/// The chain state holds `txid` and has no proof of it (unproven, or rejected).
+fn heldUnproven(st: *State, txid: [32]u8) !bool {
+    if (!(try st.ch.holds(txid))) return false;
+    return (try st.ch.status(txid)) != .proven;
 }
 
 /// The door's verdict record (O2-1): the submit event of the walk (`event`), plus its `undecided`,
