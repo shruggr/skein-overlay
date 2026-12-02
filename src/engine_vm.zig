@@ -85,7 +85,8 @@ pub fn stateHead(a: Allocator, in: Value) ![]const u8 {
 /// A READ's overlay state (`<app>/state`) over the node's chain state as it is NOW (WP-O2: the root the
 /// `chain` import answers, `vm.chainRoot` — the install's node through the kernel's chain service, the
 /// instance holding no chain state of its own), read only (`state.openRead`); `head` the overlay state's
-/// CID it loaded. Never in a step (`loadStep`), where the import is refused.
+/// CID it loaded. Never in a step (`loadStep`), where the import is refused, nor in the gate (WP-O3:
+/// `loadOwn`).
 pub fn load(a: Allocator, in: Value) !struct { st: state.State, head: ?[]const u8 } {
     const s = vm.store();
     const h = try vm.head(a, try stateHead(a, in));

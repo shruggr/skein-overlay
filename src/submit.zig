@@ -47,7 +47,9 @@
 //!   does not want (the body is not a BEEF; no topic is served; every served topic has judged the
 //!   subject and took nothing), everything else passes, a subject a topic cannot rule on yet too. The
 //!   BEEF decoded, its transactions judged oldest first by the served topics against the overlay's own
-//!   records and the node's current chain state (what it holds). Nothing written, nothing kept.
+//!   records only, by the callback's own rule (WP-O3, `heardHolds`): a source is held when it was heard
+//!   here or the BEEF carries it raw; "judged" is `judgedFor`. Nothing of the node is read; nothing
+//!   written, nothing kept.
 //!
 //! The context record (a walk's judgements, put in the store; a `pending` record names it):
 //!
@@ -102,9 +104,8 @@ pub fn identify(a: Allocator, caller: calls.Caller, program: []const u8, topic: 
 
 /// What a walk asks of the record it judges against (WP-O1): whether a source transaction is held
 /// (else the topic is told it is unheld), and whether a topic judged a transaction already (then it
-/// is passed over by that topic). A step's (`stepHolds`): held = heard here; judged = the overlay's
-/// own record for that topic. The check's (`admits`): held = the node's chain state holds it or the
-/// BEEF carries it; judged = applied, or declined and not the subject (as before WP-O1).
+/// is passed over by that topic). WP-O3: ONE rule for the gate and the callback (`heardHolds`): held =
+/// heard here, or (the gate's walk) carried raw by the BEEF it judges; judged = `judgedFor`.
 pub const Holds = struct {
     ctx: *anyopaque,
     heldFn: *const fn (ctx: *anyopaque, txid: [32]u8) anyerror!bool,
@@ -118,18 +119,26 @@ pub const Holds = struct {
     }
 };
 
-fn stepHeld(ctx: *anyopaque, txid: [32]u8) anyerror!bool {
-    const st: *State = @ptrCast(@alignCast(ctx));
-    return st.isHeard(txid);
+/// The one rule for when a source is heard (WP-O3: the gate and the callback alike): the overlay
+/// heard of it (`heard`), or — the gate's walk, before the node has told it of this BEEF — the BEEF
+/// carries it raw (`carried`: the callback will hear it in the same event). Judged = `judgedFor`.
+const Heard = struct { st: *State, carried: ?state.Decoded };
+fn heardHeld(ctx: *anyopaque, txid: [32]u8) anyerror!bool {
+    const h: *Heard = @ptrCast(@alignCast(ctx));
+    if (try h.st.isHeard(txid)) return true;
+    return if (h.carried) |d| inBeef(d, txid) else false;
 }
-fn stepJudged(ctx: *anyopaque, t: []const u8, txid: [32]u8, _: bool) anyerror!bool {
-    const st: *State = @ptrCast(@alignCast(ctx));
-    return judgedFor(st, t, txid);
+fn heardJudged(ctx: *anyopaque, t: []const u8, txid: [32]u8, _: bool) anyerror!bool {
+    const h: *Heard = @ptrCast(@alignCast(ctx));
+    return judgedFor(h.st, t, txid);
 }
 
-/// A step's walk: held = heard here (the node told this instance of it); judged = `judgedFor`.
-pub fn stepHolds(st: *State) Holds {
-    return .{ .ctx = st, .heldFn = stepHeld, .judgedFn = stepJudged };
+/// The walk's record (WP-O3, one for the gate and the callback): held = heard here, or carried raw by
+/// the BEEF the gate judges (`carried`; null in a step); judged = `judgedFor`.
+pub fn heardHolds(a: Allocator, st: *State, carried: ?state.Decoded) !Holds {
+    const h = try a.create(Heard);
+    h.* = .{ .st = st, .carried = carried };
+    return .{ .ctx = h, .heldFn = heardHeld, .judgedFn = heardJudged };
 }
 
 /// Whether topic `t` judged `txid` already, by the overlay's own record (WP-O1, per topic): it
@@ -139,6 +148,12 @@ pub fn stepHolds(st: *State) Holds {
 pub fn judgedFor(st: *State, t: []const u8, txid: [32]u8) !bool {
     if (try st.isApplied(t, txid)) return true;
     if (try st.isDeclined(t, txid)) return true;
+    return contextCarries(st, t, txid);
+}
+
+/// Whether `txid`'s `pending` context carries topic `t`'s judgement of it (taken, not yet admitted —
+/// or admitted and unwound: a later word that the node holds it admits it again, `alignWithChain`).
+pub fn contextCarries(st: *State, t: []const u8, txid: [32]u8) !bool {
     const rec = (try st.pendingRecord(txid)) orelse return false;
     const ec = rec.getCid("event") orelse return false;
     const ev = try st.store.getValue(st.arena, ec);
@@ -147,24 +162,6 @@ pub fn judgedFor(st: *State, t: []const u8, txid: [32]u8) !bool {
         for (it.topics) |j| if (eql(u8, j.getText("topic") orelse return error.BadEvent, t)) return true;
     }
     return false;
-}
-
-const CheckHolds = struct { st: *State, d: state.Decoded };
-fn checkHeld(ctx: *anyopaque, txid: [32]u8) anyerror!bool {
-    const h: *CheckHolds = @ptrCast(@alignCast(ctx));
-    return (try (try h.st.chainRead()).holds(txid)) or inBeef(h.d, txid);
-}
-fn checkJudged(ctx: *anyopaque, t: []const u8, txid: [32]u8, subject: bool) anyerror!bool {
-    const h: *CheckHolds = @ptrCast(@alignCast(ctx));
-    if (try h.st.isApplied(t, txid)) return true;
-    return !subject and try h.st.isDeclined(t, txid);
-}
-
-/// The check's walk over a decoded BEEF: held = the node's chain state holds it, or the BEEF carries it.
-fn checkHolds(a: Allocator, st: *State, d: state.Decoded) !Holds {
-    const h = try a.create(CheckHolds);
-    h.* = .{ .st = st, .d = d };
-    return .{ .ctx = h, .heldFn = checkHeld, .judgedFn = checkJudged };
 }
 
 /// The input sources of `tx` a topic is to treat as unreadable (0.19.0; skein next, SPEC 7 [P]):
@@ -327,10 +324,12 @@ fn gateRefused(status: u64, reason: []const u8) Gate {
 /// decoder's error), no topic is served (422), or EVERY served topic has judged the subject and took
 /// nothing (422, the topics' reasons) — and everything else passes: a subject a topic took now or
 /// took before, one a topic cannot rule on yet (MissingParents, or undecided here already), one a topic
-/// has not judged. The served topics judge the BEEF's transactions oldest first against the overlay's
-/// own records and the node's CURRENT chain state (`st.ch`, the `chain` import's root: what it holds is
-/// held for the walk, as is what the BEEF carries). A chain status is not judged here: the node's check
-/// does. Nothing is written and the judgement is not kept: the callback's verdict is the one written.
+/// has not judged, or one admitted and unwound whose context may admit it again. WP-O3: the served
+/// topics judge the BEEF's transactions oldest first by the callback's own rule, over the overlay's OWN
+/// records only (`heardHolds`: held = heard here, or carried raw by this BEEF — the callback hears it in
+/// the same event; judged = `judgedFor`, so a subject declined before is not judged again). Nothing of
+/// the node is read (`st.ch` is null). A chain status is not judged here: the node's check does.
+/// Nothing is written and the judgement is not kept: the callback's verdict is the one written.
 pub fn gate(a: Allocator, caller: calls.Caller, st: *State, in: Value, body: Value) !Gate {
     const bytes = switch (body) {
         .bytes => |b| b,
@@ -342,7 +341,7 @@ pub fn gate(a: Allocator, caller: calls.Caller, st: *State, in: Value, body: Val
         error.OutOfMemory => return e,
         else => return gateRefused(422, @errorName(e)),
     };
-    const w = try judge(a, caller, st, in, try walkOf(a, d), try checkHolds(a, st, d), topics, null);
+    const w = try judge(a, caller, st, in, try walkOf(a, d), try heardHolds(a, st, d), topics, null);
     if (w.isUndecided(d.subject)) return .pass;
     for (topics) |t| {
         if (w.takenBy(t, d.subject)) return .pass;
@@ -351,7 +350,9 @@ pub fn gate(a: Allocator, caller: calls.Caller, st: *State, in: Value, body: Val
             continue;
         }
         if (w.declinedBy(t, d.subject)) continue;
-        return .pass; // this topic has not judged it
+        // Declined here before, and no context of it left to admit it again: a definite "took nothing".
+        if ((try st.isDeclined(t, d.subject)) and !(try contextCarries(st, t, d.subject))) continue;
+        return .pass; // this topic has not judged it, or may still admit it
     }
     return gateRefused(422, w.why orelse not_admitted);
 }
@@ -368,7 +369,7 @@ pub fn walkOf(a: Allocator, d: state.Decoded) ![]const [32]u8 {
 
 /// The check's walk over a decoded BEEF (`admits`, and a test's preview of it).
 pub fn judgeDecoded(a: Allocator, caller: calls.Caller, st: *State, in: Value, d: state.Decoded, topics: []const []const u8) !Walked {
-    return judge(a, caller, st, in, try walkOf(a, d), try checkHolds(a, st, d), topics, null);
+    return judge(a, caller, st, in, try walkOf(a, d), try heardHolds(a, st, d), topics, null);
 }
 
 
@@ -712,7 +713,7 @@ pub fn heard(cx: Ctx, ev: Value) !Stepped {
         };
     }
     if (walk.items.len > 0) {
-        const w = try judge(a, cx.caller, st, cx.in, walk.items, stepHolds(st), topics, null);
+        const w = try judge(a, cx.caller, st, cx.in, walk.items, try heardHolds(a, st, null), topics, null);
         const last = walk.items[walk.items.len - 1];
         const ctx = try event(a, last, w.items);
         const ctx_cid = try st.store.putValue(a, ctx);
@@ -800,7 +801,7 @@ pub fn rejudge(cx: Ctx, txid: [32]u8) !Stepped {
         if (try st.isApplied(t, txid)) continue;
         const prog = (try calls.configuredProgram(cx.in, served, t)) orelse continue;
         const previous = try st.previousCoins(t, sub.tx);
-        const ins = identify(a, cx.caller, prog, t, sub, previous, null, try unheldOf(a, st, stepHolds(st), sub.tx, &.{})) catch |e| {
+        const ins = identify(a, cx.caller, prog, t, sub, previous, null, try unheldOf(a, st, try heardHolds(a, st, null), sub.tx, &.{})) catch |e| {
             if ((try missingOf(a, cx.caller, e)) != null) unsure = true else try declined.append(a, t);
             continue;
         };
@@ -994,7 +995,7 @@ fn admitItem(cx: Ctx, it: EventItem, records: *std.ArrayList([]const u8)) !Admis
             .{ .outputs_to_admit = try uintList(a, j.get("outputsToAdmit")), .coins_to_retain = try uintList(a, j.get("coinsToRetain")), .ancillary_txids = try hexList(a, j.get("ancillaryTxids")) }
         else blk: {
             const prog = (try calls.configuredProgram(cx.in, served, t.*)) orelse continue;
-            break :blk identify(a, cx.caller, prog, t.*, sub, previous, null, try unheldOf(a, st, stepHolds(st), sub.tx, &.{})) catch continue;
+            break :blk identify(a, cx.caller, prog, t.*, sub, previous, null, try unheldOf(a, st, try heardHolds(a, st, null), sub.tx, &.{})) catch continue;
         };
         ap.* = st.apply(sub, t.*, previous, ins) catch |e| switch (e) {
             error.BadInstructions, error.UnknownAncillary => continue,

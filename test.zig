@@ -405,7 +405,9 @@ const Instance = struct {
     /// The topics a submission requests (X-Topics, or the gossip message's).
     topics: []const []const u8 = &.{"tm_demo"},
     /// How the topic program judges: tm_demo's identify, or it naming ancillary txids (skein-overlay#4).
-    identify_: enum { demo, funding, unknown, strict, chain } = .demo,
+    /// `.pair` (WP-O3): the topic named in the call picks the rule — tm_chain_demo's for
+    /// `tm_chain_demo`, tm_demo's shipped one for any other — so one instance serves both demo topics.
+    identify_: enum { demo, funding, unknown, strict, chain, pair } = .demo,
     calls_: std.StringHashMapUnmanaged(usize) = .empty,
     /// Transactions a proof linked in a registration whose chain-app `proof` step (skein-sdk 0.21.0
     /// `settleProven`: double spends, inputs' spent, the broadcast) has not run.
@@ -472,6 +474,7 @@ const Instance = struct {
                 .unknown => topic.judge(a, self.current, unknownIdentify, arg),
                 .strict => topic.judge(a, self.current, demo.identifyStrict, arg),
                 .chain => topic.judge(a, self.current, chain_demo.identify, arg),
+                .pair => if (std.mem.eql(u8, arg.getText("topic") orelse "", "tm_chain_demo")) topic.judge(a, self.current, chain_demo.identify, arg) else topic.judge(a, self.current, demo.identify, arg),
             };
         }
         if (std.mem.eql(u8, program, self.lookup_prog)) {
@@ -556,24 +559,25 @@ const Instance = struct {
     // ------------------------------------------------ the overlay
 
     /// The public row's check `overlay.admits`, the lenient gate (WP-O2; a call over a write cache of
-    /// its own, dropped afterwards): the overlay's records over the node's chain state at the root the
-    /// `chain` import would answer (the node's current one, `state.openRead`). null: it passes; else why not.
+    /// its own, dropped afterwards): the overlay's own records only (WP-O3: no chain state — a chain
+    /// read in the gate fails `NoChainInStep`). null: it passes; else why not.
     fn admits(self: *Instance, bytes: []const u8) !?[]const u8 {
         return switch (try self.gateOf(.{ .bytes = bytes })) {
             .pass => null,
             .refused => |r| r.reason,
         };
     }
-    /// The gate over a request body as the check is handed it, the node's chain state at its current root.
+    /// The gate over a request body as the check is handed it (WP-O3, routes `loadOwn`): the overlay's
+    /// own state, no chain state; its store the check's (own, then the node's set, then the host chain's).
     fn gateOf(self: *Instance, body: Value) !submit.Gate {
-        return self.gateAt(body, self.node.root);
+        return self.gateIn(body, self.readStore());
     }
-    /// The gate with the chain state opened at `root` (what the `chain` import answered).
-    fn gateAt(self: *Instance, body: Value, root: ?[]const u8) !submit.Gate {
-        var ovl = Overlay{ .inner = self.readStore(), .arena = self.a };
+    /// The gate over a store of the caller's choosing (WP-O3: one holding nothing of the node).
+    fn gateIn(self: *Instance, body: Value, under: Store) !submit.Gate {
+        var ovl = Overlay{ .inner = under, .arena = self.a };
         self.current = ovl.store();
         defer self.current = self.ms.store();
-        var st = try state.openRead(self.a, ovl.store(), self.ov_root, root, .regtest);
+        var st = try state.State.load(self.a, ovl.store(), self.ov_root, null);
         st.now = self.now;
         return submit.gate(self.a, self.caller(), &st, self.in, body);
     }
@@ -582,7 +586,7 @@ const Instance = struct {
         var ovl = Overlay{ .inner = self.readStore(), .arena = self.a };
         self.current = ovl.store();
         defer self.current = self.ms.store();
-        var st = try state.openRead(self.a, ovl.store(), self.ov_root, self.node.root, .regtest);
+        var st = try state.State.load(self.a, ovl.store(), self.ov_root, null);
         st.now = self.now;
         const d = try submit.decodeBytes(self.a, &st, self.topics, bytes);
         return submit.judgeDecoded(self.a, self.caller(), &st, self.in, d, self.topics);
@@ -4680,7 +4684,7 @@ test "WP-O2 the lenient gate refuses only what the overlay can already tell — 
     try std.testing.expectEqual(n0, ms.count());
 }
 
-test "WP-O2 the gate passes a repeat of an admitted subject (the node answers ERR_KNOWN; the submitter is answered from `submitted`) and reads the node's chain state at the root the `chain` import gives: a child whose parent only the node holds is judged against it (refused: its token is no coin here), and with no chain state the parent is unheld (undecided: passes)" {
+test "WP-O2 / WP-O3 the gate passes a repeat of an admitted subject (the node answers ERR_KNOWN; the submitter is answered from `submitted`); a child whose parent only the node holds — never heard here — is undecided at the gate as at the callback (WP-O3: it was refused 422 when the gate counted what the node holds as held)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4691,13 +4695,11 @@ test "WP-O2 the gate passes a repeat of an admitted subject (the node answers ER
     // t1 recorded by the node alone (another instance's registration): this overlay never heard of it.
     _ = try inst.ingest(x.b1);
     const n0 = ms.count();
-    // At the node's root: t1 is held, so the topic reads it — its token is no coin of the topic: refused.
-    const at_node = try inst.gateAt(.{ .bytes = x.b2 }, inst.node.root);
-    try std.testing.expect(at_node == .refused);
-    try std.testing.expectEqual(@as(u64, 422), at_node.refused.status);
-    // With no chain state (a null root): t1 is unheld, the topic cannot rule on it: passes.
-    try std.testing.expect((try inst.gateAt(.{ .bytes = x.b2 }, null)) == .pass);
+    // Not heard here: t1 is unheld to the topic, which cannot rule on t2 yet — the gate passes, nothing written.
+    try std.testing.expect((try inst.gateOf(.{ .bytes = x.b2 })) == .pass);
     try std.testing.expectEqual(n0, ms.count());
+    // The callback over the same state: undecided, waiting on t1.
+    try std.testing.expectEqual(Outcome.undecided, (try inst.take(x.b2)).outcome);
 
     // A repeat of an admitted subject passes.
     const mint = try spend(a, &x.f.tx, 0, &.{ .{ 1, &x.k.token }, .{ 9_000, &x.k.p2pkh } }, x.k.priv);
@@ -4838,4 +4840,251 @@ test "WP-O2 the unlogged reads stand on the chain state at the root the `chain` 
     // /anchors: the overlay's own state alone (no chain state opened) answers as over the node's.
     var own = try state.State.load(a, inst.readStore(), inst.ov_root, null);
     try std.testing.expectEqualSlices(u8, try cbor.encode(a, try routes.anchorsAnswer(a, &at_node, "tm_demo", null)), try cbor.encode(a, try routes.anchorsAnswer(a, &own, "tm_demo", null)));
+}
+
+// ---------------------------------------------------------------- step 1, WP-O3: the gate asks the callback's question
+
+/// The topics an instance serves (WP-O3): tm_demo alone, tm_chain_demo alone, or both (the shipped manifest).
+const Served = enum { demo, chain, both };
+
+/// An instance serving `which` with the demo topics' shipped rules (identify `.pair`).
+fn servedInstance(a: Allocator, ms: *c.store.MemStore, which: Served) !Instance {
+    var inst = try Instance.init(a, ms);
+    inst.identify_ = .pair;
+    const topics_json: []const u8 = switch (which) {
+        .demo => "{\"tm_demo\":\"topic-demo\"}",
+        .chain => "{\"tm_chain_demo\":\"topic-demo\"}",
+        .both => "{\"tm_demo\":\"topic-demo\",\"tm_chain_demo\":\"topic-demo\"}",
+    };
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    for (inst.in.map) |e| {
+        if (!std.mem.eql(u8, e.key, "defaults")) {
+            try es.append(a, e);
+            continue;
+        }
+        var ds: std.ArrayList(cbor.Entry) = .empty;
+        for (e.value.map) |d| try ds.append(a, if (std.mem.eql(u8, d.key, "overlayTopics")) .{ .key = d.key, .value = .{ .text = topics_json } } else d);
+        try es.append(a, .{ .key = "defaults", .value = .{ .map = ds.items } });
+    }
+    inst.in = .{ .map = es.items };
+    inst.topics = switch (which) {
+        .demo => &.{"tm_demo"},
+        .chain => &.{"tm_chain_demo"},
+        .both => &.{ "tm_demo", "tm_chain_demo" },
+    };
+    return inst;
+}
+
+/// WP-O3's transactions: F a mined funding (proven by its BUMP); P a tm_demo token spending F:0 (its
+/// output 0 carries the marker: a tm_chain_demo root too); C a p2pkh spend of P:0; X a p2pkh spend of
+/// F:1 — and the BEEFs the cases submit.
+const O3 = struct {
+    f: Fund,
+    p: Spent,
+    c: Spent,
+    x: Spent,
+    bF: []const u8,
+    bP: []const u8,
+    bPC: []const u8,
+    bC: []const u8,
+    bPtC: []const u8,
+    bX: []const u8,
+
+    fn make(a: Allocator, inst: *Instance) !O3 {
+        const k = try keys(0x42);
+        const f = try fund(a, 0x61, 3, &k.p2pkh);
+        try inst.headers(&.{&f.h1});
+        const p = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
+        const ch = try spend(a, &p.tx, 0, &.{.{ 1, &k.p2pkh }}, k.priv);
+        const x = try spend(a, &f.tx, 1, &.{.{ 9_000, &k.p2pkh }}, k.priv);
+        const raw = struct {
+            fn of(t: Spent) beef.Entry {
+                return .{ .txid = t.txid, .format = .raw, .raw = t.raw, .tx = t.tx };
+            }
+        }.of;
+        return .{
+            .f = f,
+            .p = p,
+            .c = ch,
+            .x = x,
+            .bF = try fundBeef(a, f),
+            .bP = try withFund(a, f, p),
+            .bPC = try beef.serialize(a, .{ .version = beef.V2, .bumps = f.bumps, .entries = try a.dupe(beef.Entry, &.{ f.entry, raw(p), raw(ch) }) }),
+            .bC = try atomic(a, ch),
+            .bPtC = try beef.serialize(a, .{ .version = beef.V2, .atomic = ch.txid, .bumps = &.{}, .entries = try a.dupe(beef.Entry, &.{ .{ .txid = p.txid, .format = .txid_only }, raw(ch) }) }),
+            .bX = try withFund(a, f, x),
+        };
+    }
+};
+
+/// What the callback wrote of `txid`, per served topic: applied, a `declined` mark, or neither; and
+/// whether it is undecided here.
+const Said3 = struct { applied: usize, declined: usize, undecided: bool };
+
+fn said3(inst: *Instance, txid: [32]u8) !Said3 {
+    var st = try inst.load();
+    var out = Said3{ .applied = 0, .declined = 0, .undecided = try st.isUndecided(txid) };
+    for (inst.topics) |t| {
+        if (try st.isApplied(t, txid)) out.applied += 1 else if (try st.isDeclined(t, txid)) out.declined += 1;
+    }
+    return out;
+}
+
+/// The property (WP-O3): when the gate refused, the callback over the same state wrote a definite
+/// "took nothing" for every served topic — declined by each, applied by none, not undecided.
+fn declinedByAllServed(inst: *Instance, txid: [32]u8) !bool {
+    const s = try said3(inst, txid);
+    return !s.undecided and s.applied == 0 and s.declined == inst.topics.len;
+}
+
+const O3Case = enum { root, child_with_parent, child_parent_admitted, child_parent_unheard, child_parent_txid_only, child_racing_parent, plain_spend };
+
+test "WP-O3 the gate asks the callback's question: one rule (held = heard here or carried raw by the BEEF; judged = judgedFor); over every case and the served topics tm_chain_demo alone and both (the shipped manifest), the gate refuses only what the callback over the same state declines for every topic; tm_demo alone: two KNOWN refusals" {
+    for ([_]Served{ .demo, .chain, .both }) |which| for (std.enums.values(O3Case)) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var ms = c.store.MemStore.init(std.testing.allocator);
+        defer ms.deinit();
+        var inst = try servedInstance(a, &ms, which);
+        const x = try O3.make(a, &inst);
+        var subject = x.c.txid;
+        var g: submit.Gate = .pass;
+        switch (case) {
+            .root => {
+                subject = x.p.txid;
+                g = try inst.gateOf(.{ .bytes = x.bP });
+                _ = try inst.take(x.bP);
+            },
+            .child_with_parent => {
+                g = try inst.gateOf(.{ .bytes = x.bPC });
+                _ = try inst.take(x.bPC);
+            },
+            .child_parent_admitted => {
+                _ = try inst.take(x.bP);
+                g = try inst.gateOf(.{ .bytes = x.bC });
+                _ = try inst.take(x.bC);
+            },
+            .child_parent_unheard => {
+                // P recorded at the node by another instance: never heard here (the E1 defect).
+                _ = try inst.ingest(x.bP);
+                g = try inst.gateOf(.{ .bytes = x.bC });
+                _ = try inst.take(x.bC);
+            },
+            .child_parent_txid_only => {
+                _ = try inst.ingest(x.bP);
+                g = try inst.gateOf(.{ .bytes = x.bPtC });
+                _ = try inst.take(x.bPtC);
+            },
+            .child_racing_parent => {
+                // P registered by this instance, its event not delivered yet; then C alone.
+                _ = try inst.ingest(x.bP);
+                const fresh = try inst.node.watch(&.{ x.f.txid, x.p.txid });
+                g = try inst.gateOf(.{ .bytes = x.bC });
+                _ = try inst.deliver(fresh);
+                _ = try inst.take(x.bC);
+            },
+            .plain_spend => {
+                subject = x.x.txid;
+                g = try inst.gateOf(.{ .bytes = x.bX });
+                _ = try inst.take(x.bX);
+            },
+        }
+        _ = try inst.runLaunched();
+        const s = try said3(&inst, subject);
+        if (which == .demo and (case == .child_parent_txid_only or case == .child_racing_parent)) {
+            // KNOWN refusals (WP-O3 ruling Q1, the open design question): tm_demo never answers that it
+            // lacks a parent, so the gate declines what it cannot judge yet — a parent carried
+            // txid-only and not heard here, or one whose event is still on its way — while the
+            // callback, hearing the parent first, admits the child. A retry after the parent is heard passes.
+            try std.testing.expect(g == .refused);
+            try std.testing.expectEqual(@as(usize, 1), s.applied);
+            continue;
+        }
+        if (g == .refused) try std.testing.expect(try declinedByAllServed(&inst, subject));
+        // The gate's outcome, case by case (wp/O3-build.md, the case tables).
+        const refused = which == .demo and (case == .child_parent_unheard or case == .plain_spend);
+        try std.testing.expectEqual(refused, g == .refused);
+        // The defect's case: undecided at the callback wherever tm_chain_demo is served.
+        if (case == .child_parent_unheard and which != .demo) try std.testing.expect(s.undecided);
+    };
+}
+
+test "WP-O3 repeats: a subject every served topic declined before is refused (the callback never judges it again), even when the topic's coins moved since; an admitted-then-unwound subject passes (its context may admit it again); an undecided one passes" {
+    for ([_]Served{ .demo, .chain, .both }) |which| for (0..3) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var ms = c.store.MemStore.init(std.testing.allocator);
+        defer ms.deinit();
+        var inst = try servedInstance(a, &ms, which);
+        const x = try O3.make(a, &inst);
+        const n0 = blk: {
+            switch (case) {
+                0 => {
+                    // F alone again: declined by tm_demo; undecided where tm_chain_demo is served.
+                    _ = try inst.take(x.bF);
+                    break :blk ms.count();
+                },
+                1 => {
+                    // P admitted, then rejected by the node (unwound: declined marks beside its context).
+                    _ = try inst.take(x.bP);
+                    _ = try inst.chainStatus(x.p.txid, "REJECTED", null);
+                    _ = try inst.answer(x.p.txid);
+                    const s = try said3(&inst, x.p.txid);
+                    try std.testing.expectEqual(inst.topics.len, s.declined);
+                    break :blk ms.count();
+                },
+                else => {
+                    // C heard while P was not (declined by tm_demo); P admitted here since; C alone again.
+                    _ = try inst.ingest(x.bP);
+                    _ = try inst.take(x.bC);
+                    _ = try inst.runLaunched();
+                    _ = try inst.take(x.bP);
+                    _ = try inst.runLaunched();
+                    break :blk ms.count();
+                },
+            }
+        };
+        const bytes = switch (case) {
+            0 => x.bF,
+            1 => x.bP,
+            else => x.bC,
+        };
+        const g = try inst.gateOf(.{ .bytes = bytes });
+        try std.testing.expectEqual(n0, ms.count());
+        const want_refused = which == .demo and case != 1;
+        try std.testing.expectEqual(want_refused, g == .refused);
+        if (g == .refused) {
+            try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+            try std.testing.expect(std.mem.startsWith(u8, g.refused.reason, "NotAdmitted"));
+        }
+    };
+}
+
+test "WP-O3 the gate reads nothing of the node: no chain state (a chain read fails NoChainInStep) and, over a store holding only the instance's own blocks, the same outcomes — the defect's child passes, a child of a parent admitted here passes, a funding tm_demo alone declined is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var ms = c.store.MemStore.init(std.testing.allocator);
+        defer ms.deinit();
+        var inst = try servedInstance(a, &ms, .both);
+        const x = try O3.make(a, &inst);
+        var st = try state.State.load(a, ms.store(), inst.ov_root, null);
+        try std.testing.expectError(error.NoChainInStep, st.chainRead());
+        _ = try inst.ingest(x.bP);
+        try std.testing.expect((try inst.gateIn(.{ .bytes = x.bC }, ms.store())) == .pass);
+        _ = try inst.take(x.bP);
+        try std.testing.expect((try inst.gateIn(.{ .bytes = x.bC }, ms.store())) == .pass);
+    }
+    {
+        var ms = c.store.MemStore.init(std.testing.allocator);
+        defer ms.deinit();
+        var inst = try servedInstance(a, &ms, .demo);
+        const x = try O3.make(a, &inst);
+        const g = try inst.gateIn(.{ .bytes = x.bF }, ms.store());
+        try std.testing.expect(g == .refused);
+        try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+    }
 }

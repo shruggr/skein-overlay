@@ -21,7 +21,10 @@
 > - **The lenient gate** (`overlay.overlay.admits`): refused (`ERR_NOT_ADMITTED`) only when the body
 >   is not a BEEF (400 / 422), no topic is served (422), or every served topic has judged the subject
 >   and took nothing (422). Anything else passes — a subject a topic cannot rule on yet too, a chain
->   status is the node's to judge. It writes nothing and keeps no verdict.
+>   status is the node's to judge. It writes nothing and keeps no verdict. WP-O3: it judges by the
+>   callback's own rule over the overlay's own records only — a source is held when heard here or
+>   carried raw by the BEEF; "judged" as the callback says (applied, declined, or carried by its
+>   `pending` context) — so it never refuses what the callback would hold as undecided.
 > - **The topic manager runs once per (topic, transaction), at the first event naming it** that the
 >   overlay's own record says that topic has not judged (applied, declined, undecided here, or
 >   carried by its `pending` context). Later events only align: mined places, a reorg puts it back
@@ -35,8 +38,8 @@
 >   row under every input source of a transaction left undecided). The header exception (11-30)
 >   stays for the anchors: the header map and headers at the root the event names (`headers`).
 >   Reads (unlogged) read the node's CURRENT state: the `chain` import (`{op: "state"}` → its root;
->   the gate, the lookup program and the compact form's BEEF, `/holds`, `/admitted`, `/syncFrame`).
->   `/anchors`, `submitted`, `synced` read none and do not ask.
+>   the lookup program and the compact form's BEEF, `/holds`, `/admitted`, `/syncFrame`).
+>   `/anchors`, `submitted`, `synced` and the gate (WP-O3) read none and do not ask.
 > - **Undecided**: a topic's `MissingParents` marks the transaction undecided (`pending` `undecided:
 >   true`, the fact `{verdict: "undecided"}`) and it waits in `waiting`; a source not heard here, or
 >   undecided here, is unheld to the topic. When the overlay admits a transaction, its `waiting` rows

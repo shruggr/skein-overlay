@@ -232,12 +232,12 @@ pub fn call(a: Allocator, call_in: Value) !void {
 
 /// `<app>.admits` (WP-O2): the public submit row's FIRST check, the overlay's lenient gate in front of
 /// the chain's check (submit.zig `gate`). The package's body is the BEEF's bytes as the request carried
-/// them. Read against the overlay's own records and the node's current chain state; nothing written,
-/// nothing kept, nothing handed on. → {pass: {}} | {reject: {status, code: "ERR_NOT_ADMITTED", reason}}.
+/// them. Read against the overlay's own records only (WP-O3: `loadOwn`, no chain state, the chain
+/// service not asked); nothing written, nothing kept, nothing handed on. → {pass: {}} | {reject: {status, code: "ERR_NOT_ADMITTED", reason}}.
 pub fn admitsCheck(a: Allocator, in: Value, arg: Value) !Value {
     const req = arg.get("request") orelse return reject(a, 400, "admits is a request row's check");
     const body = (req.get("payload") orelse return reject(a, 400, "a request with no payload")).get("body") orelse Value.null;
-    var st = try load(a, in);
+    var st = try loadOwn(a, in);
     return gateAnswer(a, try submit_mod.gate(a, ev_.caller(), &st, in, body));
 }
 
