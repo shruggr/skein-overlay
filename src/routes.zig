@@ -1,15 +1,17 @@
 //! The overlay's checks, reads and in-VM entries (skein next, SPEC.md section 7): calls of the
 //! engine (input kind "call"), by `fn`:
 //!
-//!   admits            the check `<app>.admits` on `/<app>/submit` (read only, IN FRONT of chain.beef;
-//!                     WP-O2): the overlay's lenient gate (submit.zig `gate`) → {pass: {}} (nothing
-//!                     handed on: the body stays the BEEF's bytes for chain.beef; nothing kept) or
-//!                     {reject: {status: 400 | 422, code: "ERR_NOT_ADMITTED", reason}}
+//!   admits            the check `<app>.admits` on `/<app>/submit` and `/<app>/sync` (read only, IN
+//!                     FRONT of chain.beef; WP-O2, WP-O4): the overlay's check (submit.zig `gate`)
+//!                     → {pass: {}} (nothing handed on: the body stays the BEEF's bytes for
+//!                     chain.beef; nothing kept) or {reject: {status: 400 | 422, code:
+//!                     "ERR_NOT_ADMITTED", reason}} — a subject a served topic cannot judge yet:
+//!                     422 `Unknown: <topic>: MissingParents: <hex>,…`
 //!   submitted         read row `/<app>/submitted` (WP-O2): the answer the host gives the submitter of
 //!                     `/<app>/submit` after the callback's commit — BRC-22's STEAK from the overlay's
 //!                     own records (`submittedAnswer`)
-//!   synced            read row `/<app>/synced` (WP-O2): the same for `/<app>/sync` → {txid, verdict,
-//!                     reason?} (`syncedAnswer`)
+//!   synced            read row `/<app>/synced` (WP-O2): the same for `/<app>/sync` → {txid,
+//!                     verdict?, reason?} (`syncedAnswer`)
 //!   lookup            read row `/<app>/lookup` (POST, JSON {service, query}) → {type: "output-list",
 //!                     outputs: [{beef, outputIndex, context?}]}; X-Aggregation: yes → the compact form
 //!   listTopicManagers, listLookupServiceProviders        read rows `/<app>/listTopicManagers`, …
@@ -230,8 +232,8 @@ pub fn call(a: Allocator, call_in: Value) !void {
     try vm.answer(a, out);
 }
 
-/// `<app>.admits` (WP-O2): the public submit row's FIRST check, the overlay's lenient gate in front of
-/// the chain's check (submit.zig `gate`). The package's body is the BEEF's bytes as the request carried
+/// `<app>.admits` (WP-O2, WP-O4): the FIRST check of the submit and sync rows, the overlay's check in
+/// front of the chain's (submit.zig `gate`). The package's body is the BEEF's bytes as the request carried
 /// them. Read against the overlay's own records only (WP-O3: `loadOwn`, no chain state, the chain
 /// service not asked); nothing written, nothing kept, nothing handed on. → {pass: {}} | {reject: {status, code: "ERR_NOT_ADMITTED", reason}}.
 pub fn admitsCheck(a: Allocator, in: Value, arg: Value) !Value {
@@ -273,16 +275,17 @@ const Steak = struct {
     }
 };
 
-/// What the overlay's own records say of a subject (WP-O2, the answer reads): not heard here yet;
-/// heard `rejected` by the node (its reason); applied by a served topic; undecided here; or heard and
-/// judged with nothing taken.
-const Said = union(enum) { unheard, rejected: []const u8, admitted, undecided, declined };
+/// What the overlay's own records say of a subject (WP-O2, the answer reads; WP-O4): not heard here
+/// yet; applied by a served topic; heard `rejected` by the node (its reason); every served topic
+/// judged it and took nothing (declined); or some served topic has recorded nothing for it (it could
+/// not judge it) and none took it.
+const Said = union(enum) { unheard, rejected: []const u8, admitted, declined, unjudged };
 
 fn saidOf(st: *State, topics: []const []const u8, txid: [32]u8) !Said {
     const h = (try st.heardOf(txid)) orelse return .unheard;
     for (topics) |t| if (try st.isApplied(t, txid)) return .admitted;
     if (h.status == .rejected) return .{ .rejected = h.reason orelse "rejected" };
-    if (try st.isUndecided(txid)) return .undecided;
+    for (topics) |t| if (!(try submit_mod.judgedFor(st, t, txid))) return .unjudged;
     return .declined;
 }
 
@@ -299,15 +302,15 @@ fn notHeard(a: Allocator, txid: [32]u8) !Value {
 /// `/<app>/submitted` (WP-O2): the answer to a submitter of `/<app>/submit`, read after the callback's
 /// commit from the overlay's own records only. BRC-22's STEAK, JSON, `{<topic>: {outputsToAdmit,
 /// coinsToRetain, coinsRemoved}}` over the served topics, each from that topic's `applied` record, an
-/// empty entry for a topic that admitted nothing (a declined subject: every entry empty; an undecided
-/// one: the STEAK as it stands — recorded, it may yet be admitted when its parent arrives); a
-/// transaction the node rejected: 400 with the node's reason; one not heard here yet: 404.
+/// empty entry for a topic that admitted nothing (a declined subject: every entry empty; a topic that
+/// recorded nothing for it: its entry empty too); a transaction the node rejected: 400 with the
+/// node's reason; one not heard here yet: 404.
 pub fn submittedAnswer(a: Allocator, st: *State, topics: []const []const u8, body: ?[]const u8) !Value {
     const txid = subjectOfBody(a, body) orelse return failure(a, 400, "Invalid request: the body is not a BEEF");
     switch (try saidOf(st, topics, txid)) {
         .unheard => return notHeard(a, txid),
         .rejected => |why| return failure(a, 400, why),
-        .admitted, .undecided, .declined => {},
+        .admitted, .declined, .unjudged => {},
     }
     const entries = try a.alloc([3][]const u64, topics.len);
     for (topics, entries) |t, *e| {
@@ -319,23 +322,23 @@ pub fn submittedAnswer(a: Allocator, st: *State, topics: []const []const u8, bod
 }
 
 /// `/<app>/synced` (WP-O2): the answer to `/<app>/sync`, from the overlay's own records only →
-/// dag-cbor `{txid, verdict: "admitted" | "undecided" | "rejected", reason?}` (`rejected`: the node's
-/// reason, or `NotAdmitted: …` when every topic judged it and took nothing); not heard here yet: 404.
+/// dag-cbor `{txid, verdict?: "admitted" | "rejected", reason?}` (`rejected`: the node's reason, or
+/// `NotAdmitted: …` when every served topic judged it and took nothing; no `verdict` when some served
+/// topic recorded nothing for it and none took it — WP-O4: nothing recorded, nothing said); not heard
+/// here yet: 404.
 pub fn syncedAnswer(a: Allocator, st: *State, topics: []const []const u8, body: ?[]const u8) !Value {
     const txid = subjectOfBody(a, body) orelse return failure(a, 400, "Invalid request: the body is not a BEEF");
     const said = try saidOf(st, topics, txid);
-    const verdict: []const u8, const reason: ?[]const u8 = switch (said) {
+    const verdict: ?[]const u8, const reason: ?[]const u8 = switch (said) {
         .unheard => return notHeard(a, txid),
         .admitted => .{ "admitted", null },
-        .undecided => .{ "undecided", null },
         .rejected => |why| .{ "rejected", why },
         .declined => .{ "rejected", submit_mod.not_admitted },
+        .unjudged => .{ null, null },
     };
     var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(txid)) } },
-        .{ .key = "verdict", .value = .{ .text = verdict } },
-    });
+    try es.append(a, .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(txid)) } });
+    if (verdict) |v| try es.append(a, .{ .key = "verdict", .value = .{ .text = v } });
     if (reason) |r| try es.append(a, .{ .key = "reason", .value = .{ .text = r } });
     return cborAnswer(a, 200, .{ .map = es.items });
 }

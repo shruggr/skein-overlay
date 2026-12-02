@@ -1,7 +1,7 @@
 //! The engine's wiring over the `skein` imports (the `sk` module, vm.zig):
 //! its configuration (config.zig, through the `head` import), its calls of
-//! topics and lookup services (`call`), the facts, the launched re-judge steps (skein next:
-//! `launch`, not awaited), and the overlay's state as a step loads it (`loadStep`: no chain state —
+//! topics and lookup services (`call`), the facts (WP-O4: no launched step), and the overlay's
+//! state as a step loads it (`loadStep`: no chain state —
 //! WP-O1, a step reads only what its instance holds — and the header map at a given root) or a read
 //! loads it (`load`: over the node's current chain state, the `chain` import's root, read only — WP-O2;
 //! `loadOwn`: a read that reads no chain state). skein next: no messages to the instance
@@ -54,21 +54,9 @@ pub fn caller() calls.Caller {
 fn emitImpl2(_: *anyopaque, a: Allocator, ev: Value) anyerror!void {
     _ = try vm.emitEvent(a, ev);
 }
-var step_in: Value = .null;
-
-/// skein next (SPEC 7): a step of the engine's own program launched on `args` (put as a record), not
-/// awaited — the engine's program the configuration names (`engine`: an in-VM call's, the app's role
-/// `overlay`), else the step's own.
-fn launchImpl(_: *anyopaque, a: Allocator, args: Value) anyerror!void {
-    const s = vm.store();
-    const program = step_in.getCid("engine") orelse (try config.selfProgram(a, s, step_in, null)) orelse return error.NoEngineProgram;
-    _ = try vm.launch(a, program, try s.putValue(a, args));
-}
-
-/// The step's wire: the facts and the launches.
-pub fn wire(in: Value) !submit.Wire {
-    step_in = in;
-    return .{ .ctx = &dummy, .emitFn = emitImpl2, .launchFn = launchImpl };
+/// The step's wire: the facts.
+pub fn wire() !submit.Wire {
+    return .{ .ctx = &dummy, .emitFn = emitImpl2 };
 }
 
 /// The network a chain state not yet written is on (genesis defaults.walletNetwork, else main).
@@ -101,7 +89,7 @@ pub fn loadOwn(a: Allocator, in: Value) !state.State {
 
 /// A STEP's overlay state (WP-O1): no chain state (a step reads only what its instance holds; a
 /// chain read refuses, `State.chainRead`), and the header map at `headers` (the root the node's
-/// event names, or a launched re-judge's args carry; null: none) for the anchors.
+/// event names; null: none) for the anchors.
 pub fn loadStep(a: Allocator, in: Value, headers: ?[]const u8) !struct { st: state.State, head: ?[]const u8 } {
     const s = vm.store();
     const h = try vm.head(a, try stateHead(a, in));

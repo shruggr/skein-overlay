@@ -11,8 +11,8 @@
 //! - **The callback** (`heard`): every change is kept as the transaction's `heard` row (its status
 //!   as the node told it: pending, seen, mined with height, offset and block, rejected). Then, the
 //!   transactions in the event's order: one a served topic has not judged — by the overlay's own
-//!   record, PER TOPIC: that topic applied or declined it, it is undecided here, or its `pending`
-//!   context carries that topic's judgement — is judged by THAT topic (`judge`, one walk over the
+//!   record, PER TOPIC: that topic applied or declined it, or its `pending` context carries that
+//!   topic's judgement — is judged by THAT topic (`judge`, one walk over the
 //!   event's transactions, oldest first); the topics that judged it before only align. The topic
 //!   manager runs once per (topic, transaction), at the first event that names it. Each transaction
 //!   the walk judged gets its context (`pending`); then the overlay's records are brought in line
@@ -25,31 +25,32 @@
 //!   later word that it is held or mined admits it (a proof overrides a rejection).
 //! - **A first change that is `rejected`**: the verdict `rejected`, nothing judged and nothing
 //!   written, so a later proof (`mined`) is its first judgement.
-//! - **Undecided** (David 2026-11-12): a transaction a topic cannot rule on (its `MissingParents`)
-//!   is marked here (`pending` `undecided: true`), the fact `<app>/topic/tx/<txid>` `{verdict:
-//!   "undecided"}`, and waits in the overlay's own list (`waiting`: a row under each source of its
-//!   inputs). A source not heard here, or undecided here, is named to the topic as unheld
-//!   (`unheldOf`), as is one undecided earlier in the same walk. When the overlay ADMITS a
-//!   transaction its `waiting` rows are taken and, for each child still undecided, one step judging
-//!   it again is launched (`rejudge`: one transaction per step; it carries the event's headers
-//!   root). No subscription to a parent.
+//! - **Unknown is a check, not a state** (WP-O4, David 2026-12-01: "So unknown becomes only a check,
+//!   not a state in the overlay"): a topic that cannot judge a transaction (its `MissingParents`)
+//!   at the callback writes NOTHING for it — no `declined` mark, no verdict; the transaction stays
+//!   `heard` (the node holds it) and is walked again by that topic at any later event naming it.
+//!   A source not heard here is named to the topic as unheld (`unheldOf`), as is one the same walk
+//!   could not judge. The overlay records no undecided state: no marker, no waiting list, no
+//!   re-judge. The check refuses what a served topic cannot judge (`gate`).
 //! - **A step reads only what its instance holds**: its own records, the blocks the node's events
 //!   carried, and — the 11-30 header exception — the header map and headers at the root the event
 //!   names (anchors). Nothing of the node's state: "held" is `heard`, "consumed by a judgement" is
 //!   `consumed`, "who waits on it" is `waiting`.
-//! - **The facts**: `<app>/topic/tx/<txid>` `{verdict: undecided | admitted | rejected | reverted}`
+//! - **The facts**: `<app>/topic/tx/<txid>` `{verdict: admitted | rejected | reverted}` (`rejected`
+//!   for a walked transaction only when every served topic judged it and none took it)
 //!   — `admitted` carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`, what the host needs
 //!   to announce the admission (SPEC 7 [P]) — and `<app>/topic/output/<txid>.<vout>` `{state:
 //!   admitted | spent | reverted, spentBy?}`. Nobody is answered by message; nothing is published by
 //!   the instance (the host announces).
-//! - **The gate** (`gate`, the public submit row's check `overlay.admits`, in FRONT of the chain's
-//!   check `chain.beef`; WP-O2): the LENIENT gate — refused only what the overlay can already tell it
-//!   does not want (the body is not a BEEF; no topic is served; every served topic has judged the
-//!   subject and took nothing), everything else passes, a subject a topic cannot rule on yet too. The
-//!   BEEF decoded, its transactions judged oldest first by the served topics against the overlay's own
-//!   records only, by the callback's own rule (WP-O3, `heardHolds`): a source is held when it was heard
-//!   here or the BEEF carries it raw; "judged" is `judgedFor`. Nothing of the node is read; nothing
-//!   written, nothing kept.
+//! - **The check** (`gate`, `overlay.admits`, in FRONT of the chain's check `chain.beef` on BOTH rows
+//!   a transaction enters by, `/<app>/submit` and `/<app>/sync`; WP-O2, WP-O4): refused — the body
+//!   is not a BEEF; no topic is served; a served topic CANNOT JUDGE the subject yet (422 `Unknown:
+//!   <topic>: MissingParents: <txid hex>,…`, what that topic reports lacking); every served topic has
+//!   judged the subject and took nothing — everything else passes. The BEEF decoded, its
+//!   transactions judged oldest first by the served topics against the overlay's own records only,
+//!   by the callback's own rule (WP-O3, `heardHolds`): a source is held when it was heard here or the
+//!   BEEF carries it raw; "judged" is `judgedFor`. Nothing of the node is read; nothing written,
+//!   nothing kept.
 //!
 //! The context record (a walk's judgements, put in the store; a `pending` record names it):
 //!
@@ -143,8 +144,7 @@ pub fn heardHolds(a: Allocator, st: *State, carried: ?state.Decoded) !Holds {
 
 /// Whether topic `t` judged `txid` already, by the overlay's own record (WP-O1, per topic): it
 /// applied or declined it, or the transaction's `pending` context carries its judgement (taken, not
-/// yet admitted). Undecided here is the transaction's mark for every topic (`isUndecided`, read by
-/// the walk before it asks this).
+/// yet admitted). A topic that could not judge it has not judged it (WP-O4).
 pub fn judgedFor(st: *State, t: []const u8, txid: [32]u8) !bool {
     if (try st.isApplied(t, txid)) return true;
     if (try st.isDeclined(t, txid)) return true;
@@ -165,14 +165,14 @@ pub fn contextCarries(st: *State, t: []const u8, txid: [32]u8) !bool {
 }
 
 /// The input sources of `tx` a topic is to treat as unreadable (0.19.0; skein next, SPEC 7 [P]):
-/// not held (`holds`: in a step, not heard here), or held but undecided here, or undecided earlier
-/// in this walk (`walked`). Each once.
-fn unheldOf(a: Allocator, st: *State, holds: Holds, tx: c.bsvz.transaction.Transaction, walked: []const [32]u8) ![]const [32]u8 {
+/// not held (`holds`: heard here, or carried raw by the BEEF the check judges), or one a topic
+/// could not judge earlier in this walk (`walked`). Each once.
+fn unheldOf(a: Allocator, holds: Holds, tx: c.bsvz.transaction.Transaction, walked: []const [32]u8) ![]const [32]u8 {
     var out: std.ArrayList([32]u8) = .empty;
     for (tx.inputs) |in| {
         const t = in.previous_outpoint.txid.bytes;
         if (contains(out.items, t)) continue;
-        const missing = contains(walked, t) or (try st.isUndecided(t)) or !(try holds.held(t));
+        const missing = contains(walked, t) or !(try holds.held(t));
         if (missing) try out.append(a, t);
     }
     return out.items;
@@ -186,18 +186,20 @@ pub const Item = struct { txid: [32]u8, judged: []const Judged, subject: bool };
 pub const Declined = struct { txid: [32]u8, topic: []const u8 };
 
 /// What the served topics' walk over a BEEF came to (`judge`): the transactions a topic took
-/// (`items`, oldest first), those a topic could not rule on (`undecided`), those it reached that no
-/// topic took and none was undecided on (`rejected`), each (transaction, topic) judged with nothing
-/// taken (`declined`, plan B10), and for the subject: every served topic judged it before
-/// (`unchanged`), why none took it (`why`).
+/// (`items`, oldest first), those a topic could not judge (`lacking`: walk-local, recorded nowhere —
+/// WP-O4), those it reached that no topic took and every topic that ran judged (`rejected`), each
+/// (transaction, topic) judged with nothing taken (`declined`, plan B10), and for the subject: every
+/// served topic judged it before (`unchanged`), why none took it (`why`), what each topic that could
+/// not judge it reports lacking (`unknown`: `<topic>: MissingParents: <hex>,…`, joined by `; `).
 pub const Walked = struct {
     subject: [32]u8,
     items: []const Item = &.{},
-    undecided: []const [32]u8 = &.{},
+    lacking: []const [32]u8 = &.{},
     rejected: []const [32]u8 = &.{},
     declined: []const Declined = &.{},
     unchanged: bool = false,
     why: ?[]const u8 = null,
+    unknown: ?[]const u8 = null,
 
     pub fn taken(w: Walked, txid: [32]u8) bool {
         for (w.items) |it| if (eql(u8, &it.txid, &txid) and it.judged.len > 0) return true;
@@ -213,14 +215,16 @@ pub const Walked = struct {
         for (w.declined) |x| if (eql(u8, &x.txid, &txid) and eql(u8, x.topic, t)) return true;
         return false;
     }
-    pub fn isUndecided(w: Walked, txid: [32]u8) bool {
-        return contains(w.undecided, txid);
+    /// Whether a topic could not judge `txid` in this walk (its `MissingParents`).
+    pub fn lacks(w: Walked, txid: [32]u8) bool {
+        return contains(w.lacking, txid);
     }
-    /// Whether this walk judged `txid` (M18): a topic took it, could not rule on it, or declined it.
+    /// Whether this walk judged `txid` (M18): a topic took it or declined it. One a topic only could
+    /// not judge is not judged (WP-O4: nothing is written for it).
     pub fn judgedHere(w: Walked, txid: [32]u8) bool {
         for (w.items) |it| if (eql(u8, &it.txid, &txid)) return true;
         for (w.declined) |x| if (eql(u8, &x.txid, &txid)) return true;
-        return w.isUndecided(txid);
+        return false;
     }
 };
 
@@ -235,10 +239,10 @@ pub fn decodeBytes(a: Allocator, st: *State, topics: []const []const u8, bytes: 
 /// writing nothing (skein-overlay#1): each transaction is judged by each topic that has not judged it
 /// (`holds.judged`: the overlay's own record), with the previous coins it would have once the
 /// transactions before it are admitted (`previousCoinsWith`). A topic that judges one and takes
-/// nothing is listed `declined`. A topic's `MissingParents` makes the transaction undecided (no
-/// verdict); a transaction already undecided here is not judged again and, like one undecided
-/// earlier in the walk, is unheld to what spends it. WP-O1: a rejected subject is the caller's
-/// (the callback leaves a first `rejected` change unjudged; the check refuses it).
+/// nothing is listed `declined`. A topic's `MissingParents` means it cannot judge the transaction
+/// (`lacking`, walk-local; no verdict, no decline): unheld to what spends it later in the walk.
+/// WP-O1: a rejected subject is the caller's (the callback leaves a first `rejected` change
+/// unjudged; the check passes a chain status to the node).
 pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, txids: []const [32]u8, holds: Holds, topics: []const []const u8, off: ?[]const u8) !Walked {
     const subject = txids[txids.len - 1];
     var w = Walked{ .subject = subject };
@@ -255,18 +259,13 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, txids: [
     const walked = try a.alloc(std.ArrayList([36]u8), topics.len);
     for (walked) |*x| x.* = .empty;
     var items: std.ArrayList(Item) = .empty;
-    var undecided: std.ArrayList([32]u8) = .empty;
+    var lacking: std.ArrayList([32]u8) = .empty;
     var rejected: std.ArrayList([32]u8) = .empty;
     var declined: std.ArrayList(Declined) = .empty;
     var why: std.ArrayList(u8) = .empty;
+    var unknown: std.ArrayList(u8) = .empty;
     for (txids) |txid| {
         const is_subject = eql(u8, &txid, &subject);
-        if (try st.isUndecided(txid)) {
-            // Undecided here already: a repeated delivery changes nothing; unheld to its spenders.
-            try undecided.append(a, txid);
-            if (is_subject) break;
-            continue;
-        }
         const tx = try state.subjectOf(a, st.store, txid);
         var judged: std.ArrayList(Judged) = .empty;
         var unsure = false;
@@ -276,9 +275,10 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, txids: [
             const prog = (try calls.configuredProgram(in, served, t)) orelse continue;
             reached = true;
             const previous = try st.previousCoinsWith(t, tx.tx, wk.items);
-            const ins = identify(a, caller, prog, t, tx, previous, if (is_subject) off else null, try unheldOf(a, st, holds, tx.tx, undecided.items)) catch |e| {
-                if ((try missingOf(a, caller, e)) != null) {
+            const ins = identify(a, caller, prog, t, tx, previous, if (is_subject) off else null, try unheldOf(a, holds, tx.tx, lacking.items)) catch |e| {
+                if (try missingOf(a, caller, e)) |needs| {
                     unsure = true;
+                    if (is_subject) try unknown.print(a, "{s}{s}: {s}", .{ if (unknown.items.len > 0) "; " else "", t, try topic_mod.missingText(a, needs) });
                     continue;
                 }
                 if (is_subject) try why.print(a, "{s}{s}: {s}", .{ if (why.items.len > 0) "; " else "", t, @errorName(e) });
@@ -297,17 +297,18 @@ pub fn judge(a: Allocator, caller: calls.Caller, st: *State, in: Value, txids: [
             try judged.append(a, .{ .topic = t, .previous = previous, .ins = ins });
             for (ins.outputs_to_admit) |o| try wk.append(a, c.store.outpointKey(txid, o));
         }
-        if (unsure) try undecided.append(a, txid);
+        if (unsure) try lacking.append(a, txid);
         if (judged.items.len > 0) {
             try items.append(a, .{ .txid = txid, .judged = judged.items, .subject = is_subject });
         } else if (!unsure and reached) try rejected.append(a, txid);
         if (is_subject) break;
     }
     w.items = items.items;
-    w.undecided = undecided.items;
+    w.lacking = lacking.items;
     w.rejected = rejected.items;
     w.declined = declined.items;
     if (why.items.len > 0) w.why = why.items;
+    if (unknown.items.len > 0) w.unknown = unknown.items;
     return w;
 }
 
@@ -318,13 +319,15 @@ fn gateRefused(status: u64, reason: []const u8) Gate {
     return .{ .refused = .{ .status = status, .reason = reason } };
 }
 
-/// `overlay.admits`, the overlay's LENIENT gate in front of the chain's check on the public submit row
-/// (design "Submissions the topic does not want"; step 1, WP-O2): refused only what the overlay can
-/// already tell it does not want — the body is not a BEEF's bytes (400) or does not decode (422, the
-/// decoder's error), no topic is served (422), or EVERY served topic has judged the subject and took
-/// nothing (422, the topics' reasons) — and everything else passes: a subject a topic took now or
-/// took before, one a topic cannot rule on yet (MissingParents, or undecided here already), one a topic
-/// has not judged, or one admitted and unwound whose context may admit it again. WP-O3: the served
+/// `overlay.admits`, the overlay's check in front of the chain's on both rows a transaction enters by
+/// (`/<app>/submit`, `/<app>/sync`; step 1, WP-O2; WP-O4, design "Unknown is a check, not a state in
+/// the overlay"): refused — the body is not a BEEF's bytes (400) or does not decode (422, the
+/// decoder's error), no topic is served (422), a served topic CANNOT JUDGE the subject yet (422
+/// `Unknown: <topic>: MissingParents: <hex>,…`: what each such topic reports lacking; the sender
+/// supplies them and sends it again), or EVERY served topic has judged the subject and took nothing
+/// (422, the topics' reasons) — and everything else passes: a subject a topic took now or took
+/// before, one a topic has not judged, or one admitted and unwound whose context may admit it
+/// again. A subject one topic takes and another cannot judge is refused whole. WP-O3: the served
 /// topics judge the BEEF's transactions oldest first by the callback's own rule, over the overlay's OWN
 /// records only (`heardHolds`: held = heard here, or carried raw by this BEEF — the callback hears it in
 /// the same event; judged = `judgedFor`, so a subject declined before is not judged again). Nothing of
@@ -342,7 +345,7 @@ pub fn gate(a: Allocator, caller: calls.Caller, st: *State, in: Value, body: Val
         else => return gateRefused(422, @errorName(e)),
     };
     const w = try judge(a, caller, st, in, try walkOf(a, d), try heardHolds(a, st, d), topics, null);
-    if (w.isUndecided(d.subject)) return .pass;
+    if (w.lacks(d.subject)) return gateRefused(422, try std.fmt.allocPrint(a, "{s}{s}", .{ unknown_prefix, w.unknown orelse "a topic cannot judge it yet" }));
     for (topics) |t| {
         if (w.takenBy(t, d.subject)) return .pass;
         if (try st.appliedRecord(t, d.subject)) |rec| {
@@ -374,6 +377,9 @@ pub fn judgeDecoded(a: Allocator, caller: calls.Caller, st: *State, in: Value, d
 
 
 pub const not_admitted = "NotAdmitted: no topic admitted an output or consumed a previous coin";
+
+/// The start of the check's refusal of a subject a served topic cannot judge yet (WP-O4).
+pub const unknown_prefix = "Unknown: ";
 
 /// Whether an applied record took something: an output admitted, or a previous coin consumed.
 fn tookSomething(rec: Value) bool {
@@ -493,21 +499,15 @@ pub fn txidOf(ev: Value) ![32]u8 {
 // ---------------------------------------------------------------- the step's wire
 
 /// What a step reaches beyond its own state: the facts it emits (`<app>/topic/tx/<txid>`,
-/// `<app>/topic/output/<outpoint>`) and the launched re-judge steps. WP-O1: no subscription, no
-/// in-VM call of a chain app, no chain state.
+/// `<app>/topic/output/<outpoint>`). WP-O1: no subscription, no in-VM call of a chain app, no chain
+/// state. WP-O4: no launched step.
 pub const Wire = struct {
     ctx: *anyopaque,
     /// A fact `{event: <name>, …fields}`.
     emitFn: ?*const fn (ctx: *anyopaque, a: Allocator, ev: Value) anyerror!void = null,
-    /// skein next (SPEC 7): a step of the engine's own program launched (`launch`, not awaited)
-    /// with `args` `{fn: "rejudge", txid, headers?}`.
-    launchFn: ?*const fn (ctx: *anyopaque, a: Allocator, args: Value) anyerror!void = null,
 
     pub fn emit(self: Wire, a: Allocator, ev: Value) !void {
         if (self.emitFn) |f| try f(self.ctx, a, ev);
-    }
-    pub fn launch(self: Wire, a: Allocator, args: Value) !void {
-        if (self.launchFn) |f| try f(self.ctx, a, args);
     }
 };
 
@@ -524,10 +524,6 @@ pub const Ctx = struct {
 
 // ---------------------------------------------------------------- the names (0.24.0)
 
-/// The engine's fn a launched re-judge step runs (skein next, SPEC 7): `{fn: "rejudge", txid,
-/// headers?}` (WP-O1: `headers` the header map root of the step that launched it).
-pub const rejudge_fn = "rejudge";
-
 /// The engine's fn the callback event row runs (WP-O1): `overlay.<role>.heard`.
 pub const heard_fn = "heard";
 
@@ -542,7 +538,7 @@ pub fn topicOutputName(a: Allocator, app: []const u8, txid: [32]u8, vout: u32) !
 }
 
 
-pub const Verdict = enum { undecided, admitted, rejected, reverted };
+pub const Verdict = enum { admitted, rejected, reverted };
 
 /// The fact `<app>/topic/tx/<txid>` {verdict}: the overlay's verdict on it changed. `topics` (an
 /// admission's): `{<topic>: {outputsToAdmit, coinsToRetain}}`, what the host announces.
@@ -665,11 +661,13 @@ fn heldByATopic(cx: Ctx, op: [36]u8) !bool {
 ///   2. each transaction judged before (a `pending` context) aligned with what the node said
 ///      (`alignWithChain`, as a later event's work always is);
 ///   3. one walk (`judge`) over the transactions, in the event's order, that some served topic has
-///      not judged (`judgedFor`) and that are neither undecided here nor heard `rejected` — each
-///      judged only by the topics that have not judged it; a transaction the walk judged gets its
-///      context (`pending`, unless it had one: its context stays), an undecided one its mark, the
-///      verdict `undecided` and its `waiting` rows; the walk's records brought in line with the node
-///      (`alignWithChain` at intake: admitted, oldest first);
+///      not judged (`judgedFor`) and that are not heard `rejected` — each judged only by the topics
+///      that have not judged it; a transaction a topic took or declined in the walk gets its context
+///      (`pending`, unless it had one: its context stays); a topic that could not judge one writes
+///      nothing for it (WP-O4: no mark, no verdict, no waiting list — the topic walks it again at a
+///      later event naming it); the verdict `rejected` only for one every served topic judged and
+///      none took; the walk's records brought in line with the node (`alignWithChain` at intake:
+///      admitted, oldest first);
 ///   4. a transaction heard `rejected` with no context: the verdict `rejected`, nothing written (a
 ///      later proof judges it).
 pub fn heard(cx: Ctx, ev: Value) !Stepped {
@@ -706,7 +704,6 @@ pub fn heard(cx: Ctx, ev: Value) !Stepped {
             if (!contains(had.items, t)) try rejected_first.append(a, t);
             continue;
         }
-        if (try st.isUndecided(t)) continue;
         for (topics) |tp| if (!(try judgedFor(st, tp, t))) {
             try walk.append(a, t);
             break;
@@ -720,15 +717,8 @@ pub fn heard(cx: Ctx, ev: Value) !Stepped {
         var walked: std.ArrayList([32]u8) = .empty;
         for (walk.items) |t| {
             if (!w.judgedHere(t)) continue;
-            const unsure = w.isUndecided(t);
-            if (try st.pendingRecord(t)) |p| {
-                // Judged before by other topics: its context stays; undecided for a topic now: marked.
-                if (unsure) try st.putPending(t, .{ .submission = c.header.fromHex(p.getText("submission") orelse return error.BadState) catch return error.BadState, .event = p.getCid("event"), .undecided = true });
-            } else try st.putPending(t, .{ .submission = last, .event = ctx_cid, .undecided = unsure });
-            if (unsure) {
-                try emitVerdict(cx, t, .undecided, null);
-                try st.waitOn((try state.subjectOf(a, st.store, t)).tx, t);
-            }
+            // Judged before by other topics: its context stays.
+            if ((try st.pendingRecord(t)) == null) try st.putPending(t, .{ .submission = last, .event = ctx_cid });
             try walked.append(a, t);
         }
         for (w.rejected) |t| if (!contains(had.items, t)) try emitVerdict(cx, t, .rejected, null);
@@ -753,88 +743,7 @@ fn merge(a: Allocator, out: *Stepped, s: Stepped) !void {
     out.admissions = try std.mem.concat(a, Admission, &.{ out.admissions, s.admissions });
     out.records = try std.mem.concat(a, []const u8, &.{ out.records, s.records });
     out.unapplied = try std.mem.concat(a, state.Unapplied, &.{ out.unapplied, s.unapplied });
-    out.launched += s.launched;
 }
-
-/// The overlay admitted `txid`: its `waiting` rows taken, and for each child still undecided here one
-/// re-judge step launched (SPEC 7 [D]: launched, not awaited; one transaction per step), carrying
-/// this step's header map root. → how many.
-fn release(cx: Ctx, txid: [32]u8) !usize {
-    var n: usize = 0;
-    for (try cx.st.takeWaiting(txid)) |child| {
-        if (!(try cx.st.isUndecided(child))) continue;
-        var es: std.ArrayList(cbor.Entry) = .empty;
-        try es.appendSlice(cx.a, &.{
-            .{ .key = "fn", .value = .{ .text = rejudge_fn } },
-            .{ .key = "txid", .value = try hexText(cx.a, child) },
-        });
-        if (cx.st.headers_root) |r| try es.append(cx.a, .{ .key = "headers", .value = .{ .cid = r } });
-        try cx.wire.launch(cx.a, .{ .map = es.items });
-        n += 1;
-    }
-    return n;
-}
-
-
-/// A launched re-judge step (`{fn: "rejudge", txid, headers?}`, SPEC 7): one transaction recorded
-/// here as undecided, judged again by the served topics that have not applied it, its sources read
-/// as the overlay heard them (a source not heard, or still undecided here, is unheld). Still
-/// undecided: its `waiting` rows written again, nothing else. Taken by a topic: admitted (its pending
-/// record's event replaced by one naming the judgement), the marker cleared, and its own waiting
-/// children released. Taken by none and undecided for none: its verdict `rejected`, the marker
-/// cleared. Not undecided any more, or heard rejected: nothing.
-pub fn rejudge(cx: Ctx, txid: [32]u8) !Stepped {
-    const a = cx.a;
-    const st = cx.st;
-    var out = Stepped{ .txid = txid, .heard = "rejudge" };
-    const rec = (try st.pendingRecord(txid)) orelse return out;
-    if (!(rec.getBool("undecided") orelse false)) return out;
-    const now = try chainNow(st, txid);
-    if (now == .absent or now == .rejected) return out;
-    const topics = try calls.servedTopics(a, cx.in);
-    const served = try calls.configObject(a, cx.in, "overlayTopics");
-    const sub = try state.subjectOf(a, st.store, txid);
-    var judged: std.ArrayList(Judged) = .empty;
-    var declined: std.ArrayList([]const u8) = .empty;
-    var unsure = false;
-    for (topics) |t| {
-        if (try st.isApplied(t, txid)) continue;
-        const prog = (try calls.configuredProgram(cx.in, served, t)) orelse continue;
-        const previous = try st.previousCoins(t, sub.tx);
-        const ins = identify(a, cx.caller, prog, t, sub, previous, null, try unheldOf(a, st, try heardHolds(a, st, null), sub.tx, &.{})) catch |e| {
-            if ((try missingOf(a, cx.caller, e)) != null) unsure = true else try declined.append(a, t);
-            continue;
-        };
-        check(a, st.store, sub.tx, previous, ins) catch {
-            try declined.append(a, t);
-            continue;
-        };
-        if (!state.takes(previous, ins)) {
-            try declined.append(a, t);
-            continue;
-        }
-        try judged.append(a, .{ .topic = t, .previous = previous, .ins = ins });
-    }
-    if (judged.items.len == 0) {
-        if (unsure) {
-            try st.waitOn(sub.tx, txid);
-            out.heard = "undecided";
-            return out;
-        }
-        // Judged, nothing taken (plan B10): each topic that judged it marks it declined.
-        for (declined.items) |t| try st.putDeclined(t, txid);
-        try st.putPending(txid, .{ .submission = txid, .event = rec.getCid("event") });
-        try emitVerdict(cx, txid, .rejected, null);
-        out.heard = "rejected";
-        return out;
-    }
-    const ev = try event(a, txid, &.{.{ .txid = txid, .judged = judged.items, .subject = true }});
-    try st.putPending(txid, .{ .submission = txid, .event = try st.store.putValue(a, ev), .undecided = unsure });
-    if (unsure) try st.waitOn(sub.tx, txid);
-    try admitHeard(cx, ev, &out, true);
-    return out;
-}
-
 
 /// One transaction admitted in a step: its topics and each one's judgement as recorded.
 pub const Admission = struct { txid: [32]u8, topics: []const []const u8, applied: []const state.Applied };
@@ -856,8 +765,6 @@ pub const Stepped = struct {
     records: []const []const u8 = &.{},
     /// The judgements a rejection removed.
     unapplied: []const state.Unapplied = &.{},
-    /// The re-judge steps launched (SPEC 7).
-    launched: usize = 0,
 };
 
 /// Whether this item's own judgements are recorded (0.25.0): one of its topics has applied it.
@@ -931,8 +838,7 @@ pub fn alignWithChain(cx: Ctx, ev: Value, txids: []const [32]u8, at_intake: bool
 /// have not applied yet, up to the first it does not (0.25.0: the state read). `at_intake`: the
 /// step that judged the items — an item whose admission applied nothing gets its verdict (`rejected`)
 /// there, once; on a later step it is passed over. One admitted before and unwound by a rejection,
-/// then proven (or revived), is admitted again. The facts of each admission; each admission's
-/// waiting children released (SPEC 7; WP-O1 `waiting`).
+/// then proven (or revived), is admitted again. The facts of each admission.
 fn admitHeard(cx: Ctx, ev: Value, out: *Stepped, at_intake: bool) !void {
     const a = cx.a;
     const st = cx.st;
@@ -951,9 +857,6 @@ fn admitHeard(cx: Ctx, ev: Value, out: *Stepped, at_intake: bool) !void {
             continue;
         }
         try admissions.append(a, adm);
-        // A pending marker of it as undecided is cleared: it is decided (SPEC 7).
-        if (try st.pendingRecord(it.txid)) |p| if (p.getBool("undecided") orelse false) try st.putPending(it.txid, .{ .submission = it.txid, .event = p.getCid("event") });
-        out.launched += try release(cx, it.txid);
     }
     if (admissions.items.len > 0) {
         const last = admissions.items[admissions.items.len - 1];
@@ -995,7 +898,7 @@ fn admitItem(cx: Ctx, it: EventItem, records: *std.ArrayList([]const u8)) !Admis
             .{ .outputs_to_admit = try uintList(a, j.get("outputsToAdmit")), .coins_to_retain = try uintList(a, j.get("coinsToRetain")), .ancillary_txids = try hexList(a, j.get("ancillaryTxids")) }
         else blk: {
             const prog = (try calls.configuredProgram(cx.in, served, t.*)) orelse continue;
-            break :blk identify(a, cx.caller, prog, t.*, sub, previous, null, try unheldOf(a, st, try heardHolds(a, st, null), sub.tx, &.{})) catch continue;
+            break :blk identify(a, cx.caller, prog, t.*, sub, previous, null, try unheldOf(a, try heardHolds(a, st, null), sub.tx, &.{})) catch continue;
         };
         ap.* = st.apply(sub, t.*, previous, ins) catch |e| switch (e) {
             error.BadInstructions, error.UnknownAncillary => continue,

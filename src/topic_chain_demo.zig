@@ -1,6 +1,6 @@
 //! tm_chain_demo (skein next, build C, CF4): an example topic manager with the dependency a token
-//! has, and no token logic — so the undecided flow (a child delivered before its parent is
-//! undecided, released when the parent is admitted) can be shown with what ships beside the engine.
+//! has, and no token logic — so a topic that cannot judge a child before its parent is here (the
+//! overlay's check refuses it, naming the parent; WP-O4) can be shown with what ships beside the engine.
 //!
 //! The rule, on one transaction:
 //!   - it spends at least one output this topic admitted (its previous coins are not empty):
@@ -9,7 +9,7 @@
 //!     "tm_demo" then OP_DROP, at least 1 satoshi: topic_demo.zig `isToken` on output 0): every
 //!     output admitted;
 //!   - else, when an input's source cannot be read here (the contract's `lacking()`: not held, not
-//!     in the BEEF, or named unheld by the engine — held but undecided), it fails MissingParents
+//!     in the BEEF, or named unheld by the engine), it fails MissingParents
 //!     naming them (the shape skein-mandala's color topic uses, src/color_topic.zig:55-66);
 //!   - else nothing is admitted.
 const std = @import("std");
@@ -34,7 +34,7 @@ pub fn identify(a: std.mem.Allocator, call: topic.Call) anyerror!topic.Instructi
 }
 
 pub fn metadata(_: std.mem.Allocator, _: []const u8) anyerror!topic.Metadata {
-    return .{ .short_description = "Example chains: a root (its first output tm_demo's marker) and every transaction spending what the topic admitted; a child whose parent is not here is undecided." };
+    return .{ .short_description = "Example chains: a root (its first output tm_demo's marker) and every transaction spending what the topic admitted; a child whose parent is not here cannot be judged yet." };
 }
 
 pub fn documentation(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
@@ -45,8 +45,9 @@ pub fn documentation(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
     \\output carries tm_demo's marker (`"tm_demo"` `OP_DROP`, at least one satoshi): all its
     \\outputs are admitted. A transaction spending an output this topic admitted has all its
     \\outputs admitted and its previous coins retained. A transaction that is neither, one of whose
-    \\inputs' sources cannot be read here, is undecided (MissingParents): the overlay judges it
-    \\again when its parent is admitted.
+    \\inputs' sources cannot be read here, cannot be judged yet (MissingParents): the overlay
+    \\refuses it, naming those sources, and records nothing; send its parents first, then send it
+    \\again.
     \\
     ;
 }

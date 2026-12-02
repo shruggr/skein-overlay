@@ -6,13 +6,13 @@
 //! (`chainStatus`, a proof, a reorg) reaches the overlay as one event (`hear`, `answer`). Every event
 //! is delivered as the kernel does (WP-K4): its blocks into the instance's own set, then the
 //! callback's step (`submit.heard`) over a STEP's state — the instance's own blocks and the host
-//! chain's headers only, no chain state, no edges. The gate `overlay.admits` (WP-O2: lenient) and the
-//! reads run over the node's chain state at the root the `chain` import would give (`state.openRead`,
+//! chain's headers only, no chain state, no edges. The check `overlay.admits` (WP-O2; WP-O4: it refuses
+//! what a served topic cannot judge) runs over the overlay's own records; the reads run over the node's chain state at the root the `chain` import would give (`state.openRead`,
 //! unlogged); the answer reads `submitted` / `synced` over the overlay's own records. The tm_demo topic and the ls_demo lookup service are
-//! called through a dispatch table in place of the VM's `call`; the facts and the launched re-judge
-//! steps are recorded. Checked: the topic runs once per (topic, transaction), at the first event
-//! naming it; later events align (placed, unwound, admitted again); undecided transactions wait in
-//! the overlay's own list and are released when their source is admitted; the view digest and the
+//! called through a dispatch table in place of the VM's `call`; the facts are recorded. Checked: the
+//! topic runs once per (topic, transaction), at the first event naming it; later events align
+//! (placed, unwound, admitted again); a topic that cannot judge a transaction records nothing for it
+//! (WP-O4: no undecided state); the view digest and the
 //! anchors from the overlay's own records; ls_demo answers from its own map with BEEF that verifies;
 //! the configuration (the app record at `<app>/app`, the genesis defaults without one).
 const std = @import("std");
@@ -189,29 +189,18 @@ const Layered = struct {
     }
 };
 
-/// The step's wire, recorded: the facts emitted, the re-judge steps launched (skein next, SPEC 7;
-/// WP-O1: each with the header map root its launching step was given).
+/// The step's wire, recorded: the facts emitted (WP-O4: nothing is launched).
 const FakeWire = struct {
     a: Allocator,
     /// The facts emitted (0.24.0).
     facts: std.ArrayList(Value) = .empty,
-    /// skein next: the re-judge steps launched, their txids in order (a test runs each as its own step).
-    launches: std.ArrayList([32]u8) = .empty,
-    /// Each launch's `headers` (WP-O1), beside `launches`.
-    launch_headers: std.ArrayList(?[]const u8) = .empty,
 
     fn emit(ctx: *anyopaque, _: Allocator, ev: Value) anyerror!void {
         const self: *FakeWire = @ptrCast(@alignCast(ctx));
         try self.facts.append(self.a, ev);
     }
-    fn launch(ctx: *anyopaque, _: Allocator, args: Value) anyerror!void {
-        const self: *FakeWire = @ptrCast(@alignCast(ctx));
-        try std.testing.expectEqualStrings(submit.rejudge_fn, args.getText("fn").?);
-        try self.launches.append(self.a, try hdr.fromHex(args.getText("txid").?));
-        try self.launch_headers.append(self.a, if (args.getCid("headers")) |h| try self.a.dupe(u8, h) else null);
-    }
     fn wire(self: *FakeWire) submit.Wire {
-        return .{ .ctx = self, .emitFn = emit, .launchFn = launch };
+        return .{ .ctx = self, .emitFn = emit };
     }
     /// The facts emitted under `name` (each fact's record).
     fn factsNamed(self: *FakeWire, name: []const u8) []const Value {
@@ -230,8 +219,10 @@ const FakeWire = struct {
 
 /// What a registration's callback came to for the BEEF's subject (WP-O1; the test's reading of the
 /// overlay's own records after the node's events were heard): admitted (a topic applied it and took
-/// something), undecided (marked here), repeated (the node sent nothing new: ERR_KNOWN), rejected.
-const Outcome = enum { admitted, undecided, repeated, rejected };
+/// something), unjudged (WP-O4: a served topic recorded nothing for it — it could not judge it — and
+/// none took it), repeated (the node sent nothing new: ERR_KNOWN), rejected (every served topic
+/// judged it and none took it, or the node rejected it).
+const Outcome = enum { admitted, unjudged, repeated, rejected };
 
 const Taken = struct {
     txid: [32]u8,
@@ -666,32 +657,14 @@ const Instance = struct {
                     out.outcome = .admitted;
                 };
             };
-            if (out.outcome != .admitted and try st.isUndecided(subject)) out.outcome = .undecided;
+            const told = (try st.heardOf(subject)).?.status;
+            if (out.outcome != .admitted and told != .rejected) for (self.topics) |t| if (!(try submit.judgedFor(&st, t, subject))) {
+                out.outcome = .unjudged;
+                break;
+            };
         }
         if (try st.pendingRecord(subject)) |p| out.submission = p.getCid("event");
         return out;
-    }
-
-    /// A launched re-judge step of `txid` (skein next, SPEC 7), at the header map root it carries.
-    fn rejudge(self: *Instance, txid: [32]u8, hroot: ?[]const u8) !submit.Stepped {
-        var st = try self.stepLoad(hroot);
-        const done = try submit.rejudge(try self.cx(&st), txid);
-        self.view_changes = try st.beatChanges();
-        self.ov_root = try st.save();
-        self.current = self.ms.store();
-        return done;
-    }
-
-    /// Run every launched re-judge step, one per step, oldest first, until none is left. → how many ran.
-    fn runLaunched(self: *Instance) !usize {
-        var n: usize = 0;
-        while (self.wire_.launches.items.len > 0) {
-            const t = self.wire_.launches.orderedRemove(0);
-            const h = self.wire_.launch_headers.orderedRemove(0);
-            _ = try self.rejudge(t, h);
-            n += 1;
-        }
-        return n;
     }
 
     /// The node's later word on a transaction this instance watches (a proof, a rejection, a reorg),
@@ -728,10 +701,6 @@ const Instance = struct {
             }
         }.of;
         return .{ .outputs_to_admit = try f(self.a, rec.get("outputsToAdmit")), .coins_to_retain = try f(self.a, rec.get("coinsToRetain")) };
-    }
-    fn undecided(self: *Instance, txid: [32]u8) !bool {
-        var st = try self.load();
-        return st.isUndecided(txid);
     }
     fn applied(self: *Instance, txid: [32]u8) !bool {
         var st = try self.load();
@@ -2278,7 +2247,6 @@ test "a parent admitted at its intake (0.28.0: nothing in flight, skein-overlay#
     // t1 submitted: recorded by the chain stage, admitted in its handler's step.
     const parent = try withFund(a, x.f, x.t1);
     try std.testing.expect((try inst.submitted(parent)).admitted);
-    try std.testing.expect(!(try inst.undecided(x.t1.txid)));
 
     // t2 arrives with t1 in its BEEF: t1 is held (read as txid-only), not an item again; t2 judged
     // with t1's token live and admitted in its own intake step.
@@ -2306,7 +2274,7 @@ test "a parent admitted at its intake (0.28.0: nothing in flight, skein-overlay#
 
 
 
-test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2): services [chain], no requires; the submit and sync rows with NO handler — the gate then the chain's check on submit, the chain's check on sync — their callback overlay/chain and answer rows; the callback event row taking the chain service (handler heard); the two answer reads; the commands with role root, the reads with role anyone; no row of the old forms" {
+test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2, WP-O4): services [chain], no requires; the submit and sync rows with NO handler — the overlay's check then the chain's on both — their callback overlay/chain and answer rows; the callback event row taking the chain service (handler heard); the two answer reads; the commands with role root, the reads with role anyone; no row of the old forms" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2351,7 +2319,7 @@ test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2): services [chain], 
     const syn = (try manifestRow(a, "/overlay/sync")).?;
     try std.testing.expectEqualStrings("request", syn.get("kind").?.string);
     try std.testing.expectEqualStrings("anyone", syn.get("role").?.string);
-    try expectStrings(syn.get("checks").?, &.{"chain.beef"});
+    try expectStrings(syn.get("checks").?, &.{ "overlay.overlay.admits", "chain.beef" });
     try std.testing.expect(syn.get("handler") == null);
     try std.testing.expectEqualStrings("overlay/chain", syn.get("callback").?.string);
     try std.testing.expectEqualStrings("/overlay/synced", syn.get("answer").?.string);
@@ -3433,10 +3401,10 @@ test "decided with what is here (0.19.0): a mined funding-only transaction and a
     const x = try strictChain(a, &inst);
 
     // F alone (mined, no token output, its own parent unknown here): taken by nothing, at once —
-    // decided (refused at the public check), never undecided.
+    // decided (refused at the public check), never unknown.
     const why_f = (try inst.admits(x.bf)).?;
     try std.testing.expect(std.mem.startsWith(u8, why_f, "NotAdmitted"));
-    try std.testing.expect(!(try inst.judgeOf(x.bf)).isUndecided(x.f.txid));
+    try std.testing.expect(!(try inst.judgeOf(x.bf)).lacks(x.f.txid));
 
     // A mint with its funding parent in the BEEF: decided from the BEEF alone — admitted, no want.
     const mint = try spend(a, &x.f.tx, 0, &.{ .{ 1, &x.k.token }, .{ 9_000, &x.k.p2pkh } }, x.k.priv);
@@ -3455,10 +3423,10 @@ test "decided with what is here (0.19.0): a mined funding-only transaction and a
     try std.testing.expect(try inst.applied(s1.txid)); // 0.28.0: admitted at intake
     // skein next: the second spend of a held coin is the chain stage's (its `recheck`, at COMMIT,
     // before any entry: skein-chain's test); the topic's judgement alone (0.26.0: spent-ness
-    // is chain state) still sees the coin — decided, never undecided.
+    // is chain state) still sees the coin — decided, never unknown.
     const s2 = try spend(a, &mint.tx, 0, &.{.{ 2, &x.k.token }}, x.k.priv);
     const w2 = try inst.judgeOf(try atomic(a, s2));
-    try std.testing.expect(w2.taken(s2.txid) and !w2.isUndecided(s2.txid));
+    try std.testing.expect(w2.taken(s2.txid) and !w2.lacks(s2.txid));
     const st = try inst.load();
     _ = st;
 }
@@ -3493,7 +3461,7 @@ test "unheld (0.19.0): a parent's block in the store but neither in the BEEF nor
     // t1's block is in the store (another instance's, or a later entry's in a replay); the chain app holds nothing.
     _ = try ms.store().putBitcoin(a, .tx, x.t1.raw);
     const w = try inst.judgeOf(x.b2);
-    try std.testing.expect(w.isUndecided(x.t2.txid));
+    try std.testing.expect(w.lacks(x.t2.txid));
     // Its topic-call named it: `unheld`.
     _ = try ms.store().putBitcoin(a, .tx, x.t2.raw);
     const st = try inst.load();
@@ -4066,7 +4034,7 @@ fn factCount(inst: *Instance) usize {
     return inst.wire_.facts.items.len;
 }
 
-test "WP-O2 the lenient gate passes what a topic cannot rule on yet (undecided), nothing written (it was refused before WP-O2); the registration records it undecided; `submitted` answers the STEAK as it stands (every entry empty, 200), `synced` undecided" {
+test "WP-O4 the check refuses what a served topic cannot judge yet: 422 `Unknown: <topic>: MissingParents: <hex>`, the list the topic reports, nothing written, nothing registered; the parent first, then the child passes and is admitted" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4074,175 +4042,27 @@ test "WP-O2 the lenient gate passes what a topic cannot rule on yet (undecided),
     defer ms.deinit();
     var inst = try Instance.init(a, &ms);
     const x = try strictChain(a, &inst);
-    _ = try inst.take(x.bf); // F recorded (the sync row): no token, taken by none
+    _ = try inst.take(x.bf); // F recorded: no token, taken by none
     const before = try inst.snapshot();
-    try std.testing.expect((try inst.gateOf(.{ .bytes = x.b2 })) == .pass);
+    const g = try inst.gateOf(.{ .bytes = x.b2 });
+    try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+    const want = try std.mem.concat(a, u8, &.{ submit.unknown_prefix, "tm_demo: ", try topic.missingText(a, &.{x.t1.txid}) });
+    try std.testing.expectEqualStrings(want, g.refused.reason);
     try std.testing.expectEqual(before.count(), ms.count());
+    // As the check answers it: {reject: {status, code, reason}}.
+    const ans = try routes.gateAnswer(a, g);
+    const rj = ans.get("reject").?;
+    try std.testing.expectEqual(@as(u64, 422), rj.getUint("status").?);
+    try std.testing.expectEqualStrings("ERR_NOT_ADMITTED", rj.getText("code").?);
+    try std.testing.expectEqualStrings(want, rj.getText("reason").?);
     var ch = try inst.chain();
     try std.testing.expect(!(try ch.holds(x.t2.txid)));
     try std.testing.expect(!(try inst.pending(x.t2.txid)));
-    // Registered (the node records it: proven), heard: undecided, waiting on t1.
-    _ = try inst.take(x.b2);
-    try std.testing.expect(try inst.undecided(x.t2.txid));
-    var st = try inst.load();
-    const served = try calls.servedTopics(a, inst.in);
-    const sub = try routes.submittedAnswer(a, &st, served, x.b2);
-    try std.testing.expectEqual(@as(u64, 200), sub.getUint("status").?);
-    try std.testing.expectEqualStrings("{\"tm_demo\":{\"outputsToAdmit\":[],\"coinsToRetain\":[],\"coinsRemoved\":[]}}", sub.getBytes("body").?);
-    const syn = try cbor.decode(a, (try routes.syncedAnswer(a, &st, served, x.b2)).getBytes("body").?);
-    try std.testing.expectEqualStrings("undecided", syn.getText("verdict").?);
-    try std.testing.expect(syn.get("reason") == null);
-}
-
-test "skein next: sync leaves a child undecided before its parent (recorded first, marked); the parent's admission launches its re-judge, a separate step; a repeated delivery changes nothing; a rejected spender is not admitted" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try strictChain(a, &inst);
-    _ = try inst.take(x.bf);
-
-    // t2 (mined, its parent t1 not held): recorded by the chain app, undecided here, no verdict.
-    const r2 = try inst.take(x.b2);
-    try std.testing.expectEqual(Outcome.undecided, r2.outcome);
-    var ch = try inst.chain();
-    try std.testing.expect(try ch.holds(x.t2.txid));
-    try std.testing.expect(try inst.undecided(x.t2.txid));
-    try std.testing.expect(!(try inst.applied(x.t2.txid)));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"undecided"}), inst.wire_.verdicts(x.t2.txid));
-    try std.testing.expect(try inst.pending(x.t2.txid));
-    try std.testing.expectEqual(@as(usize, 0), inst.wire_.launches.items.len);
-    try std.testing.expectEqual(@as(usize, 0), try ch.map("rejected").count()); // nothing rejected
-    // WP-O1: it waits on its parent in the overlay's own list.
-    var st = try inst.load();
-    try std.testing.expect(try st.map("waiting").has(&(x.t1.txid ++ x.t2.txid)));
-
-    // The same delivery again: recognised, nothing changes — no judgement, no fact, the marker kept.
-    const ids = inst.count("identify");
-    const facts = factCount(&inst);
-    var st1 = try inst.load();
-    const pend = (try st1.pendingRecord(x.t2.txid)).?;
-    const again = try inst.take(x.b2);
-    try std.testing.expectEqual(Outcome.repeated, again.outcome);
-    try std.testing.expectEqual(ids, inst.count("identify"));
-    try std.testing.expectEqual(facts, factCount(&inst));
-    var st2 = try inst.load();
-    try std.testing.expectEqualDeep(pend, (try st2.pendingRecord(x.t2.txid)).?);
-
-    // t1 (the parent) arrives: admitted in its own step; that step judges only t1 and launches t2's re-judge.
-    const ids1 = inst.count("identify");
-    const r1 = try inst.take(x.b1);
-    try std.testing.expectEqual(Outcome.admitted, r1.outcome);
-    try std.testing.expectEqual(ids1 + 1, inst.count("identify"));
-    try std.testing.expectEqual(@as(usize, 1), r1.stepped.launched);
-    try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
-    try std.testing.expectEqualSlices(u8, &x.t2.txid, &inst.wire_.launches.items[0]);
-    try std.testing.expect(try inst.undecided(x.t2.txid)); // not judged in t1's step
-
-    // The launched step: t2 judged, admitted, the marker cleared; nothing more launched.
-    const ids2 = inst.count("identify");
-    try std.testing.expectEqual(@as(usize, 1), try inst.runLaunched());
-    try std.testing.expectEqual(ids2 + 1, inst.count("identify"));
-    try std.testing.expect(try inst.applied(x.t2.txid));
-    try std.testing.expect(!(try inst.undecided(x.t2.txid)));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(x.t2.txid));
-    // Nothing is launched for a spender already admitted: t1 seen again changes nothing.
-    try std.testing.expect((try inst.judgeOf(x.b1)).unchanged);
-
-    // A rejected spender is not admitted by its re-judge: t3 (unproven, spending the undecided t2)
-    // undecided, then rejected by the chain app before its launched step runs.
-    var ms2 = c.store.MemStore.init(std.testing.allocator);
-    defer ms2.deinit();
-    var y = try Instance.init(a, &ms2);
-    const z = try strictChain(a, &y);
-    _ = try y.take(z.bf);
-    _ = try y.take(z.b2);
-    const t3 = try spend(a, &z.t2.tx, 0, &.{.{ 1, &z.k.token }}, z.k.priv);
-    try std.testing.expectEqual(Outcome.undecided, (try y.take(try atomic(a, t3))).outcome);
-    _ = try y.chainStatus(t3.txid, "REJECTED", null);
-    _ = try y.take(z.b1);
-    try std.testing.expectEqual(@as(usize, 2), try y.runLaunched()); // t2's step, then t3's (launched by t2's admission)
-    try std.testing.expect(try y.applied(z.t2.txid));
-    try std.testing.expect(!(try y.applied(t3.txid)));
-    try std.testing.expect(try y.undecided(t3.txid)); // its marker stays: nothing decided for it
-}
-
-test "skein next: a grandchild arriving after an undecided child is undecided too (a held undecided source is unheld to the topic); the root's admission releases both, one per step" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const x = try strictChain(a, &inst);
-    const t3 = try spend(a, &x.t2.tx, 0, &.{.{ 1, &x.k.token }}, x.k.priv);
-    var ch0 = try inst.chain();
-    const h3 = (try ch0.chain().at(3)).?.raw;
-    const m3 = try minedAlone(a, h3, 4, t3);
-    try inst.headers(&.{&m3.header});
-    _ = try inst.take(x.bf);
-    try std.testing.expectEqual(Outcome.undecided, (try inst.take(x.b2)).outcome);
-    // t3's source t2 is held (recorded) but undecided here: named unheld — t3 undecided, not judged
-    // on t2's outputs as if t2 were decided.
-    try std.testing.expectEqual(Outcome.undecided, (try inst.take(m3.beef)).outcome);
-    try std.testing.expect(try inst.undecided(t3.txid));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"undecided"}), inst.wire_.verdicts(t3.txid));
-    // The root: t1 admitted → t2's step → t3's step.
-    _ = try inst.take(x.b1);
-    try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
-    try std.testing.expectEqual(@as(usize, 2), try inst.runLaunched());
-    try std.testing.expect(try inst.applied(x.t2.txid));
-    try std.testing.expect(try inst.applied(t3.txid));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(t3.txid));
-}
-
-test "skein next: a chain of 300 undecided transactions, delivered newest first, released one per step when the root arrives — each step judges one transaction and launches at most one" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    inst.identify_ = .strict;
-    const k = try keys(0x42);
-    const f = try fund(a, 0x33, 1, &k.p2pkh);
-    try inst.headers(&.{&f.h1});
-    const n = 300;
-    // t[0] a mint from F; t[i] spends t[i-1]'s token; each mined alone at its own height (BUMP only).
-    var txs: [n + 1]Spent = undefined;
-    var beefs: [n + 1][]const u8 = undefined;
-    txs[0] = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
-    var prev = f.h1;
-    var hs: std.ArrayList([]const u8) = .empty;
-    for (0..n + 1) |i| {
-        if (i > 0) txs[i] = try spend(a, &txs[i - 1].tx, 0, &.{.{ 1, &k.token }}, k.priv);
-        const m = try minedAlone(a, prev, @intCast(i + 2), txs[i]);
-        beefs[i] = m.beef;
-        prev = m.header;
-        try hs.append(a, try a.dupe(u8, &m.header));
-    }
-    try inst.headers(hs.items);
-    _ = try inst.take(try fundBeef(a, f));
-    // Newest first: each undecided (its parent not held, or held but undecided).
-    var i: usize = n;
-    while (i > 0) : (i -= 1) try std.testing.expectEqual(Outcome.undecided, (try inst.take(beefs[i])).outcome);
-    // The root.
-    try std.testing.expectEqual(Outcome.admitted, (try inst.take(beefs[0])).outcome);
-    // Each launched step: one judgement, at most one launch; 300 steps in all, every one admitted.
-    var steps: usize = 0;
-    while (inst.wire_.launches.items.len > 0) {
-        try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
-        const t = inst.wire_.launches.orderedRemove(0);
-        const ids = inst.count("identify");
-        const done = try inst.rejudge(t, inst.wire_.launch_headers.orderedRemove(0));
-        try std.testing.expectEqual(ids + 1, inst.count("identify"));
-        try std.testing.expect(done.admitted and done.launched <= 1);
-        steps += 1;
-    }
-    try std.testing.expectEqual(@as(usize, n), steps);
-    for (txs) |t| try std.testing.expect(try inst.applied(t.txid));
+    // The parent first, then the child: it passes and is admitted.
+    try std.testing.expectEqual(Outcome.admitted, (try inst.take(x.b1)).outcome);
+    try std.testing.expect((try inst.gateOf(.{ .bytes = x.b2 })) == .pass);
+    try std.testing.expectEqual(Outcome.admitted, (try inst.take(x.b2)).outcome);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(x.t2.txid));
 }
 
 test "skein next (CF1): register takes no BEEF — {topic, program} under role root succeeds; a body carrying `seed` is refused as an unknown argument, nothing written" {
@@ -4340,7 +4160,7 @@ fn chainDemo(a: Allocator, ms: *c.store.MemStore) !Instance {
     return inst;
 }
 
-test "CF4 tm_chain_demo: a root admitted; a child of an admitted output admitted; a child whose parent is not here MissingParents (undecided); a child whose parent is held but undecided MissingParents too — released when the root comes" {
+test "CF4 tm_chain_demo: a root admitted; a child of an admitted output admitted; a child whose parent is not here MissingParents (it cannot be judged yet); a child whose parent the engine names unheld MissingParents too" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4376,37 +4196,10 @@ test "CF4 tm_chain_demo: a root admitted; a child of an admitted output admitted
     _ = try ms.store().putBitcoin(a, .tx, other.raw);
     const none = try submit.identify(a, inst.caller(), inst.topic_prog, "tm_chain_demo", sub, &.{}, null, &.{});
     try std.testing.expectEqual(@as(usize, 0), none.outputs_to_admit.len);
-    // Named unheld (held but undecided here): MissingParents again, whatever the store holds.
+    // Named unheld (one the walk could not judge): MissingParents again, whatever the store holds.
     try std.testing.expectError(error.MissingParents, submit.identify(a, inst.caller(), inst.topic_prog, "tm_chain_demo", sub, &.{}, null, &.{other.txid}));
 }
 
-test "CF4 tm_chain_demo end to end: a child delivered before its parent is undecided, its grandchild (its parent held but undecided) too; the root's admission releases both, one per step" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try chainDemo(a, &ms);
-    const k = try keys(0x42);
-    const f = try fund(a, 0x52, 1, &k.p2pkh);
-    const root = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
-    const child = try spend(a, &root.tx, 1, &.{.{ 8_000, &k.p2pkh }}, k.priv);
-    const m2 = try minedAlone(a, f.h1, 2, root);
-    const m3 = try minedAlone(a, m2.header, 3, child);
-    try inst.headers(&.{ &f.h1, &m2.header, &m3.header });
-    // The child, mined, its parent not here: recorded, undecided.
-    try std.testing.expectEqual(Outcome.undecided, (try inst.take(m3.beef)).outcome);
-    // A grandchild, unproven, its parent the held but undecided child: undecided too.
-    const grand = try spend(a, &child.tx, 0, &.{.{ 7_000, &k.p2pkh }}, k.priv);
-    try std.testing.expectEqual(Outcome.undecided, (try inst.take(try atomic(a, grand))).outcome);
-    // The root (its funding parent F not here, but a root needs none): admitted; the child's
-    // re-judge launched, then the grandchild's.
-    try std.testing.expectEqual(Outcome.admitted, (try inst.take(m2.beef)).outcome);
-    try std.testing.expectEqual(@as(usize, 2), try inst.runLaunched());
-    try std.testing.expect(try inst.applied(child.txid));
-    try std.testing.expect(try inst.applied(grand.txid));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(grand.txid));
-}
 
 // ---------------------------------------------------------------- step 1, WP-O1: the callback
 
@@ -4482,7 +4275,7 @@ test "WP-O1 a step reads only what its instance holds: no chain state (a chain r
     try std.testing.expect(ctx.get("beef") == null and ctx.get("offChainValues") == null);
 }
 
-test "WP-O1 the headers root: a child heard before its parent waits; the parent's admission launches its re-judge carrying the event's header map root; the re-judge places the mined child and settles the anchors from that root" {
+test "WP-O1 / WP-O4 the headers root: the root then its mined child, each heard in order; the child placed at 3 and the anchors settled from the root the event names (BRC-136's fold over the host chain's headers)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4496,17 +4289,14 @@ test "WP-O1 the headers root: a child heard before its parent waits; the parent'
     const m2 = try minedAlone(a, f.h1, 2, root);
     const m3 = try minedAlone(a, m2.header, 3, child);
     try inst.headers(&.{ &f.h1, &m2.header, &m3.header });
-    try std.testing.expectEqual(Outcome.undecided, (try inst.take(m3.beef)).outcome);
-    var st0 = try inst.load();
-    try std.testing.expect(try st0.map("waiting").has(&(root.txid ++ child.txid)));
-    try std.testing.expectEqual(@as(usize, 0), (try st0.minedAt("tm_chain_demo", 3)).len);
+    // The child first: the check refuses it (its parent is not here), nothing recorded.
+    const n0 = ms.count();
+    const g = try inst.gateOf(.{ .bytes = m3.beef });
+    try std.testing.expect(g == .refused);
+    try std.testing.expectEqual(n0, ms.count());
     try std.testing.expectEqual(Outcome.admitted, (try inst.take(m2.beef)).outcome);
-    // One launch, carrying the root the parent's event named; the row taken.
-    try std.testing.expectEqual(@as(usize, 1), inst.wire_.launches.items.len);
-    try std.testing.expectEqualSlices(u8, (try inst.node.headersRoot()).?, inst.wire_.launch_headers.items[0].?);
-    var st1 = try inst.load();
-    try std.testing.expect(!(try st1.map("waiting").has(&(root.txid ++ child.txid))));
-    try std.testing.expectEqual(@as(usize, 1), try inst.runLaunched());
+    try std.testing.expect((try inst.gateOf(.{ .bytes = m3.beef })) == .pass);
+    try std.testing.expectEqual(Outcome.admitted, (try inst.take(m3.beef)).outcome);
     var st = try inst.load();
     try std.testing.expect(try st.isApplied("tm_chain_demo", child.txid));
     try std.testing.expectEqualSlices(u8, &child.txid, &(try st.minedAt("tm_chain_demo", 3))[0]);
@@ -4516,47 +4306,9 @@ test "WP-O1 the headers root: a child heard before its parent waits; the parent'
     const a2 = state.anchorStep(.{0} ** 32, hdr.hash(&m2.header), r2);
     const a3 = state.anchorStep(a2, hdr.hash(&m3.header), r3);
     try std.testing.expectEqualSlices(u8, &a3, &(try st.anchorAt("tm_chain_demo", 3)).?.anchor);
-    // A re-judge given no root cannot settle anchors: the step reads no node state.
+    // A step given no root cannot settle anchors: the step reads no node state.
     const bare = try inst.stepLoad(null);
     try std.testing.expect(bare.headers == null);
-}
-
-test "WP-O1 `waiting`: an undecided transaction waits under EVERY distinct source of its inputs (as `launchSpenders` released every undecided spender) — the source the topic named and one it did not; admitting the named one releases it, once" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try chainDemo(a, &ms);
-    const k = try keys(0x42);
-    const f = try fund(a, 0x64, 2, &k.p2pkh);
-    const root = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
-    const m2 = try minedAlone(a, f.h1, 2, root);
-    try inst.headers(&.{ &f.h1, &m2.header });
-    // F heard (declined); C spends F:1 (readable, heard, not named) and root:1 (not heard: named).
-    _ = try inst.take(try fundBeef(a, f));
-    var b = bsvz.transaction.Builder.init(a);
-    try b.addInputFromTx(&f.tx, 1);
-    try b.addInputFromTx(&root.tx, 1);
-    try b.addOutput(.{ .satoshis = 15_000, .locking_script = bsvz.script.Script.init(try a.dupe(u8, &k.p2pkh)) });
-    var tx = try b.build();
-    const sp = bsvz.transaction.templates.p2pkh_spend;
-    for ([_]bsvz.transaction.Output{ f.tx.outputs[1], root.tx.outputs[1] }, 0..) |prev, i| {
-        const u = try sp.signAndBuildUnlockingScript(a, &tx, @intCast(i), prev.locking_script, prev.satoshis, try bsvz.crypto.PrivateKey.fromBytes(k.priv), sp.default_scope);
-        @constCast(tx.inputs)[i].unlocking_script = u;
-    }
-    const raw = try tx.serialize(a);
-    const cc: Spent = .{ .tx = tx, .raw = raw, .txid = beef.txidOf(raw) };
-    _ = try inst.ingest(m2.beef); // the node holds the root (another instance's); this one never heard it
-    try std.testing.expectEqual(Outcome.undecided, (try inst.take(try atomic(a, cc))).outcome);
-    var st = try inst.load();
-    try std.testing.expect(try st.map("waiting").has(&(root.txid ++ cc.txid)));
-    try std.testing.expect(try st.map("waiting").has(&(f.txid ++ cc.txid)));
-    // The root heard and admitted: the child released, judged again, admitted (it spends a coin of the topic now).
-    try std.testing.expectEqual(Outcome.admitted, (try inst.take(m2.beef)).outcome);
-    try std.testing.expectEqual(@as(usize, 1), try inst.runLaunched());
-    try std.testing.expect(try inst.applied(cc.txid));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "undecided", "admitted" }), inst.wire_.verdicts(cc.txid));
 }
 
 test "WP-O1 `consumed`: a row for EVERY input of an applied transaction (as the kernel's `spends` edges answered `counted`) — a spender applied before its coin's transaction was admitted keeps that coin out of the view's count" {
@@ -4684,7 +4436,7 @@ test "WP-O2 the lenient gate refuses only what the overlay can already tell — 
     try std.testing.expectEqual(n0, ms.count());
 }
 
-test "WP-O2 / WP-O3 the gate passes a repeat of an admitted subject (the node answers ERR_KNOWN; the submitter is answered from `submitted`); a child whose parent only the node holds — never heard here — is undecided at the gate as at the callback (WP-O3: it was refused 422 when the gate counted what the node holds as held)" {
+test "WP-O2 / WP-O3 / WP-O4 the gate passes a repeat of an admitted subject (the node answers ERR_KNOWN; the submitter is answered from `submitted`); a child whose parent only the node holds — never heard here — is refused as unknown, nothing written (WP-O3: it passed; before WP-O3 it was refused NotAdmitted)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4695,11 +4447,11 @@ test "WP-O2 / WP-O3 the gate passes a repeat of an admitted subject (the node an
     // t1 recorded by the node alone (another instance's registration): this overlay never heard of it.
     _ = try inst.ingest(x.b1);
     const n0 = ms.count();
-    // Not heard here: t1 is unheld to the topic, which cannot rule on t2 yet — the gate passes, nothing written.
-    try std.testing.expect((try inst.gateOf(.{ .bytes = x.b2 })) == .pass);
+    // Not heard here: t1 is unheld to the topic, which cannot judge t2 yet — refused, nothing written.
+    const g = try inst.gateOf(.{ .bytes = x.b2 });
+    try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+    try std.testing.expect(std.mem.startsWith(u8, g.refused.reason, submit.unknown_prefix));
     try std.testing.expectEqual(n0, ms.count());
-    // The callback over the same state: undecided, waiting on t1.
-    try std.testing.expectEqual(Outcome.undecided, (try inst.take(x.b2)).outcome);
 
     // A repeat of an admitted subject passes.
     const mint = try spend(a, &x.f.tx, 0, &.{ .{ 1, &x.k.token }, .{ 9_000, &x.k.p2pkh } }, x.k.priv);
@@ -4917,29 +4669,35 @@ const O3 = struct {
     }
 };
 
-/// What the callback wrote of `txid`, per served topic: applied, a `declined` mark, or neither; and
-/// whether it is undecided here.
-const Said3 = struct { applied: usize, declined: usize, undecided: bool };
+/// What the callback wrote of `txid`, per served topic: applied, a `declined` mark, or nothing (WP-O4:
+/// a topic that could not judge it).
+const Said3 = struct { applied: usize, declined: usize, nothing: usize };
 
 fn said3(inst: *Instance, txid: [32]u8) !Said3 {
     var st = try inst.load();
-    var out = Said3{ .applied = 0, .declined = 0, .undecided = try st.isUndecided(txid) };
+    var out = Said3{ .applied = 0, .declined = 0, .nothing = 0 };
     for (inst.topics) |t| {
-        if (try st.isApplied(t, txid)) out.applied += 1 else if (try st.isDeclined(t, txid)) out.declined += 1;
+        if (try st.isApplied(t, txid)) out.applied += 1 else if (try st.isDeclined(t, txid)) out.declined += 1 else out.nothing += 1;
     }
     return out;
 }
 
-/// The property (WP-O3): when the gate refused, the callback over the same state wrote a definite
-/// "took nothing" for every served topic — declined by each, applied by none, not undecided.
-fn declinedByAllServed(inst: *Instance, txid: [32]u8) !bool {
-    const s = try said3(inst, txid);
-    return !s.undecided and s.applied == 0 and s.declined == inst.topics.len;
+/// The check's `Unknown` reason for one topic and the sources it reports lacking (WP-O4).
+fn unknownWhy(a: Allocator, t: []const u8, needs: []const [32]u8) ![]const u8 {
+    return std.mem.concat(a, u8, &.{ submit.unknown_prefix, t, ": ", try topic.missingText(a, needs) });
+}
+
+/// WP-O4: the overlay's state record names no `waiting` map, and no `pending` record of `txids` an
+/// `undecided` field.
+fn noUndecidedState(inst: *Instance, txids: []const [32]u8) !void {
+    var st = try inst.load();
+    if (inst.ov_root) |r| try std.testing.expect((try st.record(r)).get("maps").?.get("waiting") == null);
+    for (txids) |t| if (try st.pendingRecord(t)) |p| try std.testing.expect(p.get("undecided") == null);
 }
 
 const O3Case = enum { root, child_with_parent, child_parent_admitted, child_parent_unheard, child_parent_txid_only, child_racing_parent, plain_spend };
 
-test "WP-O3 the gate asks the callback's question: one rule (held = heard here or carried raw by the BEEF; judged = judgedFor); over every case and the served topics tm_chain_demo alone and both (the shipped manifest), the gate refuses only what the callback over the same state declines for every topic; tm_demo alone: two KNOWN refusals" {
+test "WP-O3 / WP-O4 the check asks the callback's question: one rule (held = heard here or carried raw by the BEEF; judged = judgedFor); over every case and tm_demo alone, tm_chain_demo alone and both (the shipped manifest): a refusal writes nothing; a subject a served topic cannot judge is refused `Unknown`, naming what that topic reports lacking; a pass is applied or declined by every served topic at the callback; tm_demo alone: two KNOWN refusals; the parent in flight: refused, then passes once its event is heard" {
     for ([_]Served{ .demo, .chain, .both }) |which| for (std.enums.values(O3Case)) |case| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
@@ -4949,68 +4707,66 @@ test "WP-O3 the gate asks the callback's question: one rule (held = heard here o
         var inst = try servedInstance(a, &ms, which);
         const x = try O3.make(a, &inst);
         var subject = x.c.txid;
-        var g: submit.Gate = .pass;
+        var bytes: []const u8 = x.bC;
+        var fresh: []const Value = &.{};
         switch (case) {
             .root => {
                 subject = x.p.txid;
-                g = try inst.gateOf(.{ .bytes = x.bP });
-                _ = try inst.take(x.bP);
+                bytes = x.bP;
             },
-            .child_with_parent => {
-                g = try inst.gateOf(.{ .bytes = x.bPC });
-                _ = try inst.take(x.bPC);
-            },
-            .child_parent_admitted => {
-                _ = try inst.take(x.bP);
-                g = try inst.gateOf(.{ .bytes = x.bC });
-                _ = try inst.take(x.bC);
-            },
-            .child_parent_unheard => {
-                // P recorded at the node by another instance: never heard here (the E1 defect).
-                _ = try inst.ingest(x.bP);
-                g = try inst.gateOf(.{ .bytes = x.bC });
-                _ = try inst.take(x.bC);
-            },
+            .child_with_parent => bytes = x.bPC,
+            .child_parent_admitted => _ = try inst.take(x.bP),
+            // P recorded at the node by another instance: never heard here.
+            .child_parent_unheard => _ = try inst.ingest(x.bP),
             .child_parent_txid_only => {
                 _ = try inst.ingest(x.bP);
-                g = try inst.gateOf(.{ .bytes = x.bPtC });
-                _ = try inst.take(x.bPtC);
+                bytes = x.bPtC;
             },
+            // P registered by this instance, its event not delivered yet (the parent in flight).
             .child_racing_parent => {
-                // P registered by this instance, its event not delivered yet; then C alone.
                 _ = try inst.ingest(x.bP);
-                const fresh = try inst.node.watch(&.{ x.f.txid, x.p.txid });
-                g = try inst.gateOf(.{ .bytes = x.bC });
-                _ = try inst.deliver(fresh);
-                _ = try inst.take(x.bC);
+                fresh = try inst.node.watch(&.{ x.f.txid, x.p.txid });
             },
             .plain_spend => {
                 subject = x.x.txid;
-                g = try inst.gateOf(.{ .bytes = x.bX });
-                _ = try inst.take(x.bX);
+                bytes = x.bX;
             },
         }
-        _ = try inst.runLaunched();
-        const s = try said3(&inst, subject);
-        if (which == .demo and (case == .child_parent_txid_only or case == .child_racing_parent)) {
-            // KNOWN refusals (WP-O3 ruling Q1, the open design question): tm_demo never answers that it
-            // lacks a parent, so the gate declines what it cannot judge yet — a parent carried
-            // txid-only and not heard here, or one whose event is still on its way — while the
-            // callback, hearing the parent first, admits the child. A retry after the parent is heard passes.
-            try std.testing.expect(g == .refused);
-            try std.testing.expectEqual(@as(usize, 1), s.applied);
-            continue;
+        const n0 = ms.count();
+        var g = try inst.gateOf(.{ .bytes = bytes });
+        try std.testing.expectEqual(n0, ms.count());
+        const unjudgeable = case == .child_parent_unheard or case == .child_parent_txid_only or case == .child_racing_parent or case == .plain_spend;
+        if (!unjudgeable) {
+            try std.testing.expect(g == .pass);
+        } else if (which == .demo) {
+            // tm_demo never answers that it lacks a parent: it declines what it cannot see (4b and 5
+            // the KNOWN refusals: the callback, hearing the parent first, would admit the child).
+            try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+            try std.testing.expectEqualStrings(submit.not_admitted, g.refused.reason);
+        } else {
+            // tm_chain_demo cannot judge it: the reason is its own list — P for the child; for X the
+            // funding F, carried, which the walk could not judge.
+            try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+            const lack = if (case == .plain_spend) x.f.txid else x.p.txid;
+            try std.testing.expectEqualStrings(try unknownWhy(a, "tm_chain_demo", &.{lack}), g.refused.reason);
         }
-        if (g == .refused) try std.testing.expect(try declinedByAllServed(&inst, subject));
-        // The gate's outcome, case by case (wp/O3-build.md, the case tables).
-        const refused = which == .demo and (case == .child_parent_unheard or case == .plain_spend);
-        try std.testing.expectEqual(refused, g == .refused);
-        // The defect's case: undecided at the callback wherever tm_chain_demo is served.
-        if (case == .child_parent_unheard and which != .demo) try std.testing.expect(s.undecided);
+        if (case == .child_racing_parent) {
+            // The parent's event heard: the child sent again passes.
+            _ = try inst.deliver(fresh);
+            g = try inst.gateOf(.{ .bytes = bytes });
+            try std.testing.expect(g == .pass);
+        }
+        if (g == .pass) {
+            _ = try inst.take(bytes);
+            const s = try said3(&inst, subject);
+            try std.testing.expectEqual(@as(usize, 0), s.nothing);
+            try std.testing.expectEqual(inst.topics.len, s.applied);
+        }
+        try noUndecidedState(&inst, &.{ x.f.txid, x.p.txid, x.c.txid, x.x.txid });
     };
 }
 
-test "WP-O3 repeats: a subject every served topic declined before is refused (the callback never judges it again), even when the topic's coins moved since; an admitted-then-unwound subject passes (its context may admit it again); an undecided one passes" {
+test "WP-O3 / WP-O4 repeats: a subject every served topic declined before is refused NotAdmitted; one a served topic never judged is walked again — refused `Unknown` while it still cannot be judged; an admitted-then-unwound subject passes (its context may admit it again); KNOWN LIMIT: one heard while a topic could not judge it passes once it can, but the node answers it known and no event comes — it stays unjudged by that topic" {
     for ([_]Served{ .demo, .chain, .both }) |which| for (0..3) |case| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
@@ -5019,33 +4775,28 @@ test "WP-O3 repeats: a subject every served topic declined before is refused (th
         defer ms.deinit();
         var inst = try servedInstance(a, &ms, which);
         const x = try O3.make(a, &inst);
-        const n0 = blk: {
-            switch (case) {
-                0 => {
-                    // F alone again: declined by tm_demo; undecided where tm_chain_demo is served.
-                    _ = try inst.take(x.bF);
-                    break :blk ms.count();
-                },
-                1 => {
-                    // P admitted, then rejected by the node (unwound: declined marks beside its context).
-                    _ = try inst.take(x.bP);
-                    _ = try inst.chainStatus(x.p.txid, "REJECTED", null);
-                    _ = try inst.answer(x.p.txid);
-                    const s = try said3(&inst, x.p.txid);
-                    try std.testing.expectEqual(inst.topics.len, s.declined);
-                    break :blk ms.count();
-                },
-                else => {
-                    // C heard while P was not (declined by tm_demo); P admitted here since; C alone again.
-                    _ = try inst.ingest(x.bP);
-                    _ = try inst.take(x.bC);
-                    _ = try inst.runLaunched();
-                    _ = try inst.take(x.bP);
-                    _ = try inst.runLaunched();
-                    break :blk ms.count();
-                },
-            }
-        };
+        switch (case) {
+            // F alone again: declined by tm_demo; never judged by tm_chain_demo (it lacks F's parent).
+            0 => _ = try inst.take(x.bF),
+            1 => {
+                // P admitted, then rejected by the node (unwound: declined marks beside its context).
+                _ = try inst.take(x.bP);
+                _ = try inst.chainStatus(x.p.txid, "REJECTED", null);
+                _ = try inst.answer(x.p.txid);
+                const s = try said3(&inst, x.p.txid);
+                try std.testing.expectEqual(inst.topics.len, s.declined);
+            },
+            else => {
+                // C heard while P was not (registered past the check, as when P's own event to this
+                // instance was lost): declined by tm_demo, nothing recorded by tm_chain_demo; P
+                // admitted here since; C alone again.
+                _ = try inst.ingest(x.bP);
+                const o = (try inst.take(x.bC)).outcome;
+                try std.testing.expectEqual(if (which == .demo) Outcome.rejected else Outcome.unjudged, o);
+                _ = try inst.take(x.bP);
+            },
+        }
+        const n0 = ms.count();
         const bytes = switch (case) {
             0 => x.bF,
             1 => x.bP,
@@ -5053,16 +4804,29 @@ test "WP-O3 repeats: a subject every served topic declined before is refused (th
         };
         const g = try inst.gateOf(.{ .bytes = bytes });
         try std.testing.expectEqual(n0, ms.count());
-        const want_refused = which == .demo and case != 1;
-        try std.testing.expectEqual(want_refused, g == .refused);
-        if (g == .refused) {
-            try std.testing.expectEqual(@as(u64, 422), g.refused.status);
-            try std.testing.expect(std.mem.startsWith(u8, g.refused.reason, "NotAdmitted"));
+        switch (case) {
+            0 => {
+                try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+                const want = if (which == .demo) submit.not_admitted else try unknownWhy(a, "tm_chain_demo", &.{.{0x61} ** 32});
+                try std.testing.expectEqualStrings(want, g.refused.reason);
+            },
+            1 => try std.testing.expect(g == .pass),
+            else => if (which == .demo) {
+                try std.testing.expectEqual(@as(u64, 422), g.refused.status);
+                try std.testing.expect(std.mem.startsWith(u8, g.refused.reason, "NotAdmitted"));
+            } else {
+                // tm_chain_demo can judge C now (P admitted here): the check passes; the node holds
+                // and watches C already (ERR_KNOWN): no event, C stays unjudged by tm_chain_demo.
+                try std.testing.expect(g == .pass);
+                try std.testing.expectEqual(Outcome.repeated, (try inst.take(x.bC)).outcome);
+                var st = try inst.load();
+                try std.testing.expect(!(try submit.judgedFor(&st, "tm_chain_demo", x.c.txid)));
+            },
         }
     };
 }
 
-test "WP-O3 the gate reads nothing of the node: no chain state (a chain read fails NoChainInStep) and, over a store holding only the instance's own blocks, the same outcomes — the defect's child passes, a child of a parent admitted here passes, a funding tm_demo alone declined is refused" {
+test "WP-O3 / WP-O4 the gate reads nothing of the node: no chain state (a chain read fails NoChainInStep) and, over a store holding only the instance's own blocks, the same outcomes — a child whose parent only the node holds is refused unknown, a child of a parent admitted here passes, a funding tm_demo alone declined is refused" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -5074,7 +4838,8 @@ test "WP-O3 the gate reads nothing of the node: no chain state (a chain read fai
         var st = try state.State.load(a, ms.store(), inst.ov_root, null);
         try std.testing.expectError(error.NoChainInStep, st.chainRead());
         _ = try inst.ingest(x.bP);
-        try std.testing.expect((try inst.gateIn(.{ .bytes = x.bC }, ms.store())) == .pass);
+        const g0 = try inst.gateIn(.{ .bytes = x.bC }, ms.store());
+        try std.testing.expectEqualStrings(try unknownWhy(a, "tm_chain_demo", &.{x.p.txid}), g0.refused.reason);
         _ = try inst.take(x.bP);
         try std.testing.expect((try inst.gateIn(.{ .bytes = x.bC }, ms.store())) == .pass);
     }
@@ -5087,4 +4852,77 @@ test "WP-O3 the gate reads nothing of the node: no chain state (a chain read fai
         try std.testing.expect(g == .refused);
         try std.testing.expectEqual(@as(u64, 422), g.refused.status);
     }
+}
+
+// ---------------------------------------------------------------- WP-O4: unknown is a check, not a state
+
+test "WP-O4 a topic that cannot judge a transaction at the callback records nothing for it: a proven funding carried with an admitted root — no decline, no verdict, no undecided mark by tm_chain_demo (tm_demo declines it); the answer reads say what was recorded; a later submission of it is refused unknown; a spend of it alone is declined, one carrying it is refused unknown" {
+    for ([_]Served{ .demo, .chain, .both }) |which| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var ms = c.store.MemStore.init(std.testing.allocator);
+        defer ms.deinit();
+        var inst = try servedInstance(a, &ms, which);
+        const x = try O3.make(a, &inst);
+        try std.testing.expectEqual(Outcome.admitted, (try inst.take(x.bP)).outcome);
+        var st = try inst.load();
+        try std.testing.expect(try st.isHeard(x.f.txid));
+        const s = try said3(&inst, x.f.txid);
+        try std.testing.expectEqual(@as(usize, 0), s.applied);
+        const served = try calls.servedTopics(a, inst.in);
+        const sub = try routes.submittedAnswer(a, &st, served, x.bF);
+        try std.testing.expectEqual(@as(u64, 200), sub.getUint("status").?);
+        const syn = try cbor.decode(a, (try routes.syncedAnswer(a, &st, served, x.bF)).getBytes("body").?);
+        if (which == .demo) {
+            // tm_demo judged it: declined, the verdict `rejected`.
+            try std.testing.expectEqual(@as(usize, 1), s.declined);
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{"rejected"}), inst.wire_.verdicts(x.f.txid));
+            try std.testing.expectEqualStrings("rejected", syn.getText("verdict").?);
+            try std.testing.expectEqualStrings(submit.not_admitted, (try inst.gateOf(.{ .bytes = x.bF })).refused.reason);
+            continue;
+        }
+        // tm_chain_demo could not judge F (its parent is not here): nothing of its own; no verdict at all.
+        try std.testing.expectEqual(@as(usize, 1), s.nothing);
+        try std.testing.expectEqual(@as(usize, if (which == .both) 1 else 0), s.declined);
+        try std.testing.expect(!(try st.isDeclined("tm_chain_demo", x.f.txid)));
+        try std.testing.expectEqual(@as(usize, 0), inst.wire_.verdicts(x.f.txid).len);
+        try std.testing.expectEqual(which == .both, try inst.pending(x.f.txid)); // a context only where tm_demo judged it
+        try noUndecidedState(&inst, &.{ x.f.txid, x.p.txid });
+        // The answer reads: the STEAK as recorded (every entry empty); `synced` names no verdict.
+        try std.testing.expect(std.mem.indexOf(u8, sub.getBytes("body").?, "\"outputsToAdmit\":[0") == null);
+        try std.testing.expect(syn.get("verdict") == null);
+        try std.testing.expectEqualStrings(&hdr.toHex(x.f.txid), syn.getText("txid").?);
+        // F submitted again: tm_chain_demo walks it again and still cannot judge it.
+        const n0 = ms.count();
+        try std.testing.expectEqualStrings(try unknownWhy(a, "tm_chain_demo", &.{.{0x61} ** 32}), (try inst.gateOf(.{ .bytes = x.bF })).refused.reason);
+        // X alone (F heard, readable, no coin of any topic): declined by every topic — NotAdmitted.
+        try std.testing.expectEqualStrings(submit.not_admitted, (try inst.gateOf(.{ .bytes = try atomic(a, x.x) })).refused.reason);
+        // X carrying F: the walk cannot judge F, so X neither — refused unknown, naming F.
+        try std.testing.expectEqualStrings(try unknownWhy(a, "tm_chain_demo", &.{x.f.txid}), (try inst.gateOf(.{ .bytes = x.bX })).refused.reason);
+        try std.testing.expectEqual(n0, ms.count());
+    }
+}
+
+test "WP-O4 nothing undecided is recorded and nothing is judged again on a parent's admission: a child registered while its parent was not heard (past the check) is left as the callback found it — declined by tm_demo, nothing by tm_chain_demo, no verdict; the parent's admission launches nothing and changes nothing for it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    var inst = try servedInstance(a, &ms, .both);
+    const x = try O3.make(a, &inst);
+    _ = try inst.ingest(x.bP);
+    const r = try inst.take(x.bC);
+    try std.testing.expectEqual(Outcome.unjudged, r.outcome);
+    try std.testing.expectEqual(@as(usize, 0), inst.wire_.verdicts(x.c.txid).len);
+    const before = try said3(&inst, x.c.txid);
+    try std.testing.expectEqual(Said3{ .applied = 0, .declined = 1, .nothing = 1 }, before);
+    const ids = inst.count("identify");
+    try std.testing.expectEqual(Outcome.admitted, (try inst.take(x.bP)).outcome);
+    // P's walk judged F and P only (each by both topics): nothing for C, its record unchanged.
+    try std.testing.expectEqual(ids + 4, inst.count("identify"));
+    try std.testing.expectEqual(before, try said3(&inst, x.c.txid));
+    try std.testing.expectEqual(@as(usize, 0), inst.wire_.verdicts(x.c.txid).len);
+    try noUndecidedState(&inst, &.{ x.f.txid, x.p.txid, x.c.txid });
 }

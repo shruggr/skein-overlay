@@ -1,6 +1,6 @@
 //! overlay: the overlay engine (issues #36, #50, #57; re-split by skein #79; skein next, SPEC.md
-//! section 7; step 1, WP-O1, WP-O2). Called, it is the overlay's checks and reads (routes.zig:
-//! `admits` — the lenient gate —, the answer reads `submitted` and `synced`, the listings and
+//! section 7; step 1, WP-O1, WP-O2, WP-O4). Called, it is the overlay's checks and reads (routes.zig:
+//! `admits` — the check on the submit and sync rows —, the answer reads `submitted` and `synced`, the listings and
 //! documentation, `holds`, `anchors`, `admitted`, the sync read, `lookup`) and the registrations by
 //! call; stepped, it is:
 //!
@@ -14,9 +14,6 @@
 //!                             program, topics?} / {service} (registry.zig; CF1: no BEEF, no seed);
 //!                             a register subscribes `rebeat` to `<app>/terms` (CF2); answered
 //!                             {fn, result} | {fn, error}
-//!   fn `rejudge`              a launched step `{fn: "rejudge", txid, headers?}` (submit.zig
-//!                             `rejudge`): one transaction recorded as undecided judged again, when a
-//!                             transaction it spends from was admitted (its `waiting` rows)
 //!   fn `rebeat`               the step of the subscription a register makes on the app's fact
 //!                             `<app>/terms` (CF2): every registered topic's liveness and beacon
 //!                             re-declared (0.16.0; the head `<app>/terms` read again; nothing in the
@@ -36,8 +33,8 @@
 //!
 //! Every step keeps its result record; a request handler prints its answer, the others the record's CID:
 //!
-//!   {kind: "overlay-result", op: "heard" | "rejudge", event?, txid, heard?, admitted?, steak?,
-//!    admissions?, unapplied?, launched?, beats?, refs, state}
+//!   {kind: "overlay-result", op: "heard", event, txid, heard, admitted?, steak?,
+//!    admissions?, unapplied?, beats?, refs, state}
 //!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed, topics?}
 //!   {kind: "overlay-result", op: "registerLookup" | "deregisterLookup", service, active, changed,
 //!    lookups?}
@@ -199,8 +196,6 @@ fn run(a: Allocator) anyerror!void {
     const func = args.getText("fn") orelse "";
     // WP-O1: the node's callback (the event row `overlay/chain`, args {fn, event, box}).
     if (eql(u8, func, submit.heard_fn)) return heardStep(a, step, args);
-    // skein next (SPEC 7): a launched re-judge of one undecided transaction.
-    if (eql(u8, func, submit.rejudge_fn)) return rejudgeStep(a, step, args);
     // 0.16.0: a rebeat — CF2: the step of the subscription a register made on `<app>/terms`.
     if (eql(u8, func, registry.rebeat_fn) and args.getCid("event") != null) return rebeatStep(a, step);
     if (registry.isRegistration(func)) return registrationStep(a, step, args, func);
@@ -216,23 +211,11 @@ fn heardStep(a: Allocator, step: Value, args: Value) !void {
     const ev = try vm.store().getValue(a, ec);
     var loaded = try ev_.loadStep(a, step, ev.getCid("headers"));
     loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = &loaded.st, .in = step };
+    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(), .st = &loaded.st, .in = step };
     const done = try submit.heard(cx, ev);
     var fields: std.ArrayList(cbor.Entry) = .empty;
     try fields.append(a, .{ .key = "event", .value = .{ .cid = ec } });
     return steppedTail(a, step, &loaded, "heard", done, &fields);
-}
-
-/// A launched re-judge step (`{fn: "rejudge", txid, headers?}`; submit.zig `rejudge`): the header
-/// map at the root its launching step was given.
-fn rejudgeStep(a: Allocator, step: Value, args: Value) !void {
-    const txid = c.header.fromHex(args.getText("txid") orelse return error.BadInput) catch return error.BadInput;
-    var loaded = try ev_.loadStep(a, step, args.getCid("headers"));
-    loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(step), .st = &loaded.st, .in = step };
-    const done = try submit.rejudge(cx, txid);
-    var fields: std.ArrayList(cbor.Entry) = .empty;
-    return steppedTail(a, step, &loaded, "rejudge", done, &fields);
 }
 
 /// A registration's request (role root): body dag-cbor `{topic, program}`, `{topic}`, `{service,
@@ -303,7 +286,6 @@ pub fn steppedFields(a: Allocator, done: submit.Stepped, fields: *std.ArrayList(
         for (done.unapplied, gone) |u, *g| g.* = .{ .text = u.topic };
         try fields.append(a, .{ .key = "unapplied", .value = .{ .array = gone } });
     }
-    if (done.launched > 0) try fields.append(a, .{ .key = "launched", .value = .{ .uint = done.launched } });
 }
 
 /// The step's lookup hook events and beats emitted, the answers listed, the state saved, the result kept.

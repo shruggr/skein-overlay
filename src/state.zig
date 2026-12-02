@@ -9,7 +9,7 @@
 //!
 //! The record, the root of `<app>/state`:
 //!
-//!   {kind: "overlay-state", maps: {admitted, applied, pending, views, ancillary, mined, placed, anchors, tips, declined, heard, consumed, waiting}}
+//!   {kind: "overlay-state", maps: {admitted, applied, pending, views, ancillary, mined, placed, anchors, tips, declined, heard, consumed}}
 //!
 //! The maps (keys bytes, ordered bytewise; `tp` = len ‖ topic):
 //!   admitted   tp ‖ txid ‖ vout → admittance record {kind: "admitted", topic, txid, vout, admittedAt, tx, ancillary?, refs}
@@ -19,13 +19,12 @@
 //!   applied    tp ‖ txid → applied record {kind: "applied", topic, txid, outputsToAdmit, coinsToRetain, coinsRemoved, at, tx, refs}
 //!                (step 1, WP-O1: no `beef` — the overlay is handed no BEEF, and a record names only
 //!                 blocks the instance holds; a lookup's BEEF is assembled from the node's state)
-//!   pending    txid → {kind: "submission", txid, submission, event?, undecided?: true}
-//!                for each transaction a walk of the callback `heard` judged (or a `rejudge`), the
-//!                context later events align it by — `submission` the walk's last transaction (hex),
-//!                `event` its context record (the judgements of the walk, submit.zig `event`); kept
-//!                for the transaction's life. `undecided: true` — a topic could not rule on it (its
-//!                `MissingParents`): judged again (`rejudge`, a launched step) when the overlay admits
-//!                one of its input sources (`waiting`). No pause, no waiters.
+//!   pending    txid → {kind: "submission", txid, submission, event?}
+//!                for each transaction a walk of the callback `heard` judged (a topic took or
+//!                declined it), the context later events align it by — `submission` the walk's last
+//!                transaction (hex), `event` its context record (the judgements of the walk,
+//!                submit.zig `event`); kept for the transaction's life. WP-O4: no undecided mark — a
+//!                topic that could not judge a transaction writes nothing for it.
 //!   views      tp → bytes(40): count (8 bytes, big-endian) ‖ digest (32 bytes)   the topic's VIEW
 //!                DIGEST (0.12.0, David 2026-10-09): `count` the topic's admitted-and-unspent
 //!                outputs, `digest` an order-independent running digest of them — each outpoint's
@@ -54,9 +53,10 @@
 //!   declined   tp ‖ txid → null   (the chain stage, 2026-11-30, plan B10 [P]) the topic judged the
 //!                transaction and took nothing — its identify answered, or failed with anything but
 //!                MissingParents; or its instructions failed the check; or they take nothing — or a
-//!                rejection unwound what it took (`unwind`). With `applied` and the `undecided` marker on
-//!                `pending`, the overlay's own record of what it judged: a BEEF's walk passes over a
-//!                transaction every served topic judged (`judgedByAll`), never asking the chain app.
+//!                rejection unwound what it took (`unwind`). With `applied`, the overlay's own record
+//!                of what it judged: a BEEF's walk passes over a transaction every served topic judged
+//!                (`judgedByAll`), never asking the chain app. Never written for a topic that could
+//!                not judge (WP-O4).
 //!   heard      txid → {status: "pending" | "seen" | "mined" | "rejected", height?, offset?, block?
 //!                (32 bytes, internal order), reason?, by? (32 bytes)}   (step 1, WP-O1) the last
 //!                change the node's callback told of the transaction: where the overlay reads "held",
@@ -65,13 +65,13 @@
 //!   consumed   tp ‖ outpoint ‖ spender txid → null   (WP-O1) one row per INPUT of every transaction
 //!                the topic applied, written with its `applied` row, removed with it (`unapply`):
 //!                `counted`'s "consumed by a transaction the topic has a judgement of", from the
-//!                overlay's own record (it was the kernel's `spends` edges)
-//!   waiting    parent txid ‖ child txid → null   (WP-O1) a row per distinct input source of every
-//!                transaction a judgement leaves undecided (rewritten each time it stays undecided);
-//!                when the overlay admits the parent its rows are taken and each child still undecided
-//!                is judged again (`release`: a launched `rejudge`). No subscription to a parent.
+//!                overlay's own record (it was the kernel's `spends` edges). Needed in every case: it is
+//!                how `counted` knows any admitted output is spent; and a spend can still be applied
+//!                before its coin's transaction is admitted (a root or a mint over a parent not heard
+//!                here, the parent submitted later).
+//!   (WP-O4: the map `waiting` is gone — no undecided state, no re-judge.)
 //!
-//! A step (the callback `heard`, a `rejudge`, a registration) reads only what the instance holds:
+//! A step (the callback `heard`, a registration) reads only what the instance holds:
 //! its own records and blocks (the transactions the node's events carried) and, through the 11-30
 //! header exception, the header map and headers at the root the event names (`headers`, for
 //! anchors). It opens no chain state (`ch` is null: `chainRead` refuses). Reads (the read rows,
@@ -107,7 +107,7 @@ pub const Network = c.chain.Network;
 /// reads it nowhere (a read asks the `chain` import for the node's current root, `openRead`).
 pub const chain_head = "chain/state";
 
-pub const map_names = [_][]const u8{ "admitted", "applied", "pending", "views", "ancillary", "mined", "placed", "anchors", "tips", "declined", "heard", "consumed", "waiting" };
+pub const map_names = [_][]const u8{ "admitted", "applied", "pending", "views", "ancillary", "mined", "placed", "anchors", "tips", "declined", "heard", "consumed" };
 
 /// A map row's value (the SDK's MST value).
 const MV = store_mod.MValue;
@@ -348,8 +348,6 @@ pub const State = struct {
     /// A step's header chain (WP-O1, the 11-30 header exception): the `headers` map at the root the
     /// node's event names, for the anchors (`settleAnchors`); null when no root was given.
     headers: ?c.chain.Chain = null,
-    /// That root: a `rejudge` this step launches carries it.
-    headers_root: ?[]const u8 = null,
     /// The step's time (ms): admittances and judgements are stamped with it.
     now: i64 = 0,
     /// The topics whose beat this step touched, and each one's beat before its first touch (`beatChanges`).
@@ -384,7 +382,6 @@ pub const State = struct {
         const hs = try self.arena.create(Map);
         hs.* = self.maps.map(null);
         self.headers = .{ .arena = self.arena, .store = self.store, .headers = hm, .heights = hs, .network = network };
-        self.headers_root = r;
     }
 
     /// The node's chain state, for a read. A step has none: a step reads only what its instance holds.
@@ -419,12 +416,10 @@ pub const State = struct {
 
     /// A pending record's fields (skein-overlay#1). A transaction a walk judged (WP-O1): `submission`
     /// (the walk's last transaction) and `event` (its context record) — what a later event aligns it
-    /// by. skein next (SPEC 7 [P]): `undecided` — a topic could not rule on it; it is judged again
-    /// when one of its input sources is admitted (`waiting`).
+    /// by.
     pub const Pending = struct {
         submission: ?[32]u8 = null,
         event: ?[]const u8 = null,
-        undecided: bool = false,
     };
 
     pub fn putPending(self: *State, txid: [32]u8, p: Pending) !void {
@@ -436,7 +431,6 @@ pub const State = struct {
             .{ .key = "submission", .value = .{ .text = try a.dupe(u8, &hdr.toHex(p.submission orelse txid)) } },
         });
         if (p.event) |e| try fields.append(a, .{ .key = "event", .value = .{ .cid = e } });
-        if (p.undecided) try fields.append(a, .{ .key = "undecided", .value = .{ .boolean = true } });
         try self.map("pending").putLink(&txid, try self.store.putValue(a, .{ .map = fields.items }));
     }
 
@@ -490,31 +484,6 @@ pub const State = struct {
         return self.map("heard").has(&txid);
     }
 
-    // ------------------------------------------------------------ waiting (WP-O1)
-
-    /// `txid` left undecided: a `waiting` row under each distinct source of its inputs.
-    pub fn waitOn(self: *State, tx: Transaction, txid: [32]u8) !void {
-        for (tx.inputs) |in| try self.map("waiting").add(try cat(self.arena, &.{ &in.previous_outpoint.txid.bytes, &txid }));
-    }
-
-    /// The children waiting on `parent`, in key order; their rows removed.
-    pub fn takeWaiting(self: *State, parent: [32]u8) ![]const [32]u8 {
-        const kvs = try self.map("waiting").prefixed(&parent);
-        const out = try self.arena.alloc([32]u8, kvs.len);
-        for (kvs, out) |kv, *o| {
-            if (kv.key.len != 64) return error.BadIndex;
-            o.* = kv.key[32..64].*;
-            _ = try self.map("waiting").remove(kv.key);
-        }
-        return out;
-    }
-
-    /// Whether `txid` is recorded here as undecided (skein next, SPEC 7 [P]: the marker on `pending`).
-    pub fn isUndecided(self: *State, txid: [32]u8) !bool {
-        const rec = (try self.pendingRecord(txid)) orelse return false;
-        return rec.getBool("undecided") orelse false;
-    }
-
     pub fn dropPending(self: *State, txid: [32]u8) !void {
         _ = try self.map("pending").remove(&txid);
     }
@@ -530,10 +499,9 @@ pub const State = struct {
     }
 
     /// Whether the overlay judged `txid` already for every one of `topics` (plan B10, David
-    /// 2026-11-30: "already judged" is the overlay's own record, never the chain app's): undecided
-    /// here, or each topic applied or declined it. No topics: false.
+    /// 2026-11-30: "already judged" is the overlay's own record, never the chain app's): each topic
+    /// applied or declined it. No topics: false.
     pub fn judgedByAll(self: *State, topics: []const []const u8, txid: [32]u8) !bool {
-        if (try self.isUndecided(txid)) return true;
         if (topics.len == 0) return false;
         for (topics) |t| if (!(try self.isApplied(t, txid)) and !(try self.isDeclined(t, txid))) return false;
         return true;
@@ -1195,7 +1163,7 @@ fn flagged(p: merkle.MerklePath, txid: [32]u8) bool {
 /// The chain stage (2026-11-30, plan B10): the chain app's holdings are not consulted — the chain
 /// app records the whole BEEF before the handler, so they no longer tell what the overlay judged.
 /// Every raw entry is kept, but one the overlay judged already for every topic in question (`by`,
-/// `judgedByAll`: undecided here, or each topic applied or declined it) and not the subject, which is
+/// `judgedByAll`: each topic applied or declined it) and not the subject, which is
 /// read as its txid-only entry without its block being put (today's cost). Only the BEEF's own
 /// txid-only entries are otherwise txid-only. The BUMPs as the BEEF carries them.
 pub fn decode(a: Allocator, s: Store, by: ?JudgedBy, bytes: []const u8) !Decoded {

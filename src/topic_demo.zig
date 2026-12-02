@@ -19,11 +19,11 @@ pub fn identify(a: std.mem.Allocator, call: topic.Call) anyerror!topic.Instructi
     return .{ .outputs_to_admit = admit.items, .coins_to_retain = if (admit.items.len > 0) call.previous_coins else &.{} };
 }
 
-/// tm_demo's strict rule (0.19.0; the engine's tests of an undecided judgement, natively — the
+/// tm_demo's strict rule (0.19.0; the engine's tests of a topic that cannot judge, natively — the
 /// shipped tm_demo stays the rule above): a token output is admitted when the transaction spends a
 /// token coin of the topic (a previous coin), or when every input's source is readable here and none
 /// of them is a token (a mint from plain coins). A transaction with a source it cannot read and no
-/// previous coin is undecided: it fails `MissingParents` naming every source it lacks. One spending
+/// previous coin cannot be judged: it fails `MissingParents` naming every source it lacks. One spending
 /// a token that is no coin of the topic (readable, not live) is refused. A transaction with no token
 /// output takes nothing, whatever it spends: it never wants.
 pub fn identifyStrict(a: std.mem.Allocator, call: topic.Call) anyerror!topic.Instructions {
