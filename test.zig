@@ -28,7 +28,6 @@ const config = @import("src/config.zig");
 const topics_mod = @import("src/topics.zig");
 const calls = @import("src/calls.zig");
 const routes = @import("src/routes.zig");
-const configured = @import("src/configured.zig");
 const registry = @import("src/registry.zig");
 
 const bsvz = c.bsvz;
@@ -1331,6 +1330,14 @@ fn appRecordOf(a: Allocator, s: Store, name: []const u8, engine: []const u8, tp:
     }));
 }
 
+/// The registered sets of `app` as its register steps write them (0.29.0: the only served sets): the
+/// topics `ts` under `<app>/topics`, and with `ls_demo` the lookup service ls_demo over tm_demo under
+/// `<app>/lookups`.
+fn registered(a: Allocator, s: Store, hm: *HeadMap, app: []const u8, ts: []const topics_mod.Entry, ls_demo: bool) !void {
+    try hm.m.put(a, try topics_mod.headName(a, app), try s.putValue(a, try topics_mod.recordOf(a, ts)));
+    if (ls_demo) try hm.m.put(a, try lookups_mod.headName(a, app), try s.putValue(a, try lookups_mod.recordOf(a, &.{.{ .service = "ls_demo", .program = "lookup-demo", .topics = &.{"tm_demo"} }})));
+}
+
 /// `in` stepped on a thread whose origin runs `program`.
 fn withThread(a: Allocator, s: Store, in: Value, program: []const u8) !Value {
     const t = try s.putValue(a, try mapOf(a, &.{
@@ -1340,7 +1347,7 @@ fn withThread(a: Allocator, s: Store, in: Value, program: []const u8) !Value {
     return .{ .map = try std.mem.concat(a, cbor.Entry, &.{ in.map, &.{.{ .key = "thread", .value = .{ .cid = t } }} }) };
 }
 
-test "the configuration (skein #72, #79): an installed engine's config.overlay from its app record at <app>/app, its heads under its app's name; the genesis defaults only without one" {
+test "the configuration (skein #72, #79; 0.29.0): an installed engine's roles from its app record at <app>/app, its heads under its app's name; what it serves only what root registered under <app>/topics and <app>/lookups — config.overlay and the genesis defaults serve nothing" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1379,7 +1386,14 @@ test "the configuration (skein #72, #79): an installed engine's config.overlay f
         .{ .key = "programs", .value = try mapOf(a, &.{.{ .key = "overlay", .value = .{ .cid = genesis_engine } }}) },
     });
 
-    // A step (its thread's program is the installed engine): the app's config, the roles as programs, `app`.
+    // 0.29.0: nothing registered, nothing served — whatever config.overlay or the genesis names.
+    const bare = try config.resolve(a, s, hm.heads(), try withThread(a, s, genesis_in, engine), null);
+    try std.testing.expectEqual(@as(usize, 0), (try calls.configObject(a, bare, "overlayTopics")).count());
+    try std.testing.expectEqual(@as(usize, 0), (try calls.configObject(a, bare, "overlayLookups")).count());
+    try registered(a, s, &hm, "overlay", &.{ .{ .topic = "tm_demo", .program = "topic-demo" }, .{ .topic = "tm_two", .program = "topic-demo" } }, true);
+    try registered(a, s, &hm, "amm", &.{.{ .topic = "tm_two", .program = "topic-demo" }}, true);
+
+    // A step (its thread's program is the installed engine): the registered sets, the roles as programs, `app`.
     const step = try config.resolve(a, s, hm.heads(), try withThread(a, s, genesis_in, engine), null);
     const topics = try calls.configObject(a, step, "overlayTopics");
     try std.testing.expectEqual(@as(usize, 2), topics.count());
@@ -1439,16 +1453,18 @@ test "the configuration (skein #72, #79): an installed engine's config.overlay f
     try std.testing.expectEqualSlices(u8, amm_engine, gated.getCid("engine").?);
     try std.testing.expectEqualStrings("overlay", config.rowApp(try mapOf(a, &.{.{ .key = "callback", .value = .{ .text = "overlay" } }})).?);
     try std.testing.expect(config.rowApp(try mapOf(a, &.{.{ .key = "callback", .value = .{ .text = "/x" } }})) == null);
-    // Without the callback's app (the rule before WP-O2): the genesis defaults — no served topic of the app.
+    // Without the callback's app (the rule before WP-O2): the genesis defaults serve nothing (0.29.0);
+    // the name is "overlay", so what is registered under overlay/topics.
     const no_app = try config.resolve(a, s, hm.heads(), genesis_in, try mapOf(a, &.{.{ .key = "row", .value = try mapOf(a, &.{.{ .key = "kind", .value = .{ .text = "request" } }}) }}));
-    try std.testing.expect((try calls.configObject(a, no_app, "overlayTopics")).contains("tm_genesis"));
+    try std.testing.expect(!(try calls.configObject(a, no_app, "overlayTopics")).contains("tm_genesis"));
 
-    // A genesis-wired engine (its record names no app), or a host's call: the genesis defaults; its name the program's.
+    // A genesis-wired engine (its record names no app), or a host's call: its name the program's; the
+    // genesis defaults serve nothing.
     const wired = try config.resolve(a, s, hm.heads(), try withThread(a, s, genesis_in, genesis_engine), null);
-    try std.testing.expect((try calls.configObject(a, wired, "overlayTopics")).contains("tm_genesis"));
+    try std.testing.expect(!(try calls.configObject(a, wired, "overlayTopics")).contains("tm_genesis"));
     try std.testing.expect(wired.get("engine") == null);
     try std.testing.expectEqualStrings("overlay", calls.appOf(wired));
-    try std.testing.expect((try calls.configObject(a, try config.resolve(a, s, hm.heads(), genesis_in, null), "overlayTopics")).contains("tm_genesis"));
+    try std.testing.expect(!(try calls.configObject(a, try config.resolve(a, s, hm.heads(), genesis_in, null), "overlayTopics")).contains("tm_genesis"));
 
     // A submission judged with the app's config: tm_demo is served.
     inst.in = called;
@@ -1461,14 +1477,14 @@ test "the configuration (skein #72, #79): an installed engine's config.overlay f
     // funding transaction then the subject each (oldest first, skein-overlay#1).
     try std.testing.expectEqual(@as(usize, 4), inst.count("identify"));
 
-    // A reinstall (a new app record under `overlay/app`, tm_demo gone): read at the next call.
-    try hm.m.put(a, "overlay/app", try appRecordOf(a, s, "overlay", engine, inst.topic_prog, inst.lookup_prog, two[1..], &.{}));
+    // A deregister (the set under overlay/topics written without tm_demo): read at the next call.
+    try registered(a, s, &hm, "overlay", &.{.{ .topic = "tm_two", .program = "topic-demo" }}, true);
     const after = try config.resolve(a, s, hm.heads(), genesis_in, arg);
     const now_topics = try calls.configObject(a, after, "overlayTopics");
     try std.testing.expect(!now_topics.contains("tm_demo") and now_topics.contains("tm_two"));
 }
 
-test "register and deregister (skein #120): the set under <app>/topics, the events with their handler, idempotent, an unknown role refused; a registered topic judged and seen by a lookup with no topic list" {
+test "register and deregister (skein #120; 0.29.0): the set under <app>/topics, the fact <app>/topic/registered/<topic> {active}, idempotent, an unknown role refused; a registered topic judged and seen by a registered lookup with no topic list" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1498,6 +1514,8 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     })));
     const genesis_in = try mapOf(a, &.{.{ .key = "defaults", .value = try mapOf(a, &.{.{ .key = "walletNetwork", .value = .{ .text = "regtest" } }}) }});
     const in = try withThread(a, s, genesis_in, engine);
+    // 0.29.0: the configuration's ls_demo serves nothing; registered, it does (no topic list).
+    try hm.m.put(a, "overlay/lookups", try s.putValue(a, try lookups_mod.recordOf(a, &.{.{ .service = "ls_demo", .program = "lookup-demo" }})));
 
     const before = try config.resolve(a, s, hm.heads(), in, null);
     try std.testing.expectEqual(@as(usize, 0), (try calls.configObject(a, before, "overlayTopics")).count());
@@ -1515,32 +1533,24 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
         }
     }.of;
 
-    // register: the set, the two subscribes with the engine's role and its function for each (0.12.0,
-    // David 2026-10-09): `<topic>` one mesh for submit and admit (fn submit reads the kind), `<topic>-proof`
-    // its own; no `<topic>-admit`; no door filter (dag-cbor bodies). (`<topic>-live` is the roles':
-    // liveness and beacon, the runtime's, never subscribed here.)
-    const reg = (try topics_mod.register(a, &.{}, try args(a, "tm_reg", "topic-demo"), programs, self)).done;
+    // register: the set, and ONE fact (0.29.0): `overlay/topic/registered/tm_reg` {active: true} — no
+    // intention (`subscribe`, `liveness`, `beacon`): joining the network is the host's.
+    const reg = (try topics_mod.register(a, &.{}, try args(a, "tm_reg", "topic-demo"), programs, "overlay")).done;
     try std.testing.expectEqual(@as(usize, 1), reg.list.?.len);
     try std.testing.expectEqualStrings("topic-demo", reg.list.?[0].program);
     try std.testing.expect(reg.answer.get("active").?.boolean);
     try std.testing.expectEqualStrings("tm_reg", reg.answer.getText("topic").?);
-    // 0.25.0: one subscribe, `<topic>` (no `<topic>-proof`); skein next: `{topic}` only, membership.
-    const want = [_][2][]const u8{.{ "tm_reg", "submit" }};
     try std.testing.expectEqual(@as(usize, 1), reg.events.len);
-    for (reg.events, want) |ev, w| {
-        try std.testing.expectEqual(@as(usize, 2), ev.map.len);
-        try std.testing.expect(ev.get("filter") == null);
-        try std.testing.expectEqualStrings("subscribe", ev.getText("event").?);
-        try std.testing.expectEqualStrings(w[0], ev.getText("topic").?);
-        try std.testing.expect(ev.get("program") == null and ev.get("fn") == null);
-    }
+    try std.testing.expectEqual(@as(usize, 2), reg.events[0].map.len);
+    try std.testing.expectEqualStrings("overlay/topic/registered/tm_reg", reg.events[0].getText("event").?);
+    try std.testing.expect(reg.events[0].get("active").?.boolean);
     // Idempotent: again, nothing written, nothing emitted.
-    const again = (try topics_mod.register(a, reg.list.?, try args(a, "tm_reg", "topic-demo"), programs, self)).done;
+    const again = (try topics_mod.register(a, reg.list.?, try args(a, "tm_reg", "topic-demo"), programs, "overlay")).done;
     try std.testing.expect(again.list == null and again.events.len == 0 and again.answer.get("active").?.boolean);
     // Refused: an unknown role, no program, another program for a registered topic.
-    try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_x", "nope"), programs, self) == .refused);
-    try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_x", null), programs, self) == .refused);
-    try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_reg", "lookup-demo"), programs, self) == .refused);
+    try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_x", "nope"), programs, "overlay") == .refused);
+    try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_x", null), programs, "overlay") == .refused);
+    try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_reg", "lookup-demo"), programs, "overlay") == .refused);
 
     // The engine writes the set under `overlay/topics`: served from the next step or call on.
     const rec = try topics_mod.recordOf(a, reg.list.?);
@@ -1571,22 +1581,20 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     try std.testing.expect(try st.isApplied("tm_reg", tok.txid));
     try std.testing.expectEqual(@as(usize, 1), (try inst.look(&.{.{ .key = "topic", .value = .{ .text = "tm_reg" } }})).len);
 
-    // deregister: the set without it, one unsubscribe {event, topic}; again, nothing.
-    const dereg = (try topics_mod.deregister(a, reg.list.?, try args(a, "tm_reg", null))).done;
+    // deregister: the set without it, the fact {active: false}; again, nothing.
+    const dereg = (try topics_mod.deregister(a, reg.list.?, try args(a, "tm_reg", null), "overlay")).done;
     try std.testing.expectEqual(@as(usize, 1), dereg.events.len);
     try std.testing.expectEqual(@as(usize, 0), dereg.list.?.len);
     try std.testing.expect(!dereg.answer.get("active").?.boolean);
-    for (dereg.events, want) |ev, w| {
-        try std.testing.expectEqual(@as(usize, 2), ev.map.len);
-        try std.testing.expectEqualStrings("unsubscribe", ev.getText("event").?);
-        try std.testing.expectEqualStrings(w[0], ev.getText("topic").?);
-    }
-    const none = (try topics_mod.deregister(a, dereg.list.?, try args(a, "tm_reg", null))).done;
+    try std.testing.expectEqualStrings("overlay/topic/registered/tm_reg", dereg.events[0].getText("event").?);
+    try std.testing.expect(!dereg.events[0].get("active").?.boolean);
+    const none = (try topics_mod.deregister(a, dereg.list.?, try args(a, "tm_reg", null), "overlay")).done;
     try std.testing.expect(none.list == null and none.events.len == 0 and !none.answer.get("active").?.boolean);
     try hm.m.put(a, "overlay/topics", try s.putValue(a, try topics_mod.recordOf(a, dereg.list.?)));
     try std.testing.expect(!(try calls.configObject(a, try config.resolve(a, s, hm.heads(), in, null), "overlayTopics")).contains("tm_reg"));
 
-    // A declared topic keeps its own program; a genesis-wired engine's role is its record's name.
+    // 0.29.0: a topic the genesis defaults name is not served; the registered one's program is the one;
+    // a genesis-wired engine's role is its record's name.
     try hm.m.put(a, "overlay/topics", try s.putValue(a, try topics_mod.recordOf(a, &.{.{ .topic = "tm_demo", .program = "lookup-demo" }})));
     const g = try s.putValue(a, try mapOf(a, &.{ .{ .key = "kind", .value = .{ .text = "program" } }, .{ .key = "name", .value = .{ .text = "overlay" } } }));
     const wired = try mapOf(a, &.{
@@ -1596,115 +1604,12 @@ test "register and deregister (skein #120): the set under <app>/topics, the even
     const w = try config.resolve(a, s, hm.heads(), try withThread(a, s, wired, g), null);
     try std.testing.expectEqualStrings("overlay", try config.selfRole(a, s, w, null));
     const wt = try calls.configObject(a, w, "overlayTopics");
-    try std.testing.expectEqualStrings("topic-demo", wt.get("tm_demo").?.string);
+    try std.testing.expectEqualStrings("lookup-demo", wt.get("tm_demo").?.string);
 }
 
 
 
-test "market and validator, always (0.12.0, David 2026-10-09): liveness and beacon on <topic>-live at every register, unliveness and unbeacon at deregister; config.overlay's ms, else the defaults; no switch" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    const inst = try Instance.init(a, &ms);
-    const s = ms.store();
-
-    const engine = try s.putValue(a, try mapOf(a, &.{
-        .{ .key = "kind", .value = .{ .text = "program" } },
-        .{ .key = "name", .value = .{ .text = "overlay" } },
-        .{ .key = "app", .value = .{ .text = "overlay" } },
-    }));
-    const genesis_in = try mapOf(a, &.{.{ .key = "defaults", .value = try mapOf(a, &.{
-        .{ .key = "walletNetwork", .value = .{ .text = "regtest" } },
-        // A genesis default the app's config replaces: an app naming no market has the default window.
-        .{ .key = "overlayMarket", .value = .{ .text = "{\"window\":5000}" } },
-    }) }});
-    const in = try withThread(a, s, genesis_in, engine);
-    const reg_args = try mapOf(a, &.{
-        .{ .key = "topic", .value = .{ .text = "tm_r" } },
-        .{ .key = "program", .value = .{ .text = "topic-demo" } },
-    });
-    const dereg_args = try mapOf(a, &.{.{ .key = "topic", .value = .{ .text = "tm_r" } }});
-    const body = try topics_mod.beatBody(a, .{}, null);
-
-    const Case = struct { market: ?u64, validator: ?u64 };
-    for ([_]Case{ .{ .market = 60_000, .validator = null }, .{ .market = null, .validator = 20_000 }, .{ .market = 60_000, .validator = 20_000 }, .{ .market = null, .validator = null } }) |case| {
-        var hm = HeadMap{};
-        var ov: std.ArrayList(cbor.Entry) = .empty;
-        if (case.market) |w| try ov.append(a, .{ .key = "market", .value = try mapOf(a, &.{.{ .key = "window", .value = .{ .uint = w } }}) });
-        if (case.validator) |e| try ov.append(a, .{ .key = "validator", .value = try mapOf(a, &.{.{ .key = "every", .value = .{ .uint = e } }}) });
-        try hm.m.put(a, "overlay/app", try s.putValue(a, try mapOf(a, &.{
-            .{ .key = "kind", .value = .{ .text = "app" } },
-            .{ .key = "name", .value = .{ .text = "overlay" } },
-            .{ .key = "programs", .value = try mapOf(a, &.{
-                .{ .key = "engine", .value = .{ .cid = engine } },
-                .{ .key = "topic-demo", .value = .{ .cid = inst.topic_prog } },
-            }) },
-            .{ .key = "config", .value = try mapOf(a, &.{.{ .key = "overlay", .value = .{ .map = ov.items } }}) },
-        })));
-        const step = try config.resolve(a, s, hm.heads(), in, null);
-        const roles = try config.rolesOf(a, step);
-        const window = case.market orelse topics_mod.default_window_ms;
-        const every = case.validator orelse topics_mod.default_every_ms;
-        try std.testing.expectEqual(window, roles.market);
-        try std.testing.expectEqual(every, roles.validator);
-        const programs = step.get("programs").?;
-        const self = try config.selfRole(a, s, step, null);
-
-        // register: the subscribe (0.25.0: one, no -proof), then liveness (the market), then beacon (the validator) on
-        // tm_r-live, its body the topic's beat body.
-        const reg = (try topics_mod.withRoles(a, try topics_mod.register(a, &.{}, reg_args, programs, self), true, roles, body)).done;
-        try std.testing.expectEqual(@as(usize, 3), reg.events.len);
-        for (reg.events[0..1]) |ev| try std.testing.expectEqualStrings("subscribe", ev.getText("event").?);
-        const live = reg.events[1];
-        try std.testing.expectEqual(@as(usize, 3), live.map.len);
-        try std.testing.expectEqualStrings("liveness", live.getText("event").?);
-        try std.testing.expectEqualStrings("tm_r-live", live.getText("topic").?);
-        try std.testing.expectEqual(window, live.getUint("window").?);
-        const beat = reg.events[2];
-        try std.testing.expectEqual(@as(usize, 4), beat.map.len);
-        try std.testing.expectEqualStrings("beacon", beat.getText("event").?);
-        try std.testing.expectEqualStrings("tm_r-live", beat.getText("topic").?);
-        try std.testing.expectEqual(every, beat.getUint("every").?);
-        try std.testing.expectEqualSlices(u8, body, beat.getBytes("body").?);
-        // Idempotent: registered already, nothing emitted, the roles' events neither.
-        const again = (try topics_mod.withRoles(a, try topics_mod.register(a, reg.list.?, reg_args, programs, self), true, roles, body)).done;
-        try std.testing.expect(again.list == null and again.events.len == 0);
-        // A refusal stays one.
-        try std.testing.expect(try topics_mod.withRoles(a, try topics_mod.register(a, &.{}, try mapOf(a, &.{}), programs, self), true, roles, body) == .refused);
-
-        // deregister reverses: the unsubscribe, then unliveness, then unbeacon.
-        const dereg = (try topics_mod.withRoles(a, try topics_mod.deregister(a, reg.list.?, dereg_args), false, roles, "")).done;
-        try std.testing.expectEqual(@as(usize, 3), dereg.events.len);
-        try std.testing.expectEqualStrings("unliveness", dereg.events[1].getText("event").?);
-        try std.testing.expectEqualStrings("tm_r-live", dereg.events[1].getText("topic").?);
-        try std.testing.expectEqual(@as(usize, 2), dereg.events[2].map.len);
-        try std.testing.expectEqualStrings("unbeacon", dereg.events[2].getText("event").?);
-        try std.testing.expectEqualStrings("tm_r-live", dereg.events[2].getText("topic").?);
-        try std.testing.expectEqual(@as(usize, 2), dereg.events[1].map.len);
-        const none = (try topics_mod.withRoles(a, try topics_mod.deregister(a, dereg.list.?, dereg_args), false, roles, "")).done;
-        try std.testing.expect(none.list == null and none.events.len == 0);
-    }
-
-    // A bad shape, or a window outside 1 000 ms .. a day: error.BadRoles (the engine refuses the registration).
-    for ([_][]const u8{ "{\"window\":10}", "{}", "{\"window\":\"40s\"}", "40000", "{\"off\":true}" }) |text| {
-        const bad = try mapOf(a, &.{.{ .key = "defaults", .value = try mapOf(a, &.{.{ .key = "overlayMarket", .value = .{ .text = text } }}) }});
-        try std.testing.expectError(error.BadRoles, config.rolesOf(a, bad));
-    }
-    // A genesis-wired engine reads its defaults as they are; what they name not, the default.
-    const wired = try config.rolesOf(a, genesis_in);
-    try std.testing.expectEqual(@as(u64, 5000), wired.market);
-    try std.testing.expectEqual(topics_mod.default_every_ms, wired.validator);
-
-    // No switch: `market` and `validator` are no function of the engine (0.9.2's switch is gone), and
-    // a set's record carries the topics alone.
-    try std.testing.expect(!registry.isRegistration("market") and !registry.isRegistration("validator"));
-    const rec = try topics_mod.recordOf(a, &.{.{ .topic = "tm_a", .program = "topic-demo" }});
-    try std.testing.expectEqual(@as(usize, 2), rec.map.len);
-}
-
-test "the view digest (0.12.0, David 2026-10-09): count and an order-independent sum of outpoint hashes; admit folds in, spend folds out; the beat body; re-declared on change" {
+test "the view digest (0.12.0, David 2026-10-09): count and an order-independent sum of outpoint hashes; admit folds in, spend folds out; the state fact (0.29.0), raised on change" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1749,29 +1654,32 @@ test "the view digest (0.12.0, David 2026-10-09): count and an order-independent
     try std.testing.expect((try state.View.parse(&x.bytes())).eql(x));
     try std.testing.expectError(error.BadIndex, state.View.parse("short"));
 
-    // The beat body: dag-cbor {view: {count, digest}} (no terms configured: no `terms`).
-    const body = try cbor.decode(a, try topics_mod.beatBody(a, .{ .view = x }, null));
-    try std.testing.expectEqual(@as(usize, 2), body.map.len); // view and tailDigest (0.14.0)
-    try std.testing.expectEqual(@as(u64, 4), body.get("view").?.getUint("count").?);
-    try std.testing.expectEqualSlices(u8, &x.digest, body.get("view").?.getBytes("digest").?);
+    // The state fact (0.29.0): `<app>/topic/state/<topic>` {view: {count, digest}, tailDigest} (no tip
+    // before a transaction it judged is mined; no `terms`, ever).
+    const sf = try topics_mod.stateFact(a, "overlay", "tm_a", .{ .view = x });
+    try std.testing.expectEqualStrings("overlay/topic/state/tm_a", sf.getText("event").?);
+    try std.testing.expectEqual(@as(usize, 3), sf.map.len); // event, view, tailDigest (0.14.0)
+    try std.testing.expectEqual(@as(u64, 4), sf.get("view").?.getUint("count").?);
+    try std.testing.expectEqualSlices(u8, &x.digest, sf.get("view").?.getBytes("digest").?);
+    try std.testing.expect(sf.get("terms") == null and sf.get("tipHeight") == null);
+    const tipped = try topics_mod.stateFact(a, "overlay", "tm_a", .{ .view = x, .tip = .{ .height = 7, .anchor = .{0xab} ** 32 } });
+    try std.testing.expectEqual(@as(u64, 7), tipped.getUint("tipHeight").?);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0xab} ** 32), tipped.getBytes("tipAnchor").?);
 
-    // Re-declared on change (an app's new beacon for the same topic replaces its previous one): one
-    // beacon per registered topic whose view changed, with the body over its view now; a topic not
-    // registered (a declared one), none.
+    // Raised on change: one fact per registered topic whose state changed, over its state now; a topic
+    // not registered, none.
     const list = [_]topics_mod.Entry{.{ .topic = "tm_a", .program = "topic-demo" }};
     const changes = [_]state.BeatChange{
         .{ .topic = "tm_a", .before = .{}, .now = .{ .view = x } },
-        .{ .topic = "tm_declared", .before = .{}, .now = .{ .view = x } },
+        .{ .topic = "tm_other", .before = .{}, .now = .{ .view = x } },
     };
-    const evs = try topics_mod.beatEvents(a, .{ .validator = 30_000 }, &list, &.{}, &changes, &.{});
+    const evs = try topics_mod.stateEvents(a, "overlay", &list, &changes);
     try std.testing.expectEqual(@as(usize, 1), evs.len);
-    try std.testing.expectEqualStrings("beacon", evs[0].getText("event").?);
-    try std.testing.expectEqualStrings("tm_a-live", evs[0].getText("topic").?);
-    try std.testing.expectEqual(@as(u64, 30_000), evs[0].getUint("every").?);
-    try std.testing.expectEqualSlices(u8, try topics_mod.beatBody(a, .{ .view = x }, null), evs[0].getBytes("body").?);
+    try std.testing.expectEqualStrings("overlay/topic/state/tm_a", evs[0].getText("event").?);
+    try std.testing.expectEqual(@as(u64, 4), evs[0].get("view").?.getUint("count").?);
 }
 
-test "lookup beats (0.12.0, David 2026-10-09): <service>-live for each registered lookup service; the body the program's own — fn beat at the declaration, a hook's answer to update it" {
+test "lookup state (0.12.0; 0.29.0 facts): the body the program's own — fn beat at the registration, a hook's answer to update it — raised as <app>/lookup/state/<service> for each registered service; the registration as <app>/lookup/registered/<service>" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1832,32 +1740,18 @@ test "lookup beats (0.12.0, David 2026-10-09): <service>-live for each registere
     try calls.beatsOf(a, try mapOf(a, &.{.{ .key = "kind", .value = .{ .text = "lookup-hooked" } }}), &none);
     try std.testing.expectEqual(@as(usize, 0), none.items.len);
 
-    // Re-declared: a beacon on <service>-live for each registered service given a body (the last per
-    // service), none for an unregistered one.
+    // Raised: `<app>/lookup/state/<service>` {body} for each registered service given a body (the last
+    // per service), none for an unregistered one.
     const later = [_]state.LookupBeat{ got.items[0], got.items[1], .{ .service = "ls_x", .body = "price 4" } };
-    const evs = try topics_mod.beatEvents(a, .{ .validator = 30_000 }, &.{}, &.{"ls_x"}, &.{}, &later);
+    const evs = try lookups_mod.stateEvents(a, "amm", &.{"ls_x"}, &later);
     try std.testing.expectEqual(@as(usize, 1), evs.len);
-    try std.testing.expectEqualStrings("ls_x-live", evs[0].getText("topic").?);
+    try std.testing.expectEqualStrings("amm/lookup/state/ls_x", evs[0].getText("event").?);
     try std.testing.expectEqualStrings("price 4", evs[0].getBytes("body").?);
-    // Declared and ended with the registration (0.12.1: liveness too, as a topic's — a skein keeps
-    // the other peers' lookup beats as it keeps topic beats): liveness then beacon on
-    // <service>-live at registerLookup, unliveness then unbeacon at deregisterLookup.
-    const roles: topics_mod.Roles = .{ .market = 40_000, .validator = 30_000 };
-    const on = try topics_mod.roleEvents(a, true, "ls_x", roles, "price 1");
-    try std.testing.expectEqual(@as(usize, 2), on.len);
-    try std.testing.expectEqualStrings("liveness", on[0].getText("event").?);
-    try std.testing.expectEqualStrings("ls_x-live", on[0].getText("topic").?);
-    try std.testing.expectEqual(@as(u64, 40_000), on[0].getUint("window").?);
-    try std.testing.expectEqualStrings("beacon", on[1].getText("event").?);
-    try std.testing.expectEqualStrings("ls_x-live", on[1].getText("topic").?);
-    try std.testing.expectEqual(@as(u64, 30_000), on[1].getUint("every").?);
-    try std.testing.expectEqualStrings("price 1", on[1].getBytes("body").?);
-    const off = try topics_mod.roleEvents(a, false, "ls_x", roles, "");
-    try std.testing.expectEqual(@as(usize, 2), off.len);
-    try std.testing.expectEqualStrings("unliveness", off[0].getText("event").?);
-    try std.testing.expectEqualStrings("ls_x-live", off[0].getText("topic").?);
-    try std.testing.expectEqualStrings("unbeacon", off[1].getText("event").?);
-    try std.testing.expectEqualStrings("ls_x-live", off[1].getText("topic").?);
+    // The registration's fact, as a topic's.
+    const on = try lookups_mod.registeredFact(a, "amm", "ls_x", true);
+    try std.testing.expectEqualStrings("amm/lookup/registered/ls_x", on.getText("event").?);
+    try std.testing.expect(on.get("active").?.boolean);
+    try std.testing.expect(!(try lookups_mod.registeredFact(a, "amm", "ls_x", false)).get("active").?.boolean);
 }
 
 test "a lookup raises its own events (0.27.0, David 2026-11-10: \"The Lookup is what handles its own storage and events\"): in its hook's own execution, in the order its hooks run, before the overlay's facts of that admission; nothing handed back; an answer still carrying `events` fails the step, the lookup named" {
@@ -1942,159 +1836,6 @@ test "a lookup raises its own events (0.27.0, David 2026-11-10: \"The Lookup is 
     // 0.28.0: admitted in its intake step, so that step fails.
     try std.testing.expectError(error.LookupHandsBackEvents, inst.submitted(try withFund(a, f, t4)));
     try std.testing.expectEqualStrings("lookup-demo", calls.refused_by);
-}
-
-test "the beat's terms (0.16.0): the head <app>/terms's record, opaque, copied into each topic's beat body as `terms`; no head, no field; a change re-declares every topic's beacon; config.overlay.terms is no more" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    const s = ms.store();
-    const engine = try s.putValue(a, try mapOf(a, &.{
-        .{ .key = "kind", .value = .{ .text = "program" } },
-        .{ .key = "app", .value = .{ .text = "overlay" } },
-    }));
-    const genesis_in = try mapOf(a, &.{.{ .key = "defaults", .value = try mapOf(a, &.{.{ .key = "walletNetwork", .value = .{ .text = "regtest" } }}) }});
-    const in = try withThread(a, s, genesis_in, engine);
-    const appWith = struct {
-        fn f(al: Allocator, st: Store, eng: []const u8, ov: Value) ![]const u8 {
-            return st.putValue(al, try mapOf(al, &.{
-                .{ .key = "kind", .value = .{ .text = "app" } },
-                .{ .key = "name", .value = .{ .text = "overlay" } },
-                .{ .key = "programs", .value = try mapOf(al, &.{.{ .key = "engine", .value = .{ .cid = eng } }}) },
-                .{ .key = "config", .value = try mapOf(al, &.{.{ .key = "overlay", .value = ov }}) },
-            }));
-        }
-    }.f;
-    const v: state.View = viewOf(&.{.{ .{0x11} ** 32, 0 }});
-    const reg = [_]topics_mod.Entry{ .{ .topic = "tm_a", .program = "p" }, .{ .topic = "tm_b", .program = "p" } };
-    const beats = [_]state.Beat{ .{ .view = v }, .{} };
-    var hm = HeadMap{};
-
-    // config.overlay.terms (0.17.0, skein-amm#4): the initial value while no head <app>/terms is written.
-    const initial = try mapOf(a, &.{.{ .key = "fee", .value = .{ .uint = 1 } }});
-    try hm.m.put(a, "overlay/app", try appWith(a, s, engine, try mapOf(a, &.{.{ .key = "terms", .value = initial }})));
-    {
-        const st0 = try config.resolve(a, s, hm.heads(), in, null);
-        try std.testing.expect((try config.rolesOf(a, st0)).terms == null); // rolesOf names none: termsOf does
-        try std.testing.expect(st0.get("defaults").?.get("overlayTerms") == null);
-        const t0 = (try config.termsOf(a, s, hm.heads(), "overlay")).?;
-        try std.testing.expectEqualSlices(u8, try cbor.encode(a, initial), try cbor.encode(a, t0));
-        // The head wins once written, its cleared null too.
-        try hm.m.put(a, "overlay/terms", try s.putValue(a, .null));
-        try std.testing.expect(try config.termsOf(a, s, hm.heads(), "overlay") == null);
-        _ = hm.m.remove("overlay/terms");
-    }
-    try hm.m.put(a, "overlay/app", try appWith(a, s, engine, try mapOf(a, &.{})));
-    const step = try config.resolve(a, s, hm.heads(), in, null);
-
-    // Without: no head <app>/terms, no field (a market only; the beat stays).
-    var plain = try config.rolesOf(a, step);
-    plain.terms = try config.termsOf(a, s, hm.heads(), "overlay");
-    try std.testing.expect(plain.terms == null);
-    const plain_body = try cbor.decode(a, try topics_mod.beatBody(a, .{ .view = v }, plain.terms));
-    try std.testing.expect(plain_body.get("terms") == null);
-    try std.testing.expectEqual(@as(u64, 1), plain_body.get("view").?.getUint("count").?);
-
-    // With: the head's record, as is (dag-cbor's map order is the encoder's: compare by encoding).
-    const terms = try mapOf(a, &.{
-        .{ .key = "lpFeeBps", .value = .{ .uint = 30 } },
-        .{ .key = "validatorFeeBps", .value = .{ .uint = 5 } },
-        .{ .key = "commissionBps", .value = .{ .uint = 0 } },
-    });
-    try std.testing.expectEqualStrings("overlay/terms", try config.termsHeadName(a, "overlay"));
-    try hm.m.put(a, "overlay/terms", try s.putValue(a, terms));
-    var roles = try config.rolesOf(a, step);
-    roles.terms = try config.termsOf(a, s, hm.heads(), "overlay");
-    try std.testing.expect(roles.terms != null);
-    const body = try cbor.decode(a, try topics_mod.beatBody(a, .{ .view = v }, roles.terms));
-    try std.testing.expectEqual(@as(usize, 3), body.map.len); // view, terms, tailDigest
-    try std.testing.expectEqualSlices(u8, try cbor.encode(a, terms), try cbor.encode(a, body.get("terms").?));
-    // A beacon re-declared on a view change carries them, and so does the register's.
-    const evs = try topics_mod.beatEvents(a, roles, reg[0..1], &.{}, &.{.{ .topic = "tm_a", .before = .{}, .now = .{ .view = v } }}, &.{});
-    try std.testing.expectEqualSlices(u8, try topics_mod.beatBody(a, .{ .view = v }, roles.terms), evs[0].getBytes("body").?);
-    const reg_body = try cbor.decode(a, (try topics_mod.roleEvents(a, true, "tm_a", roles, try topics_mod.beatBody(a, .{}, roles.terms)))[1].getBytes("body").?);
-    try std.testing.expect(reg_body.get("terms") != null);
-
-    // After a change (the rebeat): every registered topic's liveness (0.20.1: the market's window now)
-    // then its beacon, its body over its beat now, the new terms.
-    const changed = try mapOf(a, &.{
-        .{ .key = "lpFeeBps", .value = .{ .uint = 30 } },
-        .{ .key = "validatorFeeBps", .value = .{ .uint = 5 } },
-        .{ .key = "commissionBps", .value = .{ .uint = 25 } },
-    });
-    try hm.m.put(a, "overlay/terms", try s.putValue(a, changed));
-    roles.terms = try config.termsOf(a, s, hm.heads(), "overlay");
-    const re = try topics_mod.rebeatEvents(a, roles, &reg, &beats);
-    try std.testing.expectEqual(@as(usize, 4), re.len);
-    for (0..reg.len) |i| {
-        const l = re[2 * i];
-        try std.testing.expectEqualStrings("liveness", l.getText("event").?);
-        try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ reg[i].topic, "-live" }), l.getText("topic").?);
-        try std.testing.expectEqual(topics_mod.default_window_ms, l.getUint("window").?);
-    }
-    for (0..reg.len) |i| {
-        const e = re[2 * i + 1];
-        const r = reg[i];
-        const b = beats[i];
-        try std.testing.expectEqualStrings("beacon", e.getText("event").?);
-        try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ r.topic, "-live" }), e.getText("topic").?);
-        try std.testing.expectEqual(topics_mod.default_every_ms, e.getUint("every").?);
-        try std.testing.expectEqualSlices(u8, try topics_mod.beatBody(a, b, roles.terms), e.getBytes("body").?);
-        const t = (try cbor.decode(a, e.getBytes("body").?)).get("terms").?;
-        try std.testing.expectEqual(@as(u64, 25), t.getUint("commissionBps").?);
-    }
-    // Cleared (the app writes the record null): none again, and the rebeat's bodies carry no terms.
-    try hm.m.put(a, "overlay/terms", try s.putValue(a, .null));
-    roles.terms = try config.termsOf(a, s, hm.heads(), "overlay");
-    try std.testing.expect(roles.terms == null);
-    for (try topics_mod.rebeatEvents(a, roles, &reg, &beats)) |e| if (e.getBytes("body")) |bb| try std.testing.expect((try cbor.decode(a, bb)).get("terms") == null);
-}
-
-test "rebeat re-declares the liveness window (0.20.1, 2026-11-04): the pair a register declares, the market's window now, so a window declared under an older default is replaced" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const reg = [_]topics_mod.Entry{ .{ .topic = "tm_a", .program = "p" }, .{ .topic = "tm_b", .program = "p" } };
-    const beats = [_]state.Beat{ .{}, .{} };
-    // A configured window (config.overlay.market) and the defaults: each rebeat carries the window now.
-    for ([_]topics_mod.Roles{ .{}, .{ .market = 45_000, .validator = 15_000 } }) |roles| {
-        const re = try topics_mod.rebeatEvents(a, roles, &reg, &beats);
-        try std.testing.expectEqual(@as(usize, 2 * reg.len), re.len);
-        for (reg, 0..) |r, i| {
-            // Exactly what a register of the same topic declares (`roleEvents`, one helper `livePair`).
-            const on = try topics_mod.roleEvents(a, true, r.topic, roles, try topics_mod.beatBody(a, beats[i], roles.terms));
-            try std.testing.expectEqual(@as(usize, 2), on.len);
-            for (on, re[2 * i .. 2 * i + 2]) |want, got| try std.testing.expectEqualSlices(u8, try cbor.encode(a, want), try cbor.encode(a, got));
-            try std.testing.expectEqual(roles.market, re[2 * i].getUint("window").?);
-            try std.testing.expectEqual(roles.validator, re[2 * i + 1].getUint("every").?);
-        }
-    }
-    // 0.20.2: the lookup services' liveness alone (their beacon bodies are their programs'), the
-    // registered then the CONFIGURED ones (config.overlay.lookups, registered by nobody: the rack's
-    // discovery keeps ls_color from its manifest), each `<service>-live` with the market's window now.
-    const app: Value = try mapOf(a, &.{.{ .key = "config", .value = try mapOf(a, &.{.{ .key = "overlay", .value = try mapOf(a, &.{
-        .{ .key = "lookups", .value = try mapOf(a, &.{ .{ .key = "ls_color", .value = .{ .text = "color-lookup" } }, .{ .key = "ls_reg", .value = .{ .text = "x" } } }) },
-    }) }}) }});
-    const regd = [_][]const u8{"ls_reg"};
-    const conf = try configured.of(a, app, &.{}, &regd);
-    const confNames = try configured.lookupNames(a, conf);
-    try std.testing.expectEqual(@as(usize, 1), confNames.len); // ls_reg is the registration's
-    const roles = topics_mod.Roles{ .market = 300_000 };
-    const lev = try topics_mod.rebeatLookupEvents(a, roles, &regd, confNames);
-    try std.testing.expectEqual(@as(usize, 2), lev.len);
-    for (lev, [_][]const u8{ "ls_reg-live", "ls_color-live" }) |e, want| {
-        try std.testing.expectEqualStrings("liveness", e.getText("event").?);
-        try std.testing.expectEqualStrings(want, e.getText("topic").?);
-        try std.testing.expectEqual(@as(u64, 300_000), e.getUint("window").?);
-        try std.testing.expect(e.get("body") == null);
-    }
-    // A lookup service's liveness alone (its beacon body is its program's): `<service>-live`, the window now.
-    const l = try topics_mod.livenessEvent(a, "ls_x", 300_000);
-    try std.testing.expectEqualStrings("liveness", l.getText("event").?);
-    try std.testing.expectEqualStrings("ls_x-live", l.getText("topic").?);
-    try std.testing.expectEqual(@as(u64, 300_000), l.getUint("window").?);
 }
 
 /// fund (mined) → t1 (mints a token) → t2 (spends it into a new one), both unproven.
@@ -2363,13 +2104,13 @@ test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2, WP-O4): services [c
     const text = @embedFile("etc/app.json");
     for ([_][]const u8{ "overlay.overlay.submit\"", "overlay.overlay.syncIntake", "overlay.overlay.unjudged", "chain/1" }) |gone|
         try std.testing.expect(std.mem.indexOf(u8, text, gone) == null);
-    // The configuration as before: the demo topics and lookup; no config.overlay.gossip, no filters map.
+    // 0.29.0: no configuration serves anything — the manifest names no topic and no lookup service
+    // (no config.overlay at all); the demo programs are roles, registered by root. No filters map.
     try std.testing.expect(j.object.get("filters") == null);
-    const ov = j.object.get("config").?.object.get("overlay").?.object;
-    try std.testing.expect(ov.get("gossip") == null);
-    try std.testing.expectEqualStrings("topic-demo", ov.get("topics").?.object.get("tm_demo").?.string);
-    try std.testing.expectEqualStrings("topic-chain-demo", ov.get("topics").?.object.get("tm_chain_demo").?.string);
-    try std.testing.expectEqualStrings("lookup-demo", ov.get("lookups").?.object.get("ls_demo").?.object.get("program").?.string);
+    try std.testing.expect(j.object.get("config").?.object.get("overlay") == null);
+    const ps = j.object.get("programs").?.object;
+    for ([_][]const u8{ "overlay", "topic-demo", "topic-chain-demo", "lookup-demo" }) |role| try std.testing.expect(ps.get(role) != null);
+    try std.testing.expectEqualStrings("0.29.0", j.object.get("version").?.string);
 }
 
 
@@ -2463,7 +2204,7 @@ test "registerLookup / deregisterLookup (0.11.0, David 2026-10-08): the set unde
     try std.testing.expect(try lookups_mod.deregister(a, two, try mapOf(a, &.{})) == .refused);
 }
 
-test "a registered lookup is served as a configured one (0.11.0): /lookup routes it, the listing lists it, its hooks reach it; a declared one keeps its own; an unknown name is not supported" {
+test "a registered lookup is served (0.11.0; 0.29.0: only a registered one): /lookup routes it, the listing lists it, its hooks reach it; the configuration's names serve nothing; an unknown name is not supported" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2482,10 +2223,13 @@ test "a registered lookup is served as a configured one (0.11.0): /lookup routes
     const before = try config.resolve(a, s, hm.heads(), in, null);
     const declared = try calls.configObject(a, before, "overlayLookups");
 
-    // Not registered: not served (the route's 400 "Lookup service not supported"; no wildcard).
+    // Not registered: not served (the route's 400 "Lookup service not supported"; no wildcard) — the
+    // configuration's ls_demo neither (0.29.0).
     try std.testing.expect((try calls.configuredProgram(before, declared, "ls_mandala_x")) == null);
+    try std.testing.expect((try calls.configuredProgram(before, declared, "ls_demo")) == null);
+    try std.testing.expectEqual(@as(usize, 0), declared.count());
 
-    // Registered: in overlayLookups beside the declared, {program, topics?}; the declared one keeps its own.
+    // Registered: in overlayLookups, {program, topics?}; ls_demo with the program its registration names.
     const reg = (try lookups_mod.register(a, &.{}, try mapOf(a, &.{
         .{ .key = "service", .value = .{ .text = "ls_reg" } },
         .{ .key = "program", .value = .{ .text = "lookup-demo" } },
@@ -2500,7 +2244,7 @@ test "a registered lookup is served as a configured one (0.11.0): /lookup routes
     const served = try calls.configObject(a, now, "overlayLookups");
     try std.testing.expectEqual(@as(usize, 2), served.count());
     try std.testing.expectEqualSlices(u8, inst.lookup_prog, (try calls.configuredProgram(now, served, "ls_reg")).?);
-    try std.testing.expectEqualSlices(u8, inst.lookup_prog, (try calls.configuredProgram(now, served, "ls_demo")).?);
+    try std.testing.expectEqualSlices(u8, inst.topic_prog, (try calls.configuredProgram(now, served, "ls_demo")).?);
     try std.testing.expectEqualStrings("tm_demo", served.get("ls_reg").?.object.get("topics").?.array.items[0].string);
     try std.testing.expect((try calls.configuredProgram(now, served, "ls_other")) == null);
     // The lookup-call names the role it is called as: the program's index (lookup.zig `indexOf`).
@@ -2509,10 +2253,14 @@ test "a registered lookup is served as a configured one (0.11.0): /lookup routes
     // The listing's names (routes.zig `listing` walks this map): both.
     try std.testing.expectEqualStrings("ls_demo", served.keys()[0]);
     try std.testing.expectEqualStrings("ls_reg", served.keys()[1]);
-    // Its listeners: ls_reg hears tm_demo; tm_other no one but ls_demo (which hears every served topic).
+    // Its listeners: ls_reg hears tm_demo (with its role); ls_demo (no topic list) every served topic.
     const ls_ = try calls.listeners(a, now, "tm_demo");
-    try std.testing.expectEqual(@as(usize, 2), ls_.len);
-    try std.testing.expectEqualStrings("lookup-demo", ls_[1].role);
+    var found = false;
+    for (ls_) |l| if (std.mem.eql(u8, l.service, "ls_reg")) {
+        try std.testing.expectEqualStrings("lookup-demo", l.role);
+        found = true;
+    };
+    try std.testing.expect(found);
 }
 
 test "admitted-output hooks reach a lookup program once, not once per name (0.11.0): one index shared by its names, each call naming the name it was called as" {
@@ -2682,7 +2430,7 @@ test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height 
         const b = try st.beat("tm_demo");
         try std.testing.expect(b.tip == null and b.genesis == null);
         try std.testing.expect(b.tail.eql(viewOf(&.{.{ t1.txid, 0 }})));
-        const body = try cbor.decode(a, try topics_mod.beatBody(a, b, null));
+        const body = try topics_mod.stateFact(a, "overlay", "tm_demo", b);
         try std.testing.expect(body.get("tipHeight") == null and body.get("tipAnchor") == null);
         try std.testing.expectEqualSlices(u8, &b.tail.digest, body.getBytes("tailDigest").?);
         try std.testing.expect(inst.view_changes[0].now.eql(b));
@@ -2727,7 +2475,7 @@ test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height 
         try std.testing.expectEqualSlices(u8, &a4, &(try st.anchorAt("tm_demo", 4)).?.anchor);
         try std.testing.expectEqualSlices(u8, &t3.txid, &(try st.anchorAt("tm_demo", 4)).?.root);
         try std.testing.expect((try st.anchorAt("tm_demo", 1)) == null and (try st.anchorAt("tm_demo", 5)) == null);
-        const body = try cbor.decode(a, try topics_mod.beatBody(a, b, null));
+        const body = try topics_mod.stateFact(a, "overlay", "tm_demo", b);
         try std.testing.expectEqual(@as(u64, 4), body.getUint("tipHeight").?);
         try std.testing.expectEqualSlices(u8, &a4, body.getBytes("tipAnchor").?);
         try std.testing.expectEqualSlices(u8, &b.tail.digest, body.getBytes("tailDigest").?);
@@ -3123,7 +2871,7 @@ const FakeFx = struct {
         return out.items;
     }
     fn fx(self: *FakeFx) registry.Fx {
-        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load, .onFn = on };
+        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load };
     }
     /// The events emitted since `from`, by name.
     fn names(self: *FakeFx, a: Allocator, from: usize) ![]const []const u8 {
@@ -3219,7 +2967,7 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     try std.testing.expectEqual(@as(u64, 5000), step.getUint("at").?);
     try std.testing.expectEqualStrings("overlay", try config.selfRole(a, s, step, null));
 
-    // register {topic, program}: the set under `overlay/topics`, subscribe ×2 (the engine's role), liveness + beacon.
+    // register {topic, program}: the set under `overlay/topics`, the facts (0.29.0): registered, then its state.
     const reg = try byCall(a, &f, "register", try mapOf(a, &.{
         .{ .key = "topic", .value = .{ .text = "tm_call" } },
         .{ .key = "program", .value = .{ .text = "topic-demo" } },
@@ -3234,10 +2982,10 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     try std.testing.expectEqualStrings("tm_call", set[0].topic);
     try std.testing.expectEqualStrings("topic-demo", set[0].program);
     const evs = try f.names(a, 0);
-    try std.testing.expectEqual(@as(usize, 3), evs.len); // 0.25.0: one subscribe (no -proof)
-    for (evs, [_][]const u8{ "subscribe", "liveness", "beacon" }) |got, want| try std.testing.expectEqualStrings(want, got);
-    try std.testing.expect(f.events.items[0].get("program") == null); // skein next: {topic} only
-    try std.testing.expectEqualStrings("tm_call-live", f.events.items[2].getText("topic").?);
+    try std.testing.expectEqual(@as(usize, 2), evs.len);
+    for (evs, [_][]const u8{ "overlay/topic/registered/tm_call", "overlay/topic/state/tm_call" }) |got, want| try std.testing.expectEqualStrings(want, got);
+    try std.testing.expect(f.events.items[0].get("active").?.boolean);
+    try std.testing.expectEqual(@as(u64, 0), f.events.items[1].get("view").?.getUint("count").?);
     // The record kept on the step: op register, the set, changed, and the call's caller.
     try std.testing.expectEqual(@as(usize, 1), f.kept.items.len);
     const rec = try s.getValue(a, f.kept.items[0]);
@@ -3256,10 +3004,11 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
         .{ .key = "program", .value = .{ .text = "topic-demo" } },
     }), app.thread);
     try std.testing.expect(again.get("result").?.get("active").?.boolean);
-    try std.testing.expectEqual(@as(usize, 3), f.events.items.len);
+    try std.testing.expectEqual(@as(usize, 2), f.events.items.len);
     try std.testing.expect(!(try s.getValue(a, f.kept.items[1])).get("changed").?.boolean);
 
-    // registerLookup {service, program}: the set under `overlay/lookups`, liveness + beacon on `<service>-live`.
+    // registerLookup {service, program}: the set under `overlay/lookups`, the fact registered (the demo
+    // lookup supplies no beat body: no state fact).
     const lreg = try byCall(a, &f, "registerLookup", try mapOf(a, &.{
         .{ .key = "service", .value = .{ .text = "ls_call" } },
         .{ .key = "program", .value = .{ .text = "lookup-demo" } },
@@ -3270,27 +3019,29 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     const lset = try lookups_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/lookups").?));
     try std.testing.expectEqual(@as(usize, 1), lset.len);
     try std.testing.expectEqualStrings("ls_call", lset[0].service);
-    const levs = try f.names(a, 3);
-    try std.testing.expectEqual(@as(usize, 2), levs.len);
-    try std.testing.expectEqualStrings("liveness", levs[0]);
-    try std.testing.expectEqualStrings("beacon", levs[1]);
-    try std.testing.expectEqualStrings("ls_call-live", f.events.items[4].getText("topic").?);
+    const levs = try f.names(a, 2);
+    try std.testing.expectEqual(@as(usize, 1), levs.len);
+    try std.testing.expectEqualStrings("overlay/lookup/registered/ls_call", levs[0]);
     try std.testing.expectEqual(@as(usize, 1), inst.count("beat")); // the lookup program's fn beat, its body
 
-    // deregister {topic} and deregisterLookup {service}: the sets without them, the ends emitted.
+    // deregister {topic} and deregisterLookup {service}: the sets without them, the facts {active: false}.
     const dereg = try byCall(a, &f, "deregister", try mapOf(a, &.{.{ .key = "topic", .value = .{ .text = "tm_call" } }}), app.thread);
     try std.testing.expect(!dereg.get("result").?.get("active").?.boolean);
     try std.testing.expectEqual(@as(usize, 0), (try topics_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/topics").?))).len);
-    const devs = try f.names(a, 5);
-    try std.testing.expectEqual(@as(usize, 3), devs.len);
-    for (devs, [_][]const u8{ "unsubscribe", "unliveness", "unbeacon" }) |got, want| try std.testing.expectEqualStrings(want, got);
+    const devs = try f.names(a, 3);
+    try std.testing.expectEqual(@as(usize, 1), devs.len);
+    try std.testing.expectEqualStrings("overlay/topic/registered/tm_call", devs[0]);
+    try std.testing.expect(!f.events.items[3].get("active").?.boolean);
     const ldereg = try byCall(a, &f, "deregisterLookup", try mapOf(a, &.{.{ .key = "service", .value = .{ .text = "ls_call" } }}), app.thread);
     try std.testing.expect(!ldereg.get("result").?.get("active").?.boolean);
     try std.testing.expectEqual(@as(usize, 0), (try lookups_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/lookups").?))).len);
-    const ldevs = try f.names(a, 8);
-    try std.testing.expectEqual(@as(usize, 2), ldevs.len);
-    try std.testing.expectEqualStrings("unliveness", ldevs[0]);
-    try std.testing.expectEqualStrings("unbeacon", ldevs[1]);
+    const ldevs = try f.names(a, 4);
+    try std.testing.expectEqual(@as(usize, 1), ldevs.len);
+    try std.testing.expectEqualStrings("overlay/lookup/registered/ls_call", ldevs[0]);
+    try std.testing.expect(!f.events.items[4].get("active").?.boolean);
+    // 0.29.0: every event a registration raised is a fact under the app's name — no intention
+    // (`subscribe`, `unsubscribe`, `liveness`, `unliveness`, `beacon`, `unbeacon`).
+    for (f.events.items) |e| try std.testing.expect(std.mem.startsWith(u8, e.getText("event").?, "overlay/"));
 }
 
 test "a registration by call refused (0.18.0): bad args answered bad-args with the message form's words, nothing written or emitted; a kernel call (no step) and a thread of no overlay app refused; the box path's gate unchanged" {
@@ -3348,10 +3099,6 @@ test "a registration by call refused (0.18.0): bad args answered bad-args with t
     }), lt), "register", "register: by call, the calling thread's program is of no app with an overlay engine (role `overlay`)");
     try std.testing.expectEqual(@as(usize, 4), f.kept.items.len);
     try std.testing.expect(hm.m.get("overlay/topics") == null);
-}
-
-test {
-    _ = configured;
 }
 
 // ---------------------------------------------------------------- undecided is not rejected (0.19.0)
@@ -4100,43 +3847,6 @@ test "skein next (CF1): register takes no BEEF — {topic, program} under role r
     try std.testing.expect(ok.get("result").?.get("active").?.boolean);
     try std.testing.expect(hm.m.get("overlay/topics") != null);
     try std.testing.expectEqual(calls0, inst.recorded.items.len);
-}
-
-test "skein next (CF2): a register subscribes the engine's rebeat to the app's own fact <app>/terms (once per (name, fn)); an emitted <app>/terms fact steps the rebeat handler once; nothing in the overlay emits it" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var ms = c.store.MemStore.init(std.testing.allocator);
-    defer ms.deinit();
-    var inst = try Instance.init(a, &ms);
-    const s = ms.store();
-    var hm = HeadMap{};
-    const app = try callApp(a, s, &hm, &inst);
-    var f = FakeFx{ .inst = &inst, .hm = &hm };
-    for ([_][]const u8{ "tm_a", "tm_b", "tm_a" }) |t| {
-        const r = try byCall(a, &f, "register", try mapOf(a, &.{
-            .{ .key = "topic", .value = .{ .text = t } },
-            .{ .key = "program", .value = .{ .text = "topic-demo" } },
-        }), app.thread);
-        try std.testing.expect(r.get("error") == null);
-    }
-    // Three registers, one subscription (the kernel keeps one per (name, fn)).
-    try std.testing.expectEqual(@as(usize, 1), f.subs.items.len);
-    try std.testing.expectEqualStrings("overlay/terms", f.subs.items[0][0]);
-    try std.testing.expectEqualStrings("overlay.rebeat", f.subs.items[0][1]);
-    // An emitted `overlay/terms` fact steps exactly one function: the engine's `rebeat` (engine.zig
-    // dispatches args.fn == registry.rebeat_fn with an event to `rebeatStep`).
-    const steps = f.stepped("overlay/terms");
-    try std.testing.expectEqual(@as(usize, 1), steps.len);
-    try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "overlay.{s}", .{registry.rebeat_fn}), steps[0]);
-    // The overlay emits no `<app>/terms` fact itself.
-    for (f.events.items) |e| try std.testing.expect(!std.mem.eql(u8, e.getText("event") orelse "", "overlay/terms"));
-    // A deregister and the lookup registrations make none.
-    _ = try byCall(a, &f, "registerLookup", try mapOf(a, &.{
-        .{ .key = "service", .value = .{ .text = "ls_x" } },
-        .{ .key = "program", .value = .{ .text = "lookup-demo" } },
-    }), app.thread);
-    try std.testing.expectEqual(@as(usize, 1), f.subs.items.len);
 }
 
 // ---------------------------------------------------------------- tm_chain_demo (CF4)

@@ -1,5 +1,11 @@
 # Overlay services in the VM (0.28.0)
 
+> **skein-overlay 0.29.0 (skein next N2, 2026-12-03):** served = registered (the configuration names no
+> topic or lookup); the host follows the facts `<app>/topic/registered/<topic>`, `<app>/topic/state/<topic>`,
+> `<app>/lookup/registered/<service>`, `<app>/lookup/state/<service>`; no `subscribe` / `liveness` /
+> `beacon` intentions, no `config.overlay.market` / `.validator` / `.terms`, no `rebeat`. Where this file
+> describes those, it describes what is gone (the README's top note is current).
+
 > **skein next, step 1 (WP-O1, WP-O2, WP-O4, 2026-12-01: the overlay judges at the callback; its rows;
 > unknown is a check, not a state).** What follows
 > below describes earlier shapes where it differs from this note; this note is the current shape.

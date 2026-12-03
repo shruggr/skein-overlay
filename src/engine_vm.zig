@@ -111,12 +111,9 @@ fn loadImpl(_: *anyopaque, a: Allocator, in: Value) anyerror!registry.Loaded {
     const l = try loadStep(a, in, null);
     return .{ .st = l.st, .head = l.head };
 }
-fn onImpl(_: *anyopaque, name: []const u8, func: []const u8) anyerror!void {
-    return vm.on(name, func);
-}
 
 /// A registration's effects (registry.zig), over the `skein` imports: the step's (or, by call, the
 /// calling step's) head moves, events and kept records.
 pub fn effects() registry.Fx {
-    return .{ .ctx = &dummy, .store = vm.store(), .heads = heads(), .caller = caller(), .advanceFn = advanceImpl, .emitFn = emitImpl, .keepFn = keepImpl, .loadFn = loadImpl, .onFn = onImpl };
+    return .{ .ctx = &dummy, .store = vm.store(), .heads = heads(), .caller = caller(), .advanceFn = advanceImpl, .emitFn = emitImpl, .keepFn = keepImpl, .loadFn = loadImpl };
 }

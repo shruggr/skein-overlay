@@ -28,8 +28,16 @@
 //! no wildcard: under BRC-207 an empty answer means "not spendable", so an
 //! unregistered name must never answer an empty list).
 //!
-//! No events: a lookup service subscribes to nothing (its topics' messages
-//! are the topics' registration's). A refusal writes nothing.
+//! A lookup service subscribes to nothing (its topics' messages are the topics'
+//! registration's). A refusal writes nothing. skein-overlay 0.29.0 (skein next N2): a
+//! service is served ONLY when registered (a name in the configuration no longer serves it),
+//! and the host learns of it by facts, as of a topic (topics.zig):
+//!
+//!   <app>/lookup/registered/<service>   {active: true | false}   raised by registerLookup /
+//!                                                                  deregisterLookup when the set changes
+//!   <app>/lookup/state/<service>        {body: bytes}            the body its program supplies (fn "beat"
+//!                                                                  at the register; a hook's answer later),
+//!                                                                  raised only when there is one
 //!
 //! The logic, natively testable; engine.zig runs it in a step.
 const std = @import("std");
@@ -47,6 +55,39 @@ pub const record_kind = "overlay-lookups";
 /// One registered lookup service: its name, the role whose program answers it, the topics it
 /// hears (null: every topic served).
 pub const Entry = struct { service: []const u8, program: []const u8, topics: ?[]const []const u8 = null };
+
+/// The fact `<app>/lookup/registered/<service>` {active}.
+pub fn registeredFact(a: Allocator, app: []const u8, service: []const u8, active: bool) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "event", .value = .{ .text = try std.fmt.allocPrint(a, "{s}/lookup/registered/{s}", .{ app, service }) } },
+        .{ .key = "active", .value = .{ .boolean = active } },
+    }) };
+}
+
+/// The fact `<app>/lookup/state/<service>` {body}: the body the service's program supplies.
+pub fn stateFact(a: Allocator, app: []const u8, service: []const u8, body: []const u8) !Value {
+    return .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "event", .value = .{ .text = try std.fmt.allocPrint(a, "{s}/lookup/state/{s}", .{ app, service }) } },
+        .{ .key = "body", .value = .{ .bytes = body } },
+    }) };
+}
+
+/// The lookup state facts of a step (0.29.0): for each registered service (`services`) a hook gave a
+/// new body (`beats`, in order; the last per service), `<app>/lookup/state/<service>` {body}.
+pub fn stateEvents(a: Allocator, app: []const u8, services: []const []const u8, beats: []const @import("state.zig").LookupBeat) ![]const Value {
+    var out: std.ArrayList(Value) = .empty;
+    for (beats, 0..) |lb, i| {
+        const registered = for (services) |x| {
+            if (eql(u8, x, lb.service)) break true;
+        } else false;
+        const later = for (beats[i + 1 ..]) |y| {
+            if (eql(u8, y.service, lb.service)) break true;
+        } else false;
+        if (!registered or later) continue;
+        try out.append(a, try stateFact(a, app, lb.service, lb.body));
+    }
+    return out.items;
+}
 
 /// The head of the set for app `app`.
 pub fn headName(a: Allocator, app: []const u8) ![]u8 {

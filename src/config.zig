@@ -13,31 +13,17 @@
 //!   a call    the matched dispatch row's `program` (`match`, the front door's)
 //!
 //! and the head's root is the app record: {kind: "app", name, programs:
-//! {<role>: <program record>}, config: {overlay: {topics, lookups, status?,
-//! gossip?}}, …}. Its `config.overlay` replaces the genesis defaults, and its
-//! roles are the program names the config uses:
+//! {<role>: <program record>}, config, …}. Its roles are the program names
+//! the registrations use.
 //!
-//!   config.overlay.topics    {<topic>: <role>}                                   (was defaults.overlayTopics)
-//!   config.overlay.lookups   {<service>: <role> | {program: <role>, topics?}}    (was defaults.overlayLookups)
-//!   (skein next: no config.overlay.gossip — whether to gossip is the host's)
-//!   config.overlay.market    {window: <ms>}   optional: the market's liveness window (defaults.overlayMarket; `rolesOf`)
-//!   config.overlay.validator {every: <ms>}    optional: the validator's beat (defaults.overlayValidator)
+//! skein-overlay 0.29.0 (skein next N2, David 2026-12-03: "A set-up step at
+//! creation and a register request are the same thing"): the configuration
+//! serves no topic and no lookup service. `config.overlay.topics` and
+//! `config.overlay.lookups` (and the genesis's `defaults.overlayTopics` /
+//! `overlayLookups`) are not read; `config.overlay.market`, `.validator` and
+//! `.terms` are gone with the beacons (the host announces, on its own clock).
 //!
-//!   config.overlay.terms     {…}              optional (0.17.0): the beat's INITIAL terms (`termsOf`)
-//!
-//! (0.16.0, David 2026-10-23: "The configs should not be published in the image. This will be a
-//! dynamic, competitive marketplace.") The beat's terms are the root record of the head
-//! `<app>/terms`, which the app writes at runtime (`termsOf`). (0.17.0, shruggr/skein-amm#4) Until
-//! the app writes it, `config.overlay.terms` is their initial value: the admin's, given at a
-//! create's config (not the image's); the head, once written, wins (its `null` too).
-//!
-//! The two roles (shruggr/skein#120; 0.12.0, David 2026-10-09: "every skein
-//! is marketplace AND validator from install, always"): registering a topic
-//! is the one act that drives both — topics.zig `withRoles`. The values are
-//! the configuration's, else 300 000 ms and 120 000 ms (0.20.0); neither can be off (the
-//! owner's switch of 0.9.2 is gone).
-//!
-//! Beside the declared topics, the engine serves the topics registered at
+//! The engine serves the topics registered at
 //! runtime (shruggr/skein#120; topics.zig): the root record of the head
 //! `<app>/topics`, `{kind: "overlay-topics", topics: [{topic, program}]}`,
 //! written by the engine's own `register` / `deregister`. `resolve` adds each
@@ -87,66 +73,11 @@ pub const Heads = struct {
     }
 };
 
-/// The genesis default each `config.overlay` key replaces.
-const keys = [_][2][]const u8{ .{ "topics", "overlayTopics" }, .{ "lookups", "overlayLookups" } };
-/// The roles' keys (shruggr/skein#120, 2026-10-06 evening), each optional: set only when the
-/// app's config names it.
-const role_keys = [_][2][]const u8{ .{ "market", "overlayMarket" }, .{ "validator", "overlayValidator" } };
-
-const role_min_ms = topics.role_min_ms;
-const role_max_ms = topics.role_max_ms;
-
-/// The engine's roles from its configuration (`defaults.overlayMarket` / `overlayValidator`, JSON
-/// text: an app's `config.overlay.market: {window}` / `config.overlay.validator: {every}`): each its
-/// ms, absent the default (topics.zig `default_window_ms`, `default_every_ms`; 0.12.0: always a
-/// market and a validator). Another shape, or a value outside 1 000 ms .. a day: error.BadRoles.
-/// `terms` is not here: the caller adds them (`termsOf`: the head's, else the configuration's initial value).
-pub fn rolesOf(a: Allocator, in: Value) error{ BadRoles, OutOfMemory }!topics.Roles {
-    return .{
-        .market = (try roleMs(a, in, "overlayMarket", "window")) orelse topics.default_window_ms,
-        .validator = (try roleMs(a, in, "overlayValidator", "every")) orelse topics.default_every_ms,
-    };
-}
-
-/// The head the beat's terms are under (0.16.0): `<app>/terms`.
-pub fn termsHeadName(a: Allocator, app: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "{s}/terms", .{app});
-}
-
-/// The beat's terms (0.16.0): the root record of the head `<app>/terms`, a dag-cbor record the app
-/// writes (skein-amm: root's `terms` message to amm-validator), opaque to the engine, copied as is
-/// into each topic's beat body as `terms`. No head, or a root that is not a map (an app's cleared
-/// terms: the record `null`): none, and the beat carries no `terms`. Read at every beacon
-/// declaration, as the configuration is.
-///
-/// (0.17.0, shruggr/skein-amm#4) No head: the app record's `config.overlay.terms` (a map) is the
-/// INITIAL value — a token instance born with its admin's default terms beats them before any
-/// program of its app has stepped. The head, once written, wins, its cleared `null` included.
-pub fn termsOf(a: Allocator, s: Store, heads: Heads, app: []const u8) !?Value {
-    if (try heads.head(a, try termsHeadName(a, app))) |root| {
-        const v = try s.getValue(a, root);
-        return if (v == .map) v else null;
-    }
-    return configTerms(try appNamed(a, heads, s, app));
-}
-
-/// An app record's `config.overlay.terms` when it is a map, else null.
-pub fn configTerms(app: ?Value) ?Value {
-    const cf = (app orelse return null).get("config") orelse return null;
-    const ov = cf.get("overlay") orelse return null;
-    const t = ov.get("terms") orelse return null;
-    return if (t == .map) t else null;
-}
-
-fn roleMs(a: Allocator, in: Value, key: []const u8, field: []const u8) error{BadRoles}!?u64 {
-    const text = (if (in.get("defaults")) |d| d.getText(key) else null) orelse return null;
-    const j = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return error.BadRoles;
-    if (j == .null) return null;
-    if (j != .object) return error.BadRoles;
-    const v = j.object.get(field) orelse return error.BadRoles;
-    if (v != .integer or v.integer < role_min_ms or v.integer > role_max_ms) return error.BadRoles;
-    return @intCast(v.integer);
-}
+/// The served sets as the rest of the engine reads them (`defaults.<key>`, JSON text): built from the
+/// registrations only (0.29.0: never from a configuration).
+const served_keys = [_][]const u8{ "overlayTopics", "overlayLookups" };
+/// The keys 0.28 read from `config.overlay` / the genesis defaults that 0.29.0 drops.
+const gone_keys = [_][]const u8{ "overlayTopics", "overlayLookups", "overlayMarket", "overlayValidator" };
 
 /// The engine's own program record: a step's thread's `program`, a route call's `match.program`; null for a host's call.
 pub fn selfProgram(a: Allocator, s: Store, in: Value, arg: ?Value) !?[]const u8 {
@@ -180,7 +111,7 @@ pub fn resolve(a: Allocator, s: Store, heads: Heads, in: Value, arg: ?Value) !Va
     if (try matchedApp(a, heads, s, in, arg)) |m| return withApp(a, try withRegistered(a, s, heads, try fromApp(a, in, m.app, m.engine), m.name), m.name);
     const self = try selfProgram(a, s, in, arg);
     const name = try appName(a, s, self);
-    const base = if (try appRecord(a, s, heads, self)) |app| try fromApp(a, in, app, self) else in;
+    const base = if (try appRecord(a, s, heads, self)) |app| try fromApp(a, in, app, self) else try servedOnly(a, in);
     return withApp(a, try withRegistered(a, s, heads, base, name), name);
 }
 
@@ -306,19 +237,34 @@ pub fn withApp(a: Allocator, in: Value, name: []const u8) !Value {
     return .{ .map = es.items };
 }
 
-/// `in` with the app record's configuration: `defaults.overlay*` from `config.overlay` (an absent key
-/// is `{}`; the other defaults kept), `programs` = the app's roles, `engine` = `self`.
-pub fn fromApp(a: Allocator, in: Value, app: Value, self: ?[]const u8) !Value {
-    const ov: Value = if (app.get("config")) |cf| cf.get("overlay") orelse .null else .null;
-    if (ov != .map and ov != .null) return error.BadConfig;
+/// `in` with its served sets empty (`defaults.overlayTopics` / `overlayLookups` `{}`, the 0.28 role keys
+/// dropped; the other defaults kept): what `withRegistered` fills from the registrations (0.29.0).
+pub fn servedOnly(a: Allocator, in: Value) !Value {
     var defaults: std.ArrayList(cbor.Entry) = .empty;
     if (in.get("defaults")) |d| if (d == .map) for (d.map) |e| {
-        for (keys ++ role_keys) |k| {
-            if (eql(u8, e.key, k[1])) break;
+        for (gone_keys) |k| {
+            if (eql(u8, e.key, k)) break;
         } else try defaults.append(a, e);
     };
-    for (keys) |k| try defaults.append(a, .{ .key = k[1], .value = .{ .text = if (ov.get(k[0])) |v| try json(a, v) else "{}" } });
-    for (role_keys) |k| if (ov.get(k[0])) |v| try defaults.append(a, .{ .key = k[1], .value = .{ .text = try json(a, v) } });
+    for (served_keys) |k| try defaults.append(a, .{ .key = k, .value = .{ .text = "{}" } });
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    if (in == .map) for (in.map) |e| {
+        if (!eql(u8, e.key, "defaults")) try es.append(a, e);
+    };
+    try es.append(a, .{ .key = "defaults", .value = .{ .map = defaults.items } });
+    return .{ .map = es.items };
+}
+
+/// `in` with the app record's roles: the served sets empty (`servedOnly`: 0.29.0, `config.overlay`
+/// serves nothing), `programs` = the app's roles, `engine` = `self`.
+pub fn fromApp(a: Allocator, in: Value, app: Value, self: ?[]const u8) !Value {
+    var defaults: std.ArrayList(cbor.Entry) = .empty;
+    if (in.get("defaults")) |d| if (d == .map) for (d.map) |e| {
+        for (gone_keys) |k| {
+            if (eql(u8, e.key, k)) break;
+        } else try defaults.append(a, e);
+    };
+    for (served_keys) |k| try defaults.append(a, .{ .key = k, .value = .{ .text = "{}" } });
     const programs = app.get("programs") orelse return error.BadConfig;
     if (programs != .map) return error.BadConfig;
     var es: std.ArrayList(cbor.Entry) = .empty;

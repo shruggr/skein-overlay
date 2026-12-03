@@ -1,5 +1,30 @@
 # skein-overlay
 
+> **0.29.0 (skein next, the host's network side N2, David 2026-12-03): facts, not declarations.**
+> This note supersedes what follows where they differ ("Beats", "Register a topic", the configured
+> topics and lookups, `config.overlay.market` / `.validator` / `.terms`).
+>
+> - **Served = registered.** A topic or a lookup service is served ONLY when root's signed request
+>   (`/overlay/register`, `/overlay/registerLookup`) or an in-VM call from a program of the instance
+>   registered it. The configuration serves nothing: `config.overlay.topics` / `.lookups` (and the
+>   genesis's `defaults.overlayTopics` / `overlayLookups`) are not read ("A set-up step at creation and a
+>   register request are the same thing: every request is signed by someone"). The demo manifest
+>   names no topic: register `{topic: "tm_demo", program: "topic-demo"}`, `{topic: "tm_chain_demo",
+>   program: "topic-chain-demo"}`, `{service: "ls_demo", program: "lookup-demo", topics: ["tm_demo"]}`.
+> - **The facts the host follows** ("Skein next is all about standardizing communication to events"):
+>   `<app>/topic/registered/<topic>` `{active}` (register / deregister, when the set changes);
+>   `<app>/topic/state/<topic>` `{view: {count, digest}, tipHeight?, tipAnchor?, tailDigest}` (the
+>   register step, then every step that changes it); `<app>/lookup/registered/<service>` `{active}`;
+>   `<app>/lookup/state/<service>` `{body}` (only when its program supplies a body: fn `beat` at the
+>   register, a hook's answer later); and, as before, the admission verdict `<app>/topic/tx/<txid>`.
+> - **Gone:** the intentions `subscribe`, `unsubscribe`, `liveness`, `unliveness`, `beacon`,
+>   `unbeacon`; `config.overlay.market` (the window), `config.overlay.validator` (the beat),
+>   `config.overlay.terms` and the head `<app>/terms`'s place in the state; the `rebeat` subscription and
+>   step; the configured declarations (`configured.zig`, the head `<app>/configured`). Joining the
+>   network, announcing presence and admissions, the interval and the liveness window, fetching and
+>   syncing are the HOST's ("The instance itself should be simple and deterministic. The host makes
+>   that happen, whatever it is"). An app's own announcements (Open Exchange's terms) are its own facts.
+
 > **skein next, step 1 (WP-O1, WP-O2, WP-O4, 2026-12-01: the overlay judges at the callback; its rows;
 > unknown is a check, not a state).** What follows
 > below describes earlier shapes where it differs from this note; this note is the current shape.
@@ -67,7 +92,7 @@ The overlay services engine for a [skein](https://github.com/shruggr/skein),
 as an app: BRC-22 submit and BRC-24 lookup, served by the instance's own
 front door, with topic managers and lookup services as programs the engine
 calls. It is also a Zig package: an overlay of your own depends on it for
-the topic and lookup contracts. Version **0.20.0**.
+the topic and lookup contracts. Version **0.29.0** (see the note at the top).
 
 ## What it is
 
@@ -432,7 +457,7 @@ is answered `bad-args`.
 
 ### Beats
 
-Beats are libp2p service discovery (David, 2026-10-09: they replace
+(Gone in 0.29.0: see the note at the top. Kept for the history.) Beats are libp2p service discovery (David, 2026-10-09: they replace
 SHIP/SLAP on the libp2p network; they are not SHIP/SLAP, and no SHIP/SLAP ad
 is published p2p). Every topic manager and every lookup service the engine
 runs, registered or (0.17.0) configured, beats on its own topic, named after itself:
@@ -663,7 +688,7 @@ the anchors and answers the sync protocol's frames (0.15.0).
 
 | | |
 |---|---|
-| this app and package | 0.28.1 (tag `v0.28.1`) |
+| this app and package | 0.29.0 (local `next`; not tagged) |
 | skein-sdk | v0.22.1, by tag URL and hash in `build.zig.zon` (modules `chain` and, for the engine, `sk`; bsvz comes through it) |
 | requires | `chain/1` (shruggr/skein-chain 0.12.1: its `ingest` as an in-VM call; its facts `chain/tx/<txid>` {pending, mined, rejected; seen only after a reorg}; a proof after a rejection is `mined`) |
 | skein | 0.6.1 or later (the host submits fetched BEEFs as the submit message; 0.25.1) (the event index, 0.5.0; a thread resting on a name, 0.5.4); the engine and the chain app installed as apps (a genesis program's record names no app, and emits no fact); skein's equivs pin this repo by commit |

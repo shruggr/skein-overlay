@@ -15,10 +15,12 @@
 //!               on the step, with the call's `caller` (the kernel's: the calling step's thread). A
 //!               kernel call (no `step`: it writes nothing) is answered `bad-args`, nothing kept.
 //!
-//! Either way the same: the set under `<app>/topics` (`<app>/lookups`), the subscribe / liveness /
-//! beacon events (or their ends) emitted on the step, and (CF2) the rebeat subscription
-//! `on("<app>/terms", "<role>.rebeat")` made by the register step; the effects through `Fx`
-//! (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
+//! Either way the same: the set under `<app>/topics` (`<app>/lookups`) and, when it changes, the
+//! facts the host follows (0.29.0, skein next N2): `<app>/topic/registered/<topic>` {active} and, on a
+//! register, `<app>/topic/state/<topic>` (topics.zig); `<app>/lookup/registered/<service>` {active}
+//! and, on a registerLookup whose program supplies a beat body, `<app>/lookup/state/<service>`
+//! {body} (lookups.zig). No intention (`subscribe`, `liveness`, `beacon`, …) and no subscription; the
+//! effects through `Fx` (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
 const std = @import("std");
 const c = @import("chain");
 const config = @import("config.zig");
@@ -37,7 +39,7 @@ const eql = std.mem.eql;
 pub const Loaded = struct { st: state.State, head: ?[]const u8 };
 
 /// What a registration reads and writes: the store and heads, the calls of topic and lookup
-/// programs, the head moves, events, kept records, the overlay's state, a subscription.
+/// programs, the head moves, events, kept records, the overlay's state.
 pub const Fx = struct {
     ctx: *anyopaque,
     store: Store,
@@ -47,9 +49,6 @@ pub const Fx = struct {
     emitFn: *const fn (ctx: *anyopaque, a: Allocator, ev: Value) anyerror![]const u8,
     keepFn: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!void,
     loadFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value) anyerror!Loaded,
-    /// The calling app's `fn` subscribed to the facts named `name` (the kernel's `on(name, fn)`; it
-    /// keeps one per (name, fn)).
-    onFn: *const fn (ctx: *anyopaque, name: []const u8, func: []const u8) anyerror!void,
 
     pub fn advance(self: Fx, name: []const u8, cid: []const u8) !void {
         return self.advanceFn(self.ctx, name, cid);
@@ -62,9 +61,6 @@ pub const Fx = struct {
     }
     pub fn load(self: Fx, a: Allocator, in: Value) !Loaded {
         return self.loadFn(self.ctx, a, in);
-    }
-    pub fn on(self: Fx, name: []const u8, func: []const u8) !void {
-        return self.onFn(self.ctx, name, func);
     }
 };
 
@@ -108,18 +104,6 @@ pub fn steakOf(a: Allocator, topics_: []const []const u8, applied: []const state
     return .{ .map = steak.items };
 }
 
-/// The engine's roles (config.zig `rolesOf`; null: a bad configuration, error.BadRoles) with the
-/// beat's terms (0.16.0): the record of the head `<app>/terms` the app writes (config.zig `termsOf`),
-/// read now, at each beacon declaration.
-pub fn roles(a: Allocator, fx: Fx, step: Value) !?topics.Roles {
-    var r = config.rolesOf(a, step) catch |e| switch (e) {
-        error.BadRoles => return null,
-        else => |x| return x,
-    };
-    r.terms = try config.termsOf(a, fx.store, fx.heads, calls.appOf(step));
-    return r;
-}
-
 /// The registered lookup services' names (`<app>/lookups`).
 pub fn lookupNames(a: Allocator, fx: Fx, step: Value) ![]const []const u8 {
     const root = try fx.heads.head(a, try lookups.headName(a, calls.appOf(step)));
@@ -129,17 +113,10 @@ pub fn lookupNames(a: Allocator, fx: Fx, step: Value) ![]const []const u8 {
     return out;
 }
 
-fn rolesRefusal(a: Allocator, func: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}: the configuration's roles are config.overlay.market {{window: <ms>}} and config.overlay.validator {{every: <ms>}}, each from 1000 ms to a day", .{func});
-}
-
-/// A topic's beat body as the state holds its beat now (0.12.0, 0.14.0, topics.zig `beatBody`), with the
-/// terms (0.16.0: the head `<app>/terms`'s record, `roles`): the register's `topic` (none: the empty view).
-fn topicBeat(a: Allocator, fx: Fx, step: Value, fargs: Value, r: topics.Roles) ![]const u8 {
-    const t = fargs.getText("topic") orelse return topics.beatBody(a, .{}, r.terms);
-    if (t.len == 0) return topics.beatBody(a, .{}, r.terms);
+/// A topic's state as the state holds it now (topics.zig `stateFact`): the register's `topic`.
+fn topicState(a: Allocator, fx: Fx, step: Value, topic_: []const u8) !state.Beat {
     var loaded = try fx.load(a, step);
-    return topics.beatBody(a, try loaded.st.beat(t), r.terms);
+    return loaded.st.beat(topic_);
 }
 
 /// A registration's outcome: its result (`{topic | service, active}`)
@@ -161,16 +138,13 @@ pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, 
     const root = try fx.heads.head(a, head);
     const rec: ?Value = if (root) |r| try s.getValue(a, r) else null;
     const list = try topics.entriesOf(a, rec);
-    // The roles: always a market and a validator (0.12.0), at config.overlay.market / .validator's ms or the defaults.
-    const rl: ?topics.Roles = try roles(a, fx, step); // null: error.BadRoles
+    const app = calls.appOf(step);
     const change: topics.Change = if (gate) |why|
         .{ .refused = why }
-    else if (rl == null)
-        .{ .refused = try rolesRefusal(a, func) }
     else if (eql(u8, func, "register"))
-        try topics.withRoles(a, try topics.register(a, list, fargs, step.get("programs") orelse return error.BadConfig, try config.selfRole(a, s, step, null)), true, rl.?, try topicBeat(a, fx, step, fargs, rl.?))
+        try topics.register(a, list, fargs, step.get("programs") orelse return error.BadConfig, app)
     else
-        try topics.withRoles(a, try topics.deregister(a, list, fargs), false, rl.?, "");
+        try topics.deregister(a, list, fargs, app);
     var fields: std.ArrayList(cbor.Entry) = .empty;
     switch (change) {
         .refused => |why| {
@@ -184,9 +158,11 @@ pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, 
                 try fields.append(a, .{ .key = "topics", .value = .{ .cid = rc } });
             }
             for (d.events) |ev| _ = try fx.emit(a, ev);
-            // CF2 (plan C13): the register step subscribes the engine's rebeat to the app's own
-            // terms fact (whoever writes `<app>/terms` raises it; the kernel keeps one per (name, fn)).
-            if (eql(u8, func, "register")) try fx.on(try termsFactName(a, calls.appOf(step)), try std.fmt.allocPrint(a, "{s}.{s}", .{ try config.selfRole(a, s, step, null), rebeat_fn }));
+            // 0.29.0: a topic newly registered raises its state too (the host announces it).
+            if (d.list != null and eql(u8, func, "register")) {
+                const t = d.answer.getText("topic").?;
+                _ = try fx.emit(a, try topics.stateFact(a, app, t, try topicState(a, fx, step, t)));
+            }
             try fields.appendSlice(a, &.{
                 .{ .key = "topic", .value = d.answer.get("topic").? },
                 .{ .key = "active", .value = d.answer.get("active").? },
@@ -206,11 +182,8 @@ pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8,
     const head = try lookups.headName(a, calls.appOf(step));
     const root = try fx.heads.head(a, head);
     const list = try lookups.entriesOf(a, if (root) |r| try s.getValue(a, r) else null);
-    const rl: ?topics.Roles = try roles(a, fx, step); // null: error.BadRoles
     const change: lookups.Change = if (gate) |why|
         .{ .refused = why }
-    else if (rl == null)
-        .{ .refused = try rolesRefusal(a, func) }
     else if (eql(u8, func, "registerLookup"))
         try lookups.register(a, list, fargs, step.get("programs") orelse return error.BadConfig)
     else
@@ -226,11 +199,16 @@ pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8,
                 const rc = try s.putValue(a, try lookups.recordOf(a, l));
                 try fx.advance(head, rc);
                 try fields.append(a, .{ .key = "lookups", .value = .{ .cid = rc } });
-                // Liveness and the beacon on `<service>-live` (0.12.0, 0.12.1), as a topic's.
+                // 0.29.0: the facts the host follows, as a topic's: the registration, and the state
+                // its program supplies (fn "beat"; none: no state fact).
                 const service = d.answer.getText("service").?;
                 const reg = eql(u8, func, "registerLookup");
-                const beat = if (reg) try calls.lookupBeat(a, fx.caller, try config.withLookups(a, step, l), service, fargs.getText("program") orelse "") else "";
-                for (try topics.roleEvents(a, reg, service, rl.?, beat)) |ev| _ = try fx.emit(a, ev);
+                const app = calls.appOf(step);
+                _ = try fx.emit(a, try lookups.registeredFact(a, app, service, reg));
+                if (reg) {
+                    const body = try calls.lookupBeat(a, fx.caller, try config.withLookups(a, step, l), service, fargs.getText("program") orelse "");
+                    if (body.len > 0) _ = try fx.emit(a, try lookups.stateFact(a, app, service, body));
+                }
             }
             try fields.appendSlice(a, &.{
                 .{ .key = "service", .value = d.answer.get("service").? },
@@ -240,16 +218,6 @@ pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8,
             return .{ .result = d.answer, .fields = fields.items };
         },
     }
-}
-
-/// The engine's function the terms fact steps (engine.zig `rebeatStep`).
-pub const rebeat_fn = "rebeat";
-
-/// The app's terms fact (CF2): `<app>/terms` — raised by the app's program that writes the head
-/// `<app>/terms` (the AMM's validator); it steps the engine's `rebeat`.
-pub fn termsFactName(a: Allocator, app: []const u8) ![]const u8 {
-    // (the fact's fields are not read: `rebeat` reads the head `<app>/terms` again)
-    return std.fmt.allocPrint(a, "{s}/terms", .{app});
 }
 
 // ---------------------------------------------------------------- by call (0.18.0)
