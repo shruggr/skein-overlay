@@ -6,7 +6,8 @@
 //! Where the engine finds its app (skein docs/APPS.md §2): the program
 //! records `skein-host install` writes carry `app: <name>`; the app's root
 //! head is `<name>/app` (skein #77), and every head the engine writes is
-//! under that name (`<name>/state`, `<name>/gossip`, `<name>/ls_<service>`).
+//! under that name (skein next, overlay on facts: the overlay advances no head; its facts are
+//! `<name>/…`).
 //! The engine's own record is
 //!
 //!   a step    the thread's `program` (the step's `thread` is the origin record)
@@ -24,14 +25,14 @@
 //! `.terms` are gone with the beacons (the host announces, on its own clock).
 //!
 //! The engine serves the topics registered at
-//! runtime (shruggr/skein#120; topics.zig): the root record of the head
-//! `<app>/topics`, `{kind: "overlay-topics", topics: [{topic, program}]}`,
-//! written by the engine's own `register` / `deregister`. `resolve` adds each
-//! to `overlayTopics` (judged by its `program`; a declared topic keeps its
-//! own), read at every step and call: the rest of the engine sees one set.
-//! The lookup services registered at runtime (skein-overlay 0.11.0;
-//! lookups.zig) likewise: the root record of the head `<app>/lookups`,
-//! `{kind: "overlay-lookups", lookups: [{service, program, topics?}]}`, each
+//! runtime (shruggr/skein#120; topics.zig): the active `<app>/topic/registered/<topic>`
+//! facts {active, program} (plan 2.11: no head, no record), raised by the
+//! engine's own `register` / `deregister`. `resolve` adds each to
+//! `overlayTopics` (judged by its `program`; a declared topic keeps its own),
+//! read at every step and call through the store's `events`: the rest of the
+//! engine sees one set. The lookup services registered at runtime
+//! (skein-overlay 0.11.0; lookups.zig) likewise: the active
+//! `<app>/lookup/registered/<service>` facts {active, program, topics?}, each
 //! added to `overlayLookups` as `{program, topics?}` (a declared service keeps
 //! its own).
 //!
@@ -63,7 +64,7 @@ const Store = c.store.Store;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
-/// The heads as the engine reads them: the VM's `head` import, a map in the tests.
+/// The heads as the engine reads them (the kernel's `<app>/app` record): the VM's `head` import, a map in the tests.
 pub const Heads = struct {
     ctx: *anyopaque,
     headFn: *const fn (ctx: *anyopaque, a: Allocator, name: []const u8) anyerror!?[]const u8,
@@ -108,11 +109,11 @@ pub fn appName(a: Allocator, s: Store, program: ?[]const u8) ![]const u8 {
 pub fn resolve(a: Allocator, s: Store, heads: Heads, in: Value, arg: ?Value) !Value {
     // A read route's filter (shruggr/skein#143: /lookup, the listings, the documentation): the route
     // names no program, only its `app`; the engine is that app's role `overlay`.
-    if (try matchedApp(a, heads, s, in, arg)) |m| return withApp(a, try withRegistered(a, s, heads, try fromApp(a, in, m.app, m.engine), m.name), m.name);
+    if (try matchedApp(a, heads, s, in, arg)) |m| return withApp(a, try withRegistered(a, s, try fromApp(a, in, m.app, m.engine), m.name), m.name);
     const self = try selfProgram(a, s, in, arg);
     const name = try appName(a, s, self);
     const base = if (try appRecord(a, s, heads, self)) |app| try fromApp(a, in, app, self) else try servedOnly(a, in);
-    return withApp(a, try withRegistered(a, s, heads, base, name), name);
+    return withApp(a, try withRegistered(a, s, base, name), name);
 }
 
 /// The engine's role in an app's `programs` (skein src/host/manifest.ts: an overlay app's engine is the role `overlay`).
@@ -154,15 +155,13 @@ fn appNamed(a: Allocator, heads: Heads, s: Store, name: []const u8) !?Value {
     return if (eql(u8, app.getText("kind") orelse "", "app")) app else null;
 }
 
-/// `in` with the registered topics (the head `<app>/topics`, topics.zig) added to
-/// `defaults.overlayTopics`, each judged by its program unless the config names it already, and
-/// the registered lookup services (the head `<app>/lookups`, lookups.zig) to
-/// `defaults.overlayLookups` likewise.
-pub fn withRegistered(a: Allocator, s: Store, heads: Heads, in: Value, app: []const u8) !Value {
-    var out = in;
-    if (try heads.head(a, try topics.headName(a, app))) |root| out = try withTopics(a, out, try topics.entriesOf(a, try s.getValue(a, root)));
-    if (try heads.head(a, try lookups.headName(a, app))) |root| out = try withLookups(a, out, try lookups.entriesOf(a, try s.getValue(a, root)));
-    return out;
+/// `in` with the registered topics (the active `<app>/topic/registered/` facts, topics.zig) added
+/// to `defaults.overlayTopics`, each judged by its program unless the config names it already, and
+/// the registered lookup services (the active `<app>/lookup/registered/` facts, lookups.zig) to
+/// `defaults.overlayLookups` likewise. Read through the store's `events` (in a step, with the step's
+/// own facts).
+pub fn withRegistered(a: Allocator, s: Store, in: Value, app: []const u8) !Value {
+    return withLookups(a, try withTopics(a, in, try topics.registered(a, s, app)), try lookups.registered(a, s, app));
 }
 
 /// `in` with the registered lookup services `list` added to `defaults.overlayLookups`, each as

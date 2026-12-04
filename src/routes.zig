@@ -17,7 +17,7 @@
 //!   listTopicManagers, listLookupServiceProviders        read rows `/<app>/listTopicManagers`, …
 //!   topicDocumentation (?manager=…), lookupDocumentation (?lookupService=…)   read rows
 //!   holds (?txid=…)   read row (skein-overlay#4) → {txid, tx, via, outpoint?, beef?} or {}
-//!   anchors (?topic=…&heights=…), admitted (?topic=…&fromHeight=…&toHeight=…&limit=…)   read rows
+//!   totals (?topic=…&heights=…), admitted (?topic=…&fromHeight=…&toHeight=…&limit=…)   read rows
 //!   sync              read row `/<app>/syncFrame` (0.15.0): the request body one dag-cbor frame of the
 //!                     sync protocol, the answer one frame (`syncAnswer`)
 //!   register / deregister / registerLookup / deregisterLookup   in-VM, from a program of the
@@ -173,16 +173,16 @@ pub const configMap = calls.configObject;
 /// The program record a served name runs: `programs` (the app's roles, or the genesis's) by the configured name.
 pub const programFor = calls.configuredProgram;
 
-/// The overlay's state over the node's CURRENT chain state (WP-O2: the `chain` import's root,
-/// engine_vm `load`), through the call's store (its write cache).
+/// The overlay's state with the node's chain reader (the `chain` import, engine_vm `load`), for the
+/// reads plan 3.1 names: a BEEF's merkle paths, `/admitted`'s BUMPs, outside spends.
 fn load(a: Allocator, in: Value) !State {
-    var l = try ev_.load(a, in);
-    l.st.now = @intCast(in.getUint("now") orelse 0);
-    return l.st;
+    var st = try ev_.load(a, in);
+    st.now = @intCast(in.getUint("now") orelse 0);
+    return st;
 }
 
-/// The overlay's own state alone, for a read that reads no chain state (WP-O2: the chain service is
-/// not asked).
+/// The overlay's own facts alone, for a read that reads nothing of the node (WP-O2: the chain
+/// service is not asked).
 fn loadOwn(a: Allocator, in: Value) !State {
     var st = try ev_.loadOwn(a, in);
     st.now = @intCast(in.getUint("now") orelse 0);
@@ -221,8 +221,8 @@ pub fn call(a: Allocator, call_in: Value) !void {
         try documentation(a, in, "overlayLookups", (try param(a, arg, "lookupService")) orelse "", "Lookup service")
     else if (eql(u8, func, "holds"))
         try holds(a, in, arg)
-    else if (eql(u8, func, "anchors"))
-        try anchors(a, in, arg)
+    else if (eql(u8, func, "totals"))
+        try totals(a, in, arg)
     else if (eql(u8, func, "admitted"))
         try admitted(a, in, arg)
     else if (eql(u8, func, "sync"))
@@ -275,7 +275,7 @@ const Steak = struct {
     }
 };
 
-/// What the overlay's own records say of a subject (WP-O2, the answer reads; WP-O4): not heard here
+/// What the overlay's own facts say of a subject (WP-O2, the answer reads; WP-O4): not heard here
 /// yet; applied by a served topic; heard `rejected` by the node (its reason); every served topic
 /// judged it and took nothing (declined); or some served topic has recorded nothing for it (it could
 /// not judge it) and none took it.
@@ -467,12 +467,16 @@ fn heightParam(a: Allocator, req: Value, name: []const u8) !union(enum) { ok: ?u
     return .{ .ok = std.fmt.parseInt(u32, v, 10) catch return .{ .refused = try failure(a, 400, try std.fmt.allocPrint(a, "Invalid request: {s} must be a height", .{name})) } };
 }
 
-/// A topic's anchors (0.14.0, shruggr/skein#150; state.zig `anchorAt`): `?topic=` served here,
-/// `?heights=` a comma list of heights (none: the locator's, `State.locator`). → `{topic,
-/// genesisHeight, tipHeight, anchors: [{height, anchor (hex, internal byte order)}]}` for the heights
-/// named where it keeps an anchor (0.22.0: a height with a mined transaction it judged), in the order
-/// named; before a transaction it judged is mined, `{topic, anchors: []}`.
-fn anchors(a: Allocator, in: Value, req: Value) !Value {
+/// A topic's totals (skein next, overlay on facts, plan 4.5; state.zig `totals`): `?topic=` served
+/// here, `?heights=` a comma list of heights (none: the locator's — tip, tip-1, tip-2, tip-4 …
+/// genesis, each taken down to the nearest height with a non-empty block value, highest first). →
+/// JSON `{topic, genesisHeight?, tipHeight?, totals: [{height, count, total}]}`: `genesisHeight` /
+/// `tipHeight` the lowest and highest height with a non-empty block value (both absent before a
+/// transaction the topic applied is mined); for each height asked, in the order asked, `count` the
+/// number of the topic's transactions mined at heights ≤ it and `total` the XOR of their txids
+/// (internal byte order), hex of 32 bytes (all zero for count 0). No locator heights without a tip:
+/// `totals: []`. The overlay's own facts only: no node read.
+fn totals(a: Allocator, in: Value, req: Value) !Value {
     const t = switch (try servedTopic(a, in, req)) {
         .ok => |x| x,
         .refused => |r| return r,
@@ -488,29 +492,26 @@ fn anchors(a: Allocator, in: Value, req: Value) !Value {
         }
         heights = xs.items;
     }
-    var st = try loadOwn(a, in); // WP-O2: the anchors are the overlay's own; no chain state read
-    return respond(a, 200, "application/json", try toJson(a, try anchorsAnswer(a, &st, t, heights)));
+    var st = try loadOwn(a, in); // WP-O2: the totals are the overlay's own; nothing of the node read
+    return respond(a, 200, "application/json", try toJson(a, try totalsAnswer(a, &st, t, heights)));
 }
 
-/// The `/anchors` answer over the state (null `heights`: the locator's).
-pub fn anchorsAnswer(a: Allocator, st: *State, t: []const u8, heights: ?[]const u32) !Value {
+/// The `/totals` answer over the state (null `heights`: the locator's).
+pub fn totalsAnswer(a: Allocator, st: *State, t: []const u8, heights: ?[]const u32) !Value {
     var es: std.ArrayList(cbor.Entry) = .empty;
     try es.append(a, .{ .key = "topic", .value = .{ .text = t } });
-    var out: std.ArrayList(Value) = .empty;
-    if ((try st.tipsOf(t)).span) |sp| {
-        try es.appendSlice(a, &.{
-            .{ .key = "genesisHeight", .value = .{ .uint = sp.genesis } },
-            .{ .key = "tipHeight", .value = .{ .uint = sp.tip } },
-        });
-        for (heights orelse try st.locator(t, sp)) |h| {
-            const x = (try st.anchorAt(t, h)) orelse continue;
-            try out.append(a, .{ .map = try a.dupe(cbor.Entry, &.{
-                .{ .key = "height", .value = .{ .uint = h } },
-                .{ .key = "anchor", .value = .{ .text = try vm.hexAlloc(a, &x.anchor) } },
-            }) });
-        }
-    }
-    try es.append(a, .{ .key = "anchors", .value = .{ .array = out.items } });
+    const got = try st.totals(t, heights);
+    if (got.span) |sp| try es.appendSlice(a, &.{
+        .{ .key = "genesisHeight", .value = .{ .uint = sp.genesis } },
+        .{ .key = "tipHeight", .value = .{ .uint = sp.tip } },
+    });
+    const out = try a.alloc(Value, got.totals.len);
+    for (got.totals, out) |x, *o| o.* = .{ .map = try a.dupe(cbor.Entry, &.{
+        .{ .key = "height", .value = .{ .uint = x.height } },
+        .{ .key = "count", .value = .{ .uint = x.count } },
+        .{ .key = "total", .value = .{ .text = try vm.hexAlloc(a, &x.total) } },
+    }) };
+    try es.append(a, .{ .key = "totals", .value = .{ .array = out } });
     return .{ .map = es.items };
 }
 
@@ -588,8 +589,8 @@ fn syncError(a: Allocator, message: []const u8) !Value {
 /// One sync frame's answer over the state, the wire as the host's pulling half reads it (skein
 /// src/host/sync.ts; the answering half moved here from its `OverlaySync.answer`):
 ///
-///   {kind: "locator", topic, locator: [{height, anchor: bytes(32)}]}
-///       → {kind: "locator", topic, genesisHeight?, agreedHeight?, tipHeight?}
+///   {kind: "locator", topic, locator: [{height, count, total: bytes(32)}]}
+///       → {kind: "locator", topic, genesisHeight?, agreedHeight?, tipHeight?}           (plan 4.5)
 ///   {kind: "admitted", topic, fromHeight, toHeight, limit}
 ///       → {kind: "admitted", topic, blocks: [{height, blockHash, txids, bump}], nextHeight}   (hex, as /admitted)
 ///   {kind: "tx", topic, txid}
@@ -618,7 +619,7 @@ fn syncOf(a: Allocator, st: *State, served_topics: []const []const u8, req: Valu
 }
 
 /// A frame's number as a height: absent or not a number, null; a number that is not a height (negative,
-/// fractional, past u32), `error.NotAHeight` (the `/anchors` and `/admitted` reads' 400).
+/// fractional, past u32), `error.NotAHeight` (the `/totals` and `/admitted` reads' 400).
 fn heightOf(v: ?Value) !?u32 {
     const x = v orelse return null;
     return switch (x) {
@@ -629,35 +630,34 @@ fn heightOf(v: ?Value) !?u32 {
     };
 }
 
-/// The locator: the highest height in the peer's locator whose anchor equals ours; our genesis and tip.
-/// Only entries with a height and an anchor (bytes) count; none: our anchor at 0 is asked, which gives
-/// the span and no agreement.
+/// The locator (plan 4.5): the highest height in the peer's locator whose total there — its count
+/// and its XOR — equals ours; our genesis and tip. Only entries with a height, a count and a total
+/// (32 bytes) count. A read of the overlay's own facts: nothing of the node.
 fn syncLocator(a: Allocator, st: *State, t: []const u8, req: Value) !Value {
     var heights: std.ArrayList(u32) = .empty;
-    var theirs: std.ArrayList([]const u8) = .empty;
+    var theirs: std.ArrayList(state.Total) = .empty;
     for (req.getArray("locator") orelse &.{}) |x| {
         const h = (heightOf(x.get("height")) catch return syncError(a, "Invalid request: heights must be a comma list of heights")) orelse continue;
-        const anchor = x.getBytes("anchor") orelse continue;
+        const n = x.getUint("count") orelse continue;
+        const total = x.getBytes("total") orelse continue;
+        if (total.len != 32) continue;
         try heights.append(a, h);
-        try theirs.append(a, anchor);
+        try theirs.append(a, .{ .height = h, .count = n, .total = total[0..32].* });
     }
-    const ours = try anchorsAnswer(a, st, t, if (heights.items.len > 0) heights.items else &.{0});
+    const ours = try st.totals(t, heights.items);
     var agreed: ?u32 = null;
-    for (heights.items, theirs.items) |h, anchor| {
-        for (ours.getArray("anchors").?) |o| {
-            if (o.getUint("height").? != h) continue;
-            if (!eql(u8, o.getText("anchor").?, try vm.hexAlloc(a, anchor))) continue;
-            if (agreed == null or h > agreed.?) agreed = h;
-        }
+    for (theirs.items, ours.totals) |x, o| {
+        if (x.count != o.count or !eql(u8, &x.total, &o.total)) continue;
+        if (agreed == null or x.height > agreed.?) agreed = x.height;
     }
     var es: std.ArrayList(cbor.Entry) = .empty;
     try es.appendSlice(a, &.{
         .{ .key = "kind", .value = .{ .text = "locator" } },
         .{ .key = "topic", .value = .{ .text = t } },
     });
-    if (ours.get("genesisHeight")) |g| try es.appendSlice(a, &.{
-        .{ .key = "genesisHeight", .value = g },
-        .{ .key = "tipHeight", .value = ours.get("tipHeight").? },
+    if (ours.span) |sp| try es.appendSlice(a, &.{
+        .{ .key = "genesisHeight", .value = .{ .uint = sp.genesis } },
+        .{ .key = "tipHeight", .value = .{ .uint = sp.tip } },
     });
     if (agreed) |h| try es.append(a, .{ .key = "agreedHeight", .value = .{ .uint = h } });
     return .{ .map = es.items };

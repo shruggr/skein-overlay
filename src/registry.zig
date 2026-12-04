@@ -15,12 +15,13 @@
 //!               on the step, with the call's `caller` (the kernel's: the calling step's thread). A
 //!               kernel call (no `step`: it writes nothing) is answered `bad-args`, nothing kept.
 //!
-//! Either way the same: the set under `<app>/topics` (`<app>/lookups`) and, when it changes, the
-//! facts the host follows (0.29.0, skein next N2): `<app>/topic/registered/<topic>` {active} and, on a
-//! register, `<app>/topic/state/<topic>` (topics.zig); `<app>/lookup/registered/<service>` {active}
-//! and, on a registerLookup whose program supplies a beat body, `<app>/lookup/state/<service>`
-//! {body} (lookups.zig). No intention (`subscribe`, `liveness`, `beacon`, …) and no subscription; the
-//! effects through `Fx` (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
+//! Either way the same: the set is its FACTS (skein next, overlay on facts, plan 2.11: no head, no
+//! record), raised when it changes and followed by the host: `<app>/topic/registered/<topic>`
+//! {active, program} and, on a register, `<app>/topic/state/<topic>` (topics.zig);
+//! `<app>/lookup/registered/<service>` {active, program, topics?} and, on a registerLookup whose
+//! program supplies a beat body, `<app>/lookup/state/<service>` {body} (lookups.zig). No intention
+//! (`subscribe`, `liveness`, `beacon`, …) and no subscription; the effects through `Fx`
+//! (engine_vm.zig `effects`: the `skein` imports; test.zig: in memory).
 const std = @import("std");
 const c = @import("chain");
 const config = @import("config.zig");
@@ -35,31 +36,25 @@ const Store = c.store.Store;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
-/// The overlay's state as a step loads it (engine_vm.zig `loadStep`: no chain state, WP-O1): `head` the CID it loaded.
-pub const Loaded = struct { st: state.State, head: ?[]const u8 };
-
-/// What a registration reads and writes: the store and heads, the calls of topic and lookup
-/// programs, the head moves, events, kept records, the overlay's state.
+/// What a registration reads and writes: the store (its blocks and facts) and heads (the kernel's
+/// `<app>/app`), the calls of topic and lookup programs, facts, kept records, the overlay's state
+/// (a step's: engine_vm.zig `load`, no node).
 pub const Fx = struct {
     ctx: *anyopaque,
     store: Store,
     heads: config.Heads,
     caller: calls.Caller,
-    advanceFn: *const fn (ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void,
     emitFn: *const fn (ctx: *anyopaque, a: Allocator, ev: Value) anyerror![]const u8,
     keepFn: *const fn (ctx: *anyopaque, cid: []const u8) anyerror!void,
-    loadFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value) anyerror!Loaded,
+    loadFn: *const fn (ctx: *anyopaque, a: Allocator, in: Value) anyerror!state.State,
 
-    pub fn advance(self: Fx, name: []const u8, cid: []const u8) !void {
-        return self.advanceFn(self.ctx, name, cid);
-    }
     pub fn emit(self: Fx, a: Allocator, ev: Value) ![]const u8 {
         return self.emitFn(self.ctx, a, ev);
     }
     pub fn keep(self: Fx, cid: []const u8) !void {
         return self.keepFn(self.ctx, cid);
     }
-    pub fn load(self: Fx, a: Allocator, in: Value) !Loaded {
+    pub fn load(self: Fx, a: Allocator, in: Value) !state.State {
         return self.loadFn(self.ctx, a, in);
     }
 };
@@ -104,10 +99,9 @@ pub fn steakOf(a: Allocator, topics_: []const []const u8, applied: []const state
     return .{ .map = steak.items };
 }
 
-/// The registered lookup services' names (`<app>/lookups`).
+/// The registered lookup services' names (their facts, lookups.zig `registered`).
 pub fn lookupNames(a: Allocator, fx: Fx, step: Value) ![]const []const u8 {
-    const root = try fx.heads.head(a, try lookups.headName(a, calls.appOf(step)));
-    const ll = try lookups.entriesOf(a, if (root) |r| try fx.store.getValue(a, r) else null);
+    const ll = try lookups.registered(a, fx.store, calls.appOf(step));
     const out = try a.alloc([]const u8, ll.len);
     for (ll, out) |l, *o| o.* = l.service;
     return out;
@@ -115,8 +109,8 @@ pub fn lookupNames(a: Allocator, fx: Fx, step: Value) ![]const []const u8 {
 
 /// A topic's state as the state holds it now (topics.zig `stateFact`): the register's `topic`.
 fn topicState(a: Allocator, fx: Fx, step: Value, topic_: []const u8) !state.Beat {
-    var loaded = try fx.load(a, step);
-    return loaded.st.beat(topic_);
+    var st = try fx.load(a, step);
+    return st.beat(topic_);
 }
 
 /// A registration's outcome: its result (`{topic | service, active}`)
@@ -130,15 +124,10 @@ pub const Done = struct {
 // ---------------------------------------------------------------- the registrations
 
 /// `register {topic, program}` / `deregister {topic}` (`func`), `fargs` its arguments; `gate`
-/// a refusal decided before (the message form's box). The set written under `<app>/topics` and the
-/// events emitted when it changes.
+/// a refusal decided before (the message form's box). The set's facts emitted when it changes.
 pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, gate: ?[]const u8) !Done {
-    const s = fx.store;
-    const head = try topics.headName(a, calls.appOf(step));
-    const root = try fx.heads.head(a, head);
-    const rec: ?Value = if (root) |r| try s.getValue(a, r) else null;
-    const list = try topics.entriesOf(a, rec);
     const app = calls.appOf(step);
+    const list = try topics.registered(a, fx.store, app);
     const change: topics.Change = if (gate) |why|
         .{ .refused = why }
     else if (eql(u8, func, "register"))
@@ -152,11 +141,6 @@ pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, 
             return .{ .refused = why, .fields = fields.items };
         },
         .done => |d| {
-            if (d.list) |l| {
-                const rc = try s.putValue(a, try topics.recordOf(a, l));
-                try fx.advance(head, rc);
-                try fields.append(a, .{ .key = "topics", .value = .{ .cid = rc } });
-            }
             for (d.events) |ev| _ = try fx.emit(a, ev);
             // 0.29.0: a topic newly registered raises its state too (the host announces it).
             if (d.list != null and eql(u8, func, "register")) {
@@ -174,14 +158,10 @@ pub fn topic(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, 
 }
 
 /// `registerLookup {service, program, topics?}` / `deregisterLookup {service}` (0.11.0, lookups.zig),
-/// `gate` as `topic`'s. The set written under `<app>/lookups` when it changes, and (0.12.0) the
-/// service's beacon on `<service>-live` declared (its body the program's fn "beat", calls.zig
-/// `lookupBeat`) or ended.
+/// `gate` as `topic`'s. The set's fact emitted when it changes, and the service's state (its body the
+/// program's fn "beat", calls.zig `lookupBeat`) when it has one.
 pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8, gate: ?[]const u8) !Done {
-    const s = fx.store;
-    const head = try lookups.headName(a, calls.appOf(step));
-    const root = try fx.heads.head(a, head);
-    const list = try lookups.entriesOf(a, if (root) |r| try s.getValue(a, r) else null);
+    const list = try lookups.registered(a, fx.store, calls.appOf(step));
     const change: lookups.Change = if (gate) |why|
         .{ .refused = why }
     else if (eql(u8, func, "registerLookup"))
@@ -196,15 +176,12 @@ pub fn lookup(a: Allocator, fx: Fx, step: Value, fargs: Value, func: []const u8,
         },
         .done => |d| {
             if (d.list) |l| {
-                const rc = try s.putValue(a, try lookups.recordOf(a, l));
-                try fx.advance(head, rc);
-                try fields.append(a, .{ .key = "lookups", .value = .{ .cid = rc } });
-                // 0.29.0: the facts the host follows, as a topic's: the registration, and the state
-                // its program supplies (fn "beat"; none: no state fact).
+                // 0.29.0: the facts the host follows, as a topic's: the registration (the set itself,
+                // plan 2.11), and the state its program supplies (fn "beat"; none: no state fact).
                 const service = d.answer.getText("service").?;
                 const reg = eql(u8, func, "registerLookup");
                 const app = calls.appOf(step);
-                _ = try fx.emit(a, try lookups.registeredFact(a, app, service, reg));
+                _ = try fx.emit(a, try lookups.registeredFact(a, app, d.entry.?, reg));
                 if (reg) {
                     const body = try calls.lookupBeat(a, fx.caller, try config.withLookups(a, step, l), service, fargs.getText("program") orelse "");
                     if (body.len > 0) _ = try fx.emit(a, try lookups.stateFact(a, app, service, body));
@@ -230,7 +207,7 @@ pub fn isRegistration(func: []const u8) bool {
 
 /// A call's input as a registration reads it: the engine of the calling step's app — its thread's
 /// program's app record (`<app>/app`), its role `overlay` — configured as a step of that engine is
-/// (config.zig `fromApp`, the registered sets), with the step's `at`. Null: no `step` (a kernel
+/// (config.zig `fromApp`, the registered sets from its facts), with the step's `at`. Null: no `step` (a kernel
 /// call), or the thread's program is of no app with an overlay engine.
 pub fn callStep(a: Allocator, s: Store, heads: config.Heads, call_in: Value) !?Value {
     const sv = call_in.get("step") orelse return null;
@@ -244,7 +221,7 @@ pub fn callStep(a: Allocator, s: Store, heads: config.Heads, call_in: Value) !?V
         if (!eql(u8, e.key, "at")) try es.append(a, e);
     };
     try es.append(a, .{ .key = "at", .value = .{ .uint = sv.getUint("at") orelse 0 } });
-    return try config.withApp(a, try config.withRegistered(a, s, heads, try config.fromApp(a, .{ .map = es.items }, app, engine), name), name);
+    return try config.withApp(a, try config.withRegistered(a, s, try config.fromApp(a, .{ .map = es.items }, app, engine), name), name);
 }
 
 fn errorAnswer(a: Allocator, func: []const u8, why: []const u8) !Value {

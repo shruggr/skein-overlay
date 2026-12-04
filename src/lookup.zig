@@ -356,22 +356,21 @@ pub fn answerRecord(a: Allocator, spec: Spec, svc: *Service, ch: *Chain, args: V
 pub const Handled = struct { answer: Value, state: ?[]const u8 = null };
 
 /// One call of the service (fn "lookup" or a hook) over its storage (`state`:
-/// its head's record) and, for a lookup, the chain state (`chain`: the chain state record's CID — in
-/// `main` the `chain` import's root, the node's current state, WP-O2; its network is its own, else
-/// `network`). What
-/// `main` runs; the tests call it directly.
-pub fn handle(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, state: ?[]const u8, chain: ?[]const u8, func: []const u8, arg: Value) !Handled {
-    return handleWith(a, spec, s, network, state, chain, func, arg, null);
+/// its head's record) and, for a lookup, the node (`node`: the node's store — in `main` the `chain`
+/// import's facts, vm.zig `nodeStore`, WP-O2 — read by skein-sdk `chain.state.State` on `network`).
+/// What `main` runs; the tests call it directly.
+pub fn handle(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, state: ?[]const u8, node: ?Store, func: []const u8, arg: Value) !Handled {
+    return handleWith(a, spec, s, network, state, node, func, arg, null);
 }
 
 /// `handle` with the kernel the service raises and reads events with (0.27.0; null: none).
-pub fn handleWith(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, state: ?[]const u8, chain: ?[]const u8, func: []const u8, arg: Value, kernel: ?Kernel) !Handled {
+pub fn handleWith(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, state: ?[]const u8, node: ?Store, func: []const u8, arg: Value, kernel: ?Kernel) !Handled {
     const service = arg.getText("service") orelse return error.BadArgs;
     var svc = try Service.loadIndex(a, s, service, try indexOf(a, spec, arg), spec.maps, state);
     svc.kernel = kernel;
     svc.app = appOf(arg);
     if (std.mem.eql(u8, func, "lookup")) {
-        var ch = try c.open(a, s, chain, network);
+        var ch = Chain.init(a, node orelse return error.NoChainRead, network, "chain");
         return .{ .answer = try answerRecord(a, spec, &svc, &ch, arg) };
     }
     if (std.mem.eql(u8, func, "beat")) {
@@ -421,12 +420,12 @@ pub fn main(comptime spec: Spec) u8 {
             if (std.mem.eql(u8, func, "metadata") or std.mem.eql(u8, func, "documentation"))
                 return vm.answer(a, try describe(a, @import("root"), func, arg));
             const head = try headName(a, appOf(arg), try indexOf(a, spec, arg));
-            // WP-O2: a lookup reads the node's CURRENT chain state (the `chain` import's root; the
-            // instance holds none of its own); nothing else here reads chain state.
-            const chain_state = if (std.mem.eql(u8, func, "lookup")) try vm.chainRoot(a) else null;
+            // WP-O2: a lookup reads the node (its facts through the `chain` import; the instance
+            // holds none of its own); nothing else here reads the node (a hook runs in a step).
+            const node: ?c.store.Store = if (std.mem.eql(u8, func, "lookup")) vm.nodeStore() else null;
             const net_name = if (in.get("defaults")) |d| d.getText("walletNetwork") orelse "main" else "main";
             const network = c.chain.Network.parse(net_name) orelse return error.BadConfig;
-            const h = try handleWith(a, spec, vm.store(), network, try vm.head(a, head), chain_state, func, arg, vm_kernel);
+            const h = try handleWith(a, spec, vm.store(), network, try vm.head(a, head), node, func, arg, vm_kernel);
             if (h.state) |sc| try vm.advance(head, sc);
             try vm.answer(a, h.answer);
         }

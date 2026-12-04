@@ -1,87 +1,52 @@
-//! The overlay's state (#36, re-split by skein #79): what its topics
-//! admitted, under the app's own name. The chain state (headers, transactions,
-//! proofs, spends, settlement) is the install's chain node's (skein-chain, its
-//! `chain/state`, the SDK's `chain.state.State`): a step never reads it — what
-//! the node told the overlay is the overlay's own record (`heard`, WP-O1) — and
-//! a read (unlogged) may read it by CID: an admitted output's spender is its
-//! `spent`, a lookup's BEEF is built from its records. Two overlay apps on one
-//! instance each keep their own record under their own name.
+//! The overlay's state (#36, re-split by skein #79; skein next, overlay on facts, 2026-12-04): what
+//! its topics judged and admitted, under the app's own name. The overlay keeps NO map and no head of
+//! its own: every write is a FACT it emits, every read the kernel's `events` (by name, or every name
+//! a prefix starts; `latest`), which in a step sees the step's own facts too. A later fact of a name
+//! replaces the earlier one; nothing is taken away. A second lookup is a second fact with another
+//! name. Numbers in names are fixed width (heights and vouts 10 digits); txids are hex in display
+//! order (as the chain app's names, skein-sdk `chain/facts.zig`).
 //!
-//! The record, the root of `<app>/state`:
+//!   <app>/judged/<t>/<txid>                 {verdict: applied | declined, outputsToAdmit?,
+//!                                            coinsToRetain?, coinsRemoved?, at?, tx?}
+//!       topic t's judgement of the transaction (plan 2.1): `applied` with what it took (the five
+//!       fields the applied record has), `declined` when it took nothing — or a rejection unwound it
+//!       (`unapply`: one fact). An output (txid, vout) is admitted in t ⇔ the latest says applied and
+//!       its `outputsToAdmit` has vout (2.2). The applied record and the admittance records are still
+//!       put and KEPT by the step (their `refs` are the kernel's `admits` / `mentions` edges).
+//!   <app>/consumed/<t>/<txid>.<vout10>/<spender txid>   {by: true | false}
+//!       an input of a transaction t applied (`by: true`), or no longer does (`false`) (2.3): an
+//!       admitted output is counted in t's view while no row under its prefix says `by: true`
+//!   <app>/ancillary/<x txid>/<t>/<txid>     {}   t's judgement of txid named x ancillary (2.4)
+//!   <app>/context/<txid>                    {submission: <txid hex>, record: <context record CID>}
+//!       the walk that judged it (2.5): what later events align it by
+//!   <app>/heard/<txid>                      {status: pending | seen | mined | rejected, reason?, by?,
+//!                                            height?, block?, offset?}
+//!       what the node's event last told of it (2.7), the change's own fields as the node sent them
+//!       (`block` and `by` hex as sent): the overlay's ONE copy of what it was told
+//!   <app>/mined/<t>/<h10>/<txid>            {in: true, block, offset} | {in: false}
+//!       t's transaction folded into (or out of) its block value at h (2.8): `/admitted` reads them
+//!   <app>/sync/<t>/block/<h10>              {height, block?, count, xor: bytes(32)}
+//!       the per-block value (4.1): the XOR of t's transactions (txid, internal byte order) mined in
+//!       that block, and how many; a value folded down to nothing is {height, count: 0, xor: zero}
+//!   <app>/topic/state/<t>                   {view: {count, digest}, mined: {count, total},
+//!                                            tailDigest, tailCount}
+//!       the topic's state (4.2): its VIEW (`View`, 0.12.0), the running total of its mined history
+//!       (`mined`: the XOR of every transaction it applied whose heard fact says mined = the XOR of
+//!       its block values) and its TAIL (the outputs it admitted in transactions not mined, folded as
+//!       a view). A step reads it at the topic's first touch (`topicBeat`), keeps the running value
+//!       and emits it once at the end when it changed (`emitStates`).
 //!
-//!   {kind: "overlay-state", maps: {admitted, applied, pending, views, ancillary, mined, placed, anchors, tips, declined, heard, consumed}}
+//! Every fold of the summaries is decided from the own heard fact's previous value (`was`) and the
+//! change (plan 4.3): the change for T in the node's event (`refold`), t applying T (`apply`), t
+//! un-applying T (`unapply`). A reorg's `seen` change carries no height or block: its un-fold reads
+//! the block from `was` (4.4). No step reads a header or the node.
 //!
-//! The maps (keys bytes, ordered bytewise; `tp` = len ‖ topic):
-//!   admitted   tp ‖ txid ‖ vout → admittance record {kind: "admitted", topic, txid, vout, admittedAt, tx, ancillary?, refs}
-//!                (0.22.0: no `script` or `satoshis`; the output is read from the transaction `tx` links)
-//!                (ancillary: the tx CIDs of the transactions the topic named in `ancillaryTxids`,
-//!                 skein-overlay#4; each a `mentions` ref)
-//!   applied    tp ‖ txid → applied record {kind: "applied", topic, txid, outputsToAdmit, coinsToRetain, coinsRemoved, at, tx, refs}
-//!                (step 1, WP-O1: no `beef` — the overlay is handed no BEEF, and a record names only
-//!                 blocks the instance holds; a lookup's BEEF is assembled from the node's state)
-//!   pending    txid → {kind: "submission", txid, submission, event?}
-//!                for each transaction a walk of the callback `heard` judged (a topic took or
-//!                declined it), the context later events align it by — `submission` the walk's last
-//!                transaction (hex), `event` its context record (the judgements of the walk,
-//!                submit.zig `event`); kept for the transaction's life. WP-O4: no undecided mark — a
-//!                topic that could not judge a transaction writes nothing for it.
-//!   views      tp → bytes(40): count (8 bytes, big-endian) ‖ digest (32 bytes)   the topic's VIEW
-//!                DIGEST (0.12.0, David 2026-10-09): `count` the topic's admitted-and-unspent
-//!                outputs, `digest` an order-independent running digest of them — each outpoint's
-//!                hash `sha256(txid (32 bytes, internal byte order) ‖ vout (4 bytes, little-endian))`,
-//!                read as a 256-bit big-endian number, ADDED mod 2^256 when the topic admits the
-//!                output and SUBTRACTED when it is spent; written as 32 bytes big-endian (`View`).
-//!                Kept incrementally as the topic admits and spends (`apply`, `unapply`): read in
-//!                one lookup, no sort, no log read. "Spent" is the topic's own view of it: a
-//!                previous coin a transaction the topic admits consumes (BRC-22), retained or not;
-//!                a rejection (`unapply`) takes its transaction's outputs out and gives the coins
-//!                it consumed back. An empty topic: count 0, digest 32 zero bytes. The beat body
-//!                on `<topic>-live` carries it (topics.zig `beatBody`).
-//!   ancillary  ancillary txid ‖ tp ‖ outpoint → admittance record   (skein-overlay#4): each
-//!                transaction an admittance names in `ancillary`, by the admitted output naming it;
-//!                `holds` reads it, removed with the admittance (`unapply`)
-//!   mined      tp ‖ height (u32 BE) ‖ offset (u64 BE) → txid   (0.14.0, shruggr/skein#150): a transaction
-//!                the topic judged, mined at that height and offset in its block, as the chain state proves it
-//!   placed     tp ‖ txid → height (u32 BE) ‖ offset (u64 BE) ‖ block hash   where the topic has it mined
-//!   anchors    tp ‖ height (u32 BE) → root ‖ anchor   BRC-136: root(H) over the txids `mined` at H in block
-//!                order, anchor(H) = sha256d(anchor(H-1) ‖ blockhash(H) ‖ root(H)) over every height from the
-//!                topic's genesis (its lowest mined height) to its tip (its highest); a row is kept only at a
-//!                height where the topic has a mined transaction (0.22.0), the heights between folded from
-//!                the chain's headers with a zero root
-//!   tips       tp → tail (40 bytes, as a view) ‖ [genesis (u32 BE) ‖ tip (u32 BE)]   the outputs it admitted in
-//!                transactions not mined, and its span (none before anything it judged is mined)
-//!   declined   tp ‖ txid → null   (the chain stage, 2026-11-30, plan B10 [P]) the topic judged the
-//!                transaction and took nothing — its identify answered, or failed with anything but
-//!                MissingParents; or its instructions failed the check; or they take nothing — or a
-//!                rejection unwound what it took (`unwind`). With `applied`, the overlay's own record
-//!                of what it judged: a BEEF's walk passes over a transaction every served topic judged
-//!                (`judgedByAll`), never asking the chain app. Never written for a topic that could
-//!                not judge (WP-O4).
-//!   heard      txid → {status: "pending" | "seen" | "mined" | "rejected", height?, offset?, block?
-//!                (32 bytes, internal order), reason?, by? (32 bytes)}   (step 1, WP-O1) the last
-//!                change the node's callback told of the transaction: where the overlay reads "held",
-//!                "mined where", "rejected" — a step reads nothing of the node (`chainNow`,
-//!                `chainPlace`, `unheldOf`). Written by every callback; never removed.
-//!   consumed   tp ‖ outpoint ‖ spender txid → null   (WP-O1) one row per INPUT of every transaction
-//!                the topic applied, written with its `applied` row, removed with it (`unapply`):
-//!                `counted`'s "consumed by a transaction the topic has a judgement of", from the
-//!                overlay's own record (it was the kernel's `spends` edges). Needed in every case: it is
-//!                how `counted` knows any admitted output is spent; and a spend can still be applied
-//!                before its coin's transaction is admitted (a root or a mint over a parent not heard
-//!                here, the parent submitted later).
-//!   (WP-O4: the map `waiting` is gone — no undecided state, no re-judge.)
-//!
-//! A step (the callback `heard`, a registration) reads only what the instance holds:
-//! its own records and blocks (the transactions the node's events carried) and, through the 11-30
-//! header exception, the header map and headers at the root the event names (`headers`, for
-//! anchors). It opens no chain state (`ch` is null: `chainRead` refuses). Reads (the read rows,
-//! unlogged) may read the node's chain state: whether an admitted output is spent is its `spent`
-//! (`inTopic`, `spender`), a lookup's BEEF its records. A rejected
-//! transaction's judgements are removed when the node tells `rejected` (`unapply`). The records carry
-//! `refs: [{to: <tx CID>, rel: "admits"}]` (an admittance also `{to: <tx CID>,
-//! rel: "mentions"}` for each ancillary transaction: evidence, not a
-//! dependency), so the step that keeps them gives the kernel the edges (skein
-//! docs/VM.md "Edges").
+//! A STEP reads only what its instance holds: its own facts and blocks (the transactions the node's
+//! events carried). The node's facts are read only by a VIEW — a read row, a lookup answer — through
+//! the kernel's `chain` import (`ch`: skein-sdk `chain.state.State` over the node store, vm.zig
+//! `nodeStore`), for exactly three things (plan 3.1): a BEEF's merkle paths (`beefFor`,
+//! `beefOfMany`), the BUMP of `/admitted` (`minedBlocks`), and outside spends of admitted outputs
+//! (`spender`, `inTopic`). In a step and in the check (`gate`) `ch` is null (`chainRead` refuses).
 const std = @import("std");
 const c = @import("chain");
 const topic = @import("topic");
@@ -93,79 +58,68 @@ const beef_mod = c.beef;
 const merkle = c.merkle;
 const store_mod = c.store;
 const Store = store_mod.Store;
-const Map = store_mod.Map;
 const Value = cbor.Value;
 const Transaction = bsvz.transaction.Transaction;
 const Allocator = std.mem.Allocator;
+const eql = std.mem.eql;
 
 pub const Instructions = topic.Instructions;
-/// The chain app's state, read only.
+/// The node's chain reader, read only (skein-sdk `chain.state.State` over the node store): a view's.
 pub const Chain = c.state.State;
 pub const Network = c.chain.Network;
 
-/// The head the chain state lives under in an instance with its own chain app. WP-O2: the overlay
-/// reads it nowhere (a read asks the `chain` import for the node's current root, `openRead`).
-pub const chain_head = "chain/state";
+const zero32: [32]u8 = .{0} ** 32;
 
-pub const map_names = [_][]const u8{ "admitted", "applied", "pending", "views", "ancillary", "mined", "placed", "anchors", "tips", "declined", "heard", "consumed" };
-
-/// A map row's value (the SDK's MST value).
-const MV = store_mod.MValue;
-const MEntry = std.meta.Elem(@FieldType(MV, "map"));
-
-/// A transaction's status as the node's callback last told it (`heard`).
+/// A transaction's status as the node's event last told it (`<app>/heard/<txid>`).
 pub const HeardStatus = enum { pending, seen, mined, rejected };
 
-/// The `heard` row of a transaction: its status, where it is mined (`mined`), and the node's reason
-/// (`rejected`, `seen`; WP-O2: the answer reads `submitted` / `synced` give it).
+/// The heard fact of a transaction: its status, where it is mined (`mined`), and the node's reason
+/// (`rejected`, `seen`; the answer reads `submitted` / `synced` give it).
 pub const Heard = struct { status: HeardStatus, place: ?Placed = null, reason: ?[]const u8 = null };
 
-/// A transaction's place in its block, as the chain state proves it (`mined`, `placed`).
-pub const Placed = struct { height: u32, offset: u64, block: [32]u8 };
+/// A transaction's place in its block, as the node's event told it.
+pub const Placed = struct {
+    height: u32,
+    offset: u64,
+    block: [32]u8,
 
-/// The heights a topic's anchors span (`tips`): its genesis (the lowest height a transaction it
-/// judged is mined at) through its tip (the highest).
-pub const Span = struct { genesis: u32, tip: u32 };
-
-/// A topic's anchor at its tip (shruggr/skein#150).
-pub const Tip = struct { height: u32, anchor: [32]u8 };
-
-/// What a topic's beat body carries (topics.zig `beatBody`): its view digest (0.12.0), its tip anchor
-/// and its tail (0.14.0, shruggr/skein#150).
-pub const Beat = struct {
-    view: View = .{},
-    /// The outputs it admitted in transactions not mined (count and digest, as a view's).
-    tail: View = .{},
-    genesis: ?u32 = null,
-    tip: ?Tip = null,
-
-    pub fn eql(x: Beat, y: Beat) bool {
-        if (!x.view.eql(y.view) or !x.tail.eql(y.tail) or x.genesis != y.genesis) return false;
-        if (x.tip == null or y.tip == null) return x.tip == null and y.tip == null;
-        return x.tip.?.height == y.tip.?.height and std.mem.eql(u8, &x.tip.?.anchor, &y.tip.?.anchor);
+    pub fn eql(x: Placed, y: Placed) bool {
+        return x.height == y.height and x.offset == y.offset and std.mem.eql(u8, &x.block, &y.block);
     }
 };
 
-/// BRC-136's BASM root over txids (internal byte order) in block order: 32 zero bytes for none, the
-/// txid itself for one, else Bitcoin's merkle tree (sha256d, the odd last node paired with itself).
-pub fn basmRoot(a: Allocator, txids: []const [32]u8) ![32]u8 {
-    if (txids.len == 0) return .{0} ** 32;
-    var layer = try a.dupe([32]u8, txids);
-    while (layer.len > 1) {
-        const next = try a.alloc([32]u8, (layer.len + 1) / 2);
-        for (next, 0..) |*n, i| {
-            const l = layer[2 * i];
-            const r = if (2 * i + 1 < layer.len) layer[2 * i + 1] else l;
-            n.* = store_mod.dblSha256(&(l ++ r));
-        }
-        layer = next;
-    }
-    return layer[0];
-}
+/// The heights a topic's block values span: its lowest and highest height with a non-empty value.
+pub const Span = struct { genesis: u32, tip: u32 };
 
-/// BRC-136's TAC step: sha256d(anchor(H-1) ‖ blockhash(H) ‖ root(H)), each 32 bytes in internal order.
-pub fn anchorStep(prev: [32]u8, block: [32]u8, root: [32]u8) [32]u8 {
-    return store_mod.dblSha256(&(prev ++ block ++ root));
+/// The running total of a topic's mined history (4.2): how many transactions it applied are mined,
+/// and their XOR (txids, internal byte order).
+pub const Mined = struct {
+    count: u64 = 0,
+    total: [32]u8 = zero32,
+
+    pub fn eql(x: Mined, y: Mined) bool {
+        return x.count == y.count and std.mem.eql(u8, &x.total, &y.total);
+    }
+    pub fn fold(self: *Mined, txid: [32]u8, in: bool) void {
+        xorInto(&self.total, txid);
+        if (in) self.count += 1 else self.count -|= 1;
+    }
+};
+
+/// What a topic's state fact carries (`<app>/topic/state/<t>`): its view, its mined total, its tail.
+pub const Beat = struct {
+    view: View = .{},
+    mined: Mined = .{},
+    /// The outputs it admitted in transactions not mined (count and digest, as a view's).
+    tail: View = .{},
+
+    pub fn eql(x: Beat, y: Beat) bool {
+        return x.view.eql(y.view) and x.mined.eql(y.mined) and x.tail.eql(y.tail);
+    }
+};
+
+fn xorInto(acc: *[32]u8, x: [32]u8) void {
+    for (acc, x) |*p, q| p.* ^= q;
 }
 
 /// The heights a locator names (shruggr/skein#150, Bitcoin's headers-first locator): tip, tip-1,
@@ -181,9 +135,9 @@ pub fn locatorHeights(a: Allocator, span: Span) ![]const u32 {
     return out.items;
 }
 
-/// A topic's view digest (the map `views`, 0.12.0): how many outputs the topic holds admitted and
-/// unspent, and the sum (mod 2^256) of their outpoints' hashes (`outpointHash`). Two topics holding
-/// the same outputs have the same view, whatever order they were admitted and spent in.
+/// A topic's view digest (0.12.0): how many outputs the topic holds admitted and unspent, and the
+/// sum (mod 2^256) of their outpoints' hashes (`outpointHash`). Two topics holding the same outputs
+/// have the same view, whatever order they were admitted and spent in.
 pub const View = struct {
     count: u64 = 0,
     digest: [32]u8 = .{0} ** 32,
@@ -199,18 +153,6 @@ pub const View = struct {
         std.mem.writeInt(u256, &self.digest, if (in) d +% h else d -% h, .big);
         if (in) self.count += 1 else self.count -|= 1;
     }
-
-    pub fn bytes(self: View) [40]u8 {
-        var out: [40]u8 = undefined;
-        std.mem.writeInt(u64, out[0..8], self.count, .big);
-        @memcpy(out[8..], &self.digest);
-        return out;
-    }
-
-    pub fn parse(b: []const u8) !View {
-        if (b.len != 40) return error.BadIndex;
-        return .{ .count = std.mem.readInt(u64, b[0..8], .big), .digest = b[8..40].* };
-    }
 };
 
 /// An outpoint's hash in the view digest: sha256(txid (32 bytes, internal byte order) ‖ vout (4
@@ -224,12 +166,11 @@ pub fn outpointHash(txid: [32]u8, vout: u32) [32]u8 {
     return out;
 }
 
-/// A topic whose beat a step changed: what it was before the step, and what it is now.
+/// A topic whose state a step changed: what it was before the step, and what it is now.
 pub const BeatChange = struct { topic: []const u8, before: Beat, now: Beat };
 
 /// A lookup service's beat body, as a hook of its program answered it (`{beats: {<service>:
-/// bytes}}`, calls.zig): the engine re-declares the beacon on `<service>-live` with it (topics.zig
-/// `beatEvents`).
+/// bytes}}`, calls.zig): raised as `<app>/lookup/state/<service>` (lookups.zig).
 pub const LookupBeat = struct { service: []const u8, body: []const u8 };
 
 /// What a topic's judgement came to (the STEAK's entry for it).
@@ -287,20 +228,10 @@ pub const Held = struct {
     outpoint: ?struct { txid: [32]u8, vout: u32 },
 };
 
-/// A topic's judgement a rejection removed: its lookup services are told (`rejected`).
 /// A judgement a rejection removed (`unapply`): its topic, its transaction, and (0.26.0) the input
 /// indices whose coins it gives back — live in the topic again, consumed by no other judgement of it
 /// (`counted`): a coin another admitted transaction consumes (a proven winner) is not given back.
 pub const Unapplied = struct { topic: []const u8, txid: [32]u8, given_back: []const u32 = &.{} };
-
-pub fn topicPrefix(a: Allocator, t: []const u8) ![]u8 {
-    if (t.len == 0) return error.BadTopic;
-    return store_mod.nameKey(a, t, &.{});
-}
-
-fn cat(a: Allocator, parts: []const []const u8) ![]u8 {
-    return std.mem.concat(a, u8, parts);
-}
 
 fn contains(xs: []const u32, x: u32) bool {
     for (xs) |y| if (y == x) return true;
@@ -320,6 +251,10 @@ fn uints(a: Allocator, xs: []const u32) ![]Value {
     return out;
 }
 
+fn hexText(a: Allocator, h: [32]u8) !Value {
+    return .{ .text = try a.dupe(u8, &hdr.toHex(h)) };
+}
+
 /// A transaction's block, read (`get`: in a call, through its overlay) and decoded.
 pub fn subjectOf(a: Allocator, s: Store, txid: [32]u8) !Subject {
     const tc = try a.dupe(u8, &store_mod.hashCid(.tx, txid));
@@ -327,231 +262,321 @@ pub fn subjectOf(a: Allocator, s: Store, txid: [32]u8) !Subject {
     return .{ .txid = txid, .cid = tc, .tx = Transaction.parse(a, raw) catch return error.InvalidBeef };
 }
 
-/// A READ's state (WP-O2): the overlay's own state record `own` (null: a new one) over the chain state
-/// at `chain_root`, read only — an unlogged read's `chain` import answer, the node's CURRENT state (null:
-/// none yet: an empty chain state). Its blocks are read through `s` (on a view of the instance the host
-/// falls back to the node's set). Never in a step.
-pub fn openRead(a: Allocator, s: Store, own: ?[]const u8, chain_root: ?[]const u8, network: Network) !State {
-    const ch = try a.create(Chain);
-    ch.* = try c.open(a, s, chain_root, network);
-    return State.load(a, s, own, ch);
+// ---------------------------------------------------------------- the fact names
+
+/// The overlay's fact names (all under `<app>/`; plan 2, 4.1, 4.2).
+pub const names = struct {
+    pub fn judged(a: Allocator, app: []const u8, t: []const u8, txid: [32]u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/judged/{s}/{s}", .{ app, t, &hdr.toHex(txid) });
+    }
+    pub fn judgedPrefix(a: Allocator, app: []const u8, t: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/judged/{s}/", .{ app, t });
+    }
+    pub fn consumedPrefix(a: Allocator, app: []const u8, t: []const u8, txid: [32]u8, vout: u32) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/consumed/{s}/{s}.{d:0>10}/", .{ app, t, &hdr.toHex(txid), vout });
+    }
+    pub fn consumed(a: Allocator, app: []const u8, t: []const u8, txid: [32]u8, vout: u32, spender: [32]u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}{s}", .{ try consumedPrefix(a, app, t, txid, vout), &hdr.toHex(spender) });
+    }
+    pub fn ancillaryPrefix(a: Allocator, app: []const u8, x: [32]u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/ancillary/{s}/", .{ app, &hdr.toHex(x) });
+    }
+    pub fn ancillary(a: Allocator, app: []const u8, x: [32]u8, t: []const u8, txid: [32]u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}{s}/{s}", .{ try ancillaryPrefix(a, app, x), t, &hdr.toHex(txid) });
+    }
+    pub fn context(a: Allocator, app: []const u8, txid: [32]u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/context/{s}", .{ app, &hdr.toHex(txid) });
+    }
+    pub fn heard(a: Allocator, app: []const u8, txid: [32]u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/heard/{s}", .{ app, &hdr.toHex(txid) });
+    }
+    pub fn minedPrefix(a: Allocator, app: []const u8, t: []const u8, height: u32) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/mined/{s}/{d:0>10}/", .{ app, t, height });
+    }
+    pub fn mined(a: Allocator, app: []const u8, t: []const u8, height: u32, txid: [32]u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}{s}", .{ try minedPrefix(a, app, t, height), &hdr.toHex(txid) });
+    }
+    pub fn blockPrefix(a: Allocator, app: []const u8, t: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/sync/{s}/block/", .{ app, t });
+    }
+    pub fn block(a: Allocator, app: []const u8, t: []const u8, height: u32) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}{d:0>10}", .{ try blockPrefix(a, app, t), height });
+    }
+    /// `<app>/topic/state/<t>`: the topic's state (4.2).
+    pub fn state(a: Allocator, app: []const u8, t: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(a, "{s}/topic/state/{s}", .{ app, t });
+    }
+};
+
+/// The txid a row's name ends with after `prefix` (exactly 64 hex), or null.
+fn txidAfter(name: []const u8, prefix: []const u8) ?[32]u8 {
+    if (name.len != prefix.len + 64 or !std.mem.startsWith(u8, name, prefix)) return null;
+    return hdr.fromHex(name[prefix.len..]) catch null;
 }
+
+// ---------------------------------------------------------------- the state fact (4.2)
+
+/// A topic's state as the fact carries it: `{view: {count, digest}, mined: {count, total},
+/// tailDigest, tailCount}`.
+pub fn stateFields(a: Allocator, b: Beat) ![]const cbor.Entry {
+    return a.dupe(cbor.Entry, &.{
+        .{ .key = "view", .value = .{ .map = try a.dupe(cbor.Entry, &.{
+            .{ .key = "count", .value = .{ .uint = b.view.count } },
+            .{ .key = "digest", .value = .{ .bytes = try a.dupe(u8, &b.view.digest) } },
+        }) } },
+        .{ .key = "mined", .value = .{ .map = try a.dupe(cbor.Entry, &.{
+            .{ .key = "count", .value = .{ .uint = b.mined.count } },
+            .{ .key = "total", .value = .{ .bytes = try a.dupe(u8, &b.mined.total) } },
+        }) } },
+        .{ .key = "tailDigest", .value = .{ .bytes = try a.dupe(u8, &b.tail.digest) } },
+        .{ .key = "tailCount", .value = .{ .uint = b.tail.count } },
+    });
+}
+
+/// The fact `<app>/topic/state/<t>` {view, mined, tailDigest, tailCount}.
+pub fn stateFact(a: Allocator, app: []const u8, t: []const u8, b: Beat) !Value {
+    return .{ .map = try std.mem.concat(a, cbor.Entry, &.{
+        &.{.{ .key = "event", .value = .{ .text = try names.state(a, app, t) } }},
+        try stateFields(a, b),
+    }) };
+}
+
+fn bytes32(v: ?Value) !?[32]u8 {
+    const x = v orelse return null;
+    if (x != .bytes or x.bytes.len != 32) return error.BadRecord;
+    return x.bytes[0..32].*;
+}
+
+/// A state fact's record read back (none: an empty topic).
+pub fn stateOf(rec: ?Value) !Beat {
+    const r = rec orelse return .{};
+    var b: Beat = .{};
+    if (r.get("view")) |v| b.view = .{ .count = v.getUint("count") orelse return error.BadRecord, .digest = (try bytes32(v.get("digest"))) orelse return error.BadRecord };
+    if (r.get("mined")) |m| b.mined = .{ .count = m.getUint("count") orelse return error.BadRecord, .total = (try bytes32(m.get("total"))) orelse return error.BadRecord };
+    b.tail = .{ .count = r.getUint("tailCount") orelse 0, .digest = (try bytes32(r.get("tailDigest"))) orelse zero32 };
+    return b;
+}
+
+/// A per-block value (4.1), read back.
+pub const BlockValue = struct { height: u32, block: ?[32]u8, count: u64, xor: [32]u8 };
+
+fn blockValueOf(rec: Value) !BlockValue {
+    const h = rec.getUint("height") orelse return error.BadRecord;
+    return .{
+        .height = std.math.cast(u32, h) orelse return error.BadRecord,
+        .block = if (rec.getText("block")) |b| (hdr.fromHex(b) catch return error.BadRecord) else null,
+        .count = rec.getUint("count") orelse return error.BadRecord,
+        .xor = (try bytes32(rec.get("xor"))) orelse return error.BadRecord,
+    };
+}
+
+/// A topic's total at a height (4.5): the XOR of its block values at heights ≤ height, and their count.
+pub const Total = struct { height: u32, count: u64, total: [32]u8 };
 
 pub const State = struct {
     arena: Allocator,
+    /// The instance's store: its blocks, its facts (`events`, `emit`).
     store: Store,
-    maps: *store_mod.Maps,
-    m: [map_names.len]Map,
-    /// The chain state, read only — a READ's (an unlogged read row); null in a step, which reads
-    /// nothing of the node (`chainRead` refuses).
-    ch: ?*Chain,
-    /// A step's header chain (WP-O1, the 11-30 header exception): the `headers` map at the root the
-    /// node's event names, for the anchors (`settleAnchors`); null when no root was given.
-    headers: ?c.chain.Chain = null,
-    /// The step's time (ms): admittances and judgements are stamped with it.
+    /// The app's name: every fact is under it.
+    app: []const u8,
+    /// The node's chain reader — a VIEW's (a read row, a lookup answer: plan 3.1); null in a step and
+    /// in the check, which read nothing of the node (`chainRead` refuses).
+    ch: ?*Chain = null,
+    /// The step's time (ms): judgements are stamped with it.
     now: i64 = 0,
-    /// The topics whose beat this step touched, and each one's beat before its first touch (`beatChanges`).
-    beat_log: std.ArrayList(struct { topic: []const u8, before: Beat }) = .empty,
-    /// The topics whose anchors this step must compute again, from which height, and the span they
-    /// had before (`settleAnchors`).
-    dirty: std.ArrayList(struct { topic: []const u8, from: u32, old: ?Span }) = .empty,
+    /// The topics this step touched: each one's state before the step and its running state now
+    /// (`topicBeat`; emitted once at the end, `emitStates`).
+    beat_log: std.ArrayList(*BeatEntry) = .empty,
     /// The lookup beat bodies this step's hooks answered, in order (`LookupBeat`).
     lookup_beats: std.ArrayList(LookupBeat) = .empty,
 
-    /// The state the record names (null: a new one), over the chain state `ch` (a read's; null in
-    /// a step).
-    pub fn load(arena: Allocator, s: Store, state: ?[]const u8, ch: ?*Chain) !State {
-        const maps = try store_mod.Maps.create(arena, s);
-        var st = State{ .arena = arena, .store = s, .maps = maps, .m = undefined, .ch = ch };
-        var roots: ?Value = null;
-        if (state) |sc| {
-            const v = try s.getValue(arena, sc);
-            if (!std.mem.eql(u8, v.getText("kind") orelse "", "overlay-state")) return error.BadState;
-            roots = v.get("maps") orelse return error.BadState;
-        }
-        for (map_names, 0..) |n, i| st.m[i] = maps.map(if (roots) |r| r.getCid(n) else null);
-        return st;
+    pub const BeatEntry = struct { topic: []const u8, before: Beat, now: Beat };
+
+    pub fn init(arena: Allocator, s: Store, app: []const u8) State {
+        return .{ .arena = arena, .store = s, .app = app };
     }
 
-    /// A step's header chain at `root` (the node event's `headers`): its `headers` map (`Chain.at`).
-    pub fn useHeaders(self: *State, root: ?[]const u8, network: Network) !void {
-        const r = root orelse return;
-        const hm = try self.arena.create(Map);
-        hm.* = self.maps.map(r);
-        self.headers = .{ .arena = self.arena, .store = self.store, .headers = hm, .network = network };
-    }
-
-    /// The node's chain state, for a read. A step has none: a step reads only what its instance holds.
+    /// The node's chain reader, for a view. A step has none: a step reads only what its instance holds.
     pub fn chainRead(self: *const State) !*Chain {
         return self.ch orelse error.NoChainInStep;
     }
 
-    pub fn map(self: *State, comptime name: []const u8) *Map {
-        inline for (map_names, 0..) |n, i| if (comptime std.mem.eql(u8, n, name)) return &self.m[i];
-        @compileError("no map " ++ name);
+    fn latest(self: *State, name: []const u8) !?Value {
+        return self.store.latest(self.arena, name);
     }
-
-    /// Put every new map node and a state record naming the maps' roots; → its CID.
-    pub fn save(self: *State) ![]const u8 {
-        try self.settleAnchors();
-        const es = try self.arena.alloc(cbor.Entry, map_names.len);
-        for (map_names, &self.m, es) |n, *mp, *e| {
-            try mp.flush();
-            e.* = .{ .key = n, .value = if (mp.root) |r| .{ .cid = r } else .null };
-        }
-        return self.store.putValue(self.arena, .{ .map = try self.arena.dupe(cbor.Entry, &.{
-            .{ .key = "kind", .value = .{ .text = "overlay-state" } },
-            .{ .key = "maps", .value = .{ .map = es } },
+    /// The latest row of every name `prefix` starts, in place order.
+    fn rows(self: *State, prefix: []const u8) ![]const store_mod.Fact {
+        return self.store.facts(self.arena, .{ .name = prefix, .prefix = true, .latest = true });
+    }
+    fn emit(self: *State, name: []const u8, fields: []const cbor.Entry) !void {
+        try self.store.emit(self.arena, .{ .map = try std.mem.concat(self.arena, cbor.Entry, &.{
+            &.{.{ .key = "event", .value = .{ .text = name } }},
+            fields,
         }) });
     }
 
-    pub fn record(self: *State, cid: []const u8) !Value {
-        return self.store.getValue(self.arena, cid);
-    }
+    // ------------------------------------------------------------ the context (2.5)
 
-    // ------------------------------------------------------------ pending submissions
+    /// A transaction's context (`<app>/context/<txid>` {submission, record}): `submission` the walk's
+    /// last transaction, `record` the CID of its context record — what a later event aligns it by. (The
+    /// plan's field `event` is the fact's own name key, so the CID is carried as `record`.)
+    pub const Context = struct { submission: [32]u8, event: []const u8 };
 
-    /// A pending record's fields (skein-overlay#1). A transaction a walk judged (WP-O1): `submission`
-    /// (the walk's last transaction) and `event` (its context record) — what a later event aligns it
-    /// by.
-    pub const Pending = struct {
-        submission: ?[32]u8 = null,
-        event: ?[]const u8 = null,
-    };
-
-    pub fn putPending(self: *State, txid: [32]u8, p: Pending) !void {
+    pub fn putContext(self: *State, txid: [32]u8, submission: [32]u8, event_cid: []const u8) !void {
         const a = self.arena;
-        var fields: std.ArrayList(cbor.Entry) = .empty;
-        try fields.appendSlice(a, &.{
-            .{ .key = "kind", .value = .{ .text = "submission" } },
-            .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &hdr.toHex(txid)) } },
-            .{ .key = "submission", .value = .{ .text = try a.dupe(u8, &hdr.toHex(p.submission orelse txid)) } },
+        try self.emit(try names.context(a, self.app, txid), &.{
+            .{ .key = "submission", .value = try hexText(a, submission) },
+            .{ .key = "record", .value = .{ .cid = event_cid } },
         });
-        if (p.event) |e| try fields.append(a, .{ .key = "event", .value = .{ .cid = e } });
-        try self.map("pending").putLink(&txid, try self.store.putValue(a, .{ .map = fields.items }));
     }
 
-    pub fn pendingRecord(self: *State, txid: [32]u8) !?Value {
-        const pc = (try self.map("pending").link(&txid)) orelse return null;
-        return try self.record(pc);
+    pub fn contextOf(self: *State, txid: [32]u8) !?Context {
+        const v = (try self.latest(try names.context(self.arena, self.app, txid))) orelse return null;
+        return .{
+            .submission = hdr.fromHex(v.getText("submission") orelse return error.BadRecord) catch return error.BadRecord,
+            .event = v.getCid("record") orelse return error.BadRecord,
+        };
     }
 
-    // ------------------------------------------------------------ heard (WP-O1)
+    // ------------------------------------------------------------ heard (2.7)
 
-    /// The change the node's callback told of `txid` (a change of its event: `{txid, tx, status,
-    /// height?, block?, offset?, reason?, by?}`; block and by in display hex), kept as its `heard`
-    /// row — the last one wins.
+    /// The node's change of `txid` (a change of its event: `{txid, tx, status, height?, block?,
+    /// offset?, reason?, by?}`), kept as the own fact `<app>/heard/<txid>`: its own fields as sent.
     pub fn putHeard(self: *State, txid: [32]u8, change: Value) !void {
         const a = self.arena;
         const status = change.getText("status") orelse return error.BadEvent;
         _ = std.meta.stringToEnum(HeardStatus, status) orelse return error.BadEvent;
-        var es: std.ArrayList(MEntry) = .empty;
-        try es.append(a, .{ .key = "status", .value = .{ .string = status } });
-        if (change.get("height")) |h| try es.append(a, .{ .key = "height", .value = .{ .int = if (h == .uint) h.uint else return error.BadEvent } });
-        if (change.get("offset")) |o| try es.append(a, .{ .key = "offset", .value = .{ .int = if (o == .uint) o.uint else return error.BadEvent } });
-        if (change.getText("block")) |b| try es.append(a, .{ .key = "block", .value = .{ .bytes = try a.dupe(u8, &(hdr.fromHex(b) catch return error.BadEvent)) } });
-        if (change.getText("reason")) |r| try es.append(a, .{ .key = "reason", .value = .{ .string = r } });
-        if (change.getText("by")) |b| try es.append(a, .{ .key = "by", .value = .{ .bytes = try a.dupe(u8, &(hdr.fromHex(b) catch return error.BadEvent)) } });
-        std.mem.sort(MEntry, es.items, {}, struct {
-            fn lt(_: void, x: MEntry, y: MEntry) bool {
-                if (x.key.len != y.key.len) return x.key.len < y.key.len;
-                return std.mem.order(u8, x.key, y.key) == .lt;
-            }
-        }.lt);
-        try self.map("heard").put(&txid, .{ .map = es.items });
+        var es: std.ArrayList(cbor.Entry) = .empty;
+        try es.append(a, .{ .key = "status", .value = .{ .text = status } });
+        if (change.get("height")) |h| try es.append(a, .{ .key = "height", .value = if (h == .uint) h else return error.BadEvent });
+        if (change.get("block")) |b| {
+            if (b != .text) return error.BadEvent;
+            _ = hdr.fromHex(b.text) catch return error.BadEvent;
+            try es.append(a, .{ .key = "block", .value = b });
+        }
+        if (change.get("offset")) |o| try es.append(a, .{ .key = "offset", .value = if (o == .uint) o else return error.BadEvent });
+        if (change.get("reason")) |r| try es.append(a, .{ .key = "reason", .value = if (r == .text) r else return error.BadEvent });
+        if (change.get("by")) |b| {
+            if (b != .text) return error.BadEvent;
+            _ = hdr.fromHex(b.text) catch return error.BadEvent;
+            try es.append(a, .{ .key = "by", .value = b });
+        }
+        try self.emit(try names.heard(a, self.app, txid), es.items);
     }
 
-    /// What the node's callback last told of `txid`, or null: the overlay never heard of it.
+    /// What the node's event last told of `txid`, or null: the overlay never heard of it.
     pub fn heardOf(self: *State, txid: [32]u8) !?Heard {
-        const v = (try self.map("heard").get(&txid)) orelse return null;
-        const status = std.meta.stringToEnum(HeardStatus, MV.str(v.get("status")) orelse return error.BadIndex) orelse return error.BadIndex;
-        var out: Heard = .{ .status = status, .reason = MV.str(v.get("reason")) };
+        const v = (try self.latest(try names.heard(self.arena, self.app, txid))) orelse return null;
+        return try heardOfRecord(v);
+    }
+
+    fn heardOfRecord(v: Value) !Heard {
+        const status = std.meta.stringToEnum(HeardStatus, v.getText("status") orelse return error.BadRecord) orelse return error.BadRecord;
+        var out: Heard = .{ .status = status, .reason = v.getText("reason") };
         if (status == .mined) {
-            const h = MV.intOf(v.get("height")) orelse return error.BadIndex;
-            const o = MV.intOf(v.get("offset")) orelse return error.BadIndex;
-            const b = MV.bytesOf(v.get("block")) orelse return error.BadIndex;
-            if (b.len != 32 or h < 0 or h > std.math.maxInt(u32) or o < 0 or o > std.math.maxInt(u64)) return error.BadIndex;
-            out.place = .{ .height = @intCast(h), .offset = @intCast(o), .block = b[0..32].* };
+            const h = v.getUint("height") orelse return error.BadRecord;
+            out.place = .{
+                .height = std.math.cast(u32, h) orelse return error.BadRecord,
+                .offset = v.getUint("offset") orelse return error.BadRecord,
+                .block = hdr.fromHex(v.getText("block") orelse return error.BadRecord) catch return error.BadRecord,
+            };
         }
         return out;
     }
 
     /// Whether the overlay heard of `txid` (the node holds it, and told this instance).
     pub fn isHeard(self: *State, txid: [32]u8) !bool {
-        return self.map("heard").has(&txid);
+        return (try self.latest(try names.heard(self.arena, self.app, txid))) != null;
     }
 
-    pub fn dropPending(self: *State, txid: [32]u8) !void {
-        _ = try self.map("pending").remove(&txid);
+    /// Where the node has `txid` mined, as its event last told (the heard fact's place). Null while
+    /// it is not mined.
+    pub fn chainPlace(self: *State, txid: [32]u8) !?Placed {
+        const h = (try self.heardOf(txid)) orelse return null;
+        return h.place;
     }
 
-    /// Whether the topic judged this transaction and took nothing (the map `declined`, plan B10).
-    pub fn isDeclined(self: *State, t: []const u8, txid: [32]u8) !bool {
-        return self.map("declined").has(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &txid }));
+    // ------------------------------------------------------------ judgements (2.1)
+
+    /// The latest judgement fact of (topic, txid), or null: the topic has not judged it.
+    pub fn judgementOf(self: *State, t: []const u8, txid: [32]u8) !?Value {
+        if (t.len == 0) return error.BadTopic;
+        return self.latest(try names.judged(self.arena, self.app, t, txid));
     }
 
-    /// The topic judged this transaction and took nothing: marked (a set entry, no record).
+    fn verdictIs(v: ?Value, verdict: []const u8) bool {
+        const x = v orelse return false;
+        return eql(u8, x.getText("verdict") orelse "", verdict);
+    }
+
+    /// The topic judged this transaction and took nothing: its judgement `declined`.
     pub fn putDeclined(self: *State, t: []const u8, txid: [32]u8) !void {
-        try self.map("declined").add(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &txid }));
+        if (t.len == 0) return error.BadTopic;
+        try self.emit(try names.judged(self.arena, self.app, t, txid), &.{.{ .key = "verdict", .value = .{ .text = "declined" } }});
     }
 
-    /// Whether the overlay judged `txid` already for every one of `topics` (plan B10, David
-    /// 2026-11-30: "already judged" is the overlay's own record, never the chain app's): each topic
+    /// Whether the topic judged this transaction and took nothing (or a rejection unwound it).
+    pub fn isDeclined(self: *State, t: []const u8, txid: [32]u8) !bool {
+        return verdictIs(try self.judgementOf(t, txid), "declined");
+    }
+
+    /// Whether the topic applied this transaction (a dupe: BRC-22 answers it with nothing new).
+    pub fn isApplied(self: *State, t: []const u8, txid: [32]u8) !bool {
+        return verdictIs(try self.judgementOf(t, txid), "applied");
+    }
+
+    /// The topic's applied judgement of txid (the fact: outputsToAdmit, coinsToRetain, coinsRemoved,
+    /// at, tx), or null.
+    pub fn appliedRecord(self: *State, t: []const u8, txid: [32]u8) !?Value {
+        const v = try self.judgementOf(t, txid);
+        return if (verdictIs(v, "applied")) v else null;
+    }
+
+    /// Whether the overlay judged `txid` already for every one of `topics` (plan B10): each topic
     /// applied or declined it. No topics: false.
     pub fn judgedByAll(self: *State, topics: []const []const u8, txid: [32]u8) !bool {
         if (topics.len == 0) return false;
-        for (topics) |t| if (!(try self.isApplied(t, txid)) and !(try self.isDeclined(t, txid))) return false;
+        for (topics) |t| if ((try self.judgementOf(t, txid)) == null) return false;
         return true;
     }
 
-    // ------------------------------------------------------------ judgements
-
-    /// Whether the topic judged this transaction already (a dupe: BRC-22 answers it with nothing new).
-    pub fn isApplied(self: *State, t: []const u8, txid: [32]u8) !bool {
-        return self.map("applied").has(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &txid }));
-    }
-
-    /// The applied record of (topic, txid), or null.
-    pub fn appliedRecord(self: *State, t: []const u8, txid: [32]u8) !?Value {
-        const rc = (try self.map("applied").link(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &txid }))) orelse return null;
-        return try self.record(rc);
+    /// Whether output (txid, vout) is admitted in t (2.2): t applied txid and admitted vout.
+    pub fn admittedOut(self: *State, t: []const u8, txid: [32]u8, vout: u32) !bool {
+        const rec = (try self.appliedRecord(t, txid)) orelse return false;
+        for (rec.getArray("outputsToAdmit") orelse &.{}) |x| if (x == .uint and x.uint == vout) return true;
+        return false;
     }
 
     /// The input indices of `tx` that spend an output the topic admitted: BRC-22's `previousCoins`.
     /// 0.26.0 (David 2026-11-09: "spent-ness is chain state, not topic state"): the topic's judgement
-    /// alone — another held spender of the output does not take it out (an unproven conflicting
-    /// transaction never gets here, refused at COMMIT by the chain stage's `recheck`; a proven one wins: its proof).
+    /// alone — another held spender of the output does not take it out.
     pub fn previousCoins(self: *State, t: []const u8, tx: Transaction) ![]u32 {
         return self.previousCoinsWith(t, tx, &.{});
     }
 
     /// `previousCoins`, counting as live in the topic also `walked`: the outputs this topic took in
-    /// the transactions of the same submission judged before this one (skein-overlay#1: judged
-    /// oldest first, admitted only when the chain app answers for each).
+    /// the transactions of the same submission judged before this one (skein-overlay#1).
     pub fn previousCoinsWith(self: *State, t: []const u8, tx: Transaction, walked: []const [36]u8) ![]u32 {
         const a = self.arena;
-        const tp = try topicPrefix(a, t);
         var out: std.ArrayList(u32) = .empty;
         for (tx.inputs, 0..) |in, i| {
-            const op = store_mod.outpointKey(in.previous_outpoint.txid.bytes, in.previous_outpoint.index);
+            const po = in.previous_outpoint;
+            const op = store_mod.outpointKey(po.txid.bytes, po.index);
             const in_walk = for (walked) |w| {
                 if (std.mem.eql(u8, &w, &op)) break true;
             } else false;
-            if (in_walk) {
-                try out.append(a, @intCast(i));
-                continue;
-            }
-            if (!(try self.map("admitted").has(try cat(a, &.{ tp, &op })))) continue;
-            try out.append(a, @intCast(i));
+            if (in_walk or try self.admittedOut(t, po.txid.bytes, po.index)) try out.append(a, @intCast(i));
         }
         return out.items;
     }
 
-    /// Record a topic's judgement of a submission the chain app holds (not rejected): each
-    /// admitted output as an admittance record, the judgement in `applied`. `previous` is
-    /// `previousCoins` for this topic, taken before any judgement of this step. A transaction the
-    /// topic judged before is a dupe: nothing is written. WP-O1: no `beef` (the overlay is handed none); one `consumed`
-    /// row per input of the transaction, written with its `applied` row.
+    /// Record a topic's judgement of a transaction the node holds (not rejected): each admitted
+    /// output as an admittance record, the applied record (both kept by the step: their `refs` are
+    /// the kernel's edges), and the facts — the judgement (`applied`), a `consumed` row per input, an
+    /// `ancillary` row per ancillary txid; the view folded; then (4.3 item 2) the transaction folded
+    /// into its block value and the mined total when its heard fact says mined, else its admitted
+    /// outputs into the tail. `previous` is `previousCoins` for this topic, taken before any
+    /// judgement of this step. A transaction the topic applied before is a dupe: nothing is written.
     pub fn apply(self: *State, sub: Subject, t: []const u8, previous: []const u32, ins: Instructions) !Applied {
         const a = self.arena;
         if (try self.isApplied(t, sub.txid)) return .{ .dupe = true };
@@ -561,15 +586,13 @@ pub const State = struct {
         for (previous) |p| if (!contains(ins.coins_to_retain, p)) try removed.append(a, p);
         if (!takes(previous, ins)) return .{};
 
-        const tp = try topicPrefix(a, t);
         const txid_hex = try a.dupe(u8, &hdr.toHex(sub.txid));
         var records: std.ArrayList([]const u8) = .empty;
+        const b = try self.topicBeat(t);
         // The view (0.12.0): each previous coin it consumes out (retained or not: spent), each output it admits in.
-        try self.touchBeat(t);
-        var v = try self.view(t);
         for (previous) |p| {
             const po = sub.tx.inputs[p].previous_outpoint;
-            if (try self.counted(t, po.txid.bytes, po.index)) v.fold(po.txid.bytes, po.index, false);
+            if (try self.counted(t, po.txid.bytes, po.index)) b.now.view.fold(po.txid.bytes, po.index, false);
         }
         const sorted = try a.dupe(u32, ins.outputs_to_admit);
         std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
@@ -585,173 +608,313 @@ pub const State = struct {
             });
             if (ancillary.len > 0) try fields.append(a, .{ .key = "ancillary", .value = .{ .array = try cidValues(a, ancillary) } });
             try fields.append(a, .{ .key = "refs", .value = try admittanceRefs(a, sub.cid, ancillary) });
-            const rec = try self.store.putValue(a, .{ .map = fields.items });
-            const op = store_mod.outpointKey(sub.txid, vout);
-            try self.map("admitted").putLink(try cat(a, &.{ tp, &op }), rec);
-            for (ins.ancillary_txids) |x| try self.map("ancillary").putLink(try cat(a, &.{ &x, tp, &op }), rec);
-            try records.append(a, rec);
-            v.fold(sub.txid, vout, true);
+            try records.append(a, try self.store.putValue(a, .{ .map = fields.items }));
+            b.now.view.fold(sub.txid, vout, true);
         }
-        try self.putView(t, v);
         const retained = try a.dupe(u32, ins.coins_to_retain);
         std.mem.sort(u32, retained, {}, std.sort.asc(u32));
-        const applied = try self.store.putValue(a, .{ .map = try a.dupe(cbor.Entry, &.{
+        const at: u64 = @intCast(@max(self.now, 0));
+        try records.append(a, try self.store.putValue(a, .{ .map = try a.dupe(cbor.Entry, &.{
             .{ .key = "kind", .value = .{ .text = "applied" } },
             .{ .key = "topic", .value = .{ .text = t } },
             .{ .key = "txid", .value = .{ .text = txid_hex } },
             .{ .key = "outputsToAdmit", .value = .{ .array = try uints(a, sorted) } },
             .{ .key = "coinsToRetain", .value = .{ .array = try uints(a, retained) } },
             .{ .key = "coinsRemoved", .value = .{ .array = try uints(a, removed.items) } },
-            .{ .key = "at", .value = .{ .uint = @intCast(@max(self.now, 0)) } },
+            .{ .key = "at", .value = .{ .uint = at } },
             .{ .key = "tx", .value = .{ .cid = sub.cid } },
             .{ .key = "refs", .value = try admitsRef(a, sub.cid) },
-        }) });
-        try self.map("applied").putLink(try cat(a, &.{ tp, &sub.txid }), applied);
-        try self.putConsumed(tp, sub.tx, sub.txid, true);
-        try records.append(a, applied);
-        try self.place(t, sub.txid, sorted, true);
+        }) }));
+        try self.emit(try names.judged(a, self.app, t, sub.txid), &.{
+            .{ .key = "verdict", .value = .{ .text = "applied" } },
+            .{ .key = "outputsToAdmit", .value = .{ .array = try uints(a, sorted) } },
+            .{ .key = "coinsToRetain", .value = .{ .array = try uints(a, retained) } },
+            .{ .key = "coinsRemoved", .value = .{ .array = try uints(a, removed.items) } },
+            .{ .key = "at", .value = .{ .uint = at } },
+            .{ .key = "tx", .value = .{ .cid = sub.cid } },
+        });
+        try self.putConsumed(t, sub.tx, sub.txid, true);
+        if (sorted.len > 0) for (ins.ancillary_txids) |x| try self.emit(try names.ancillary(a, self.app, x, t, sub.txid), &.{});
+        // 4.3 item 2: where the node has it now (its heard fact, emitted earlier in this step).
+        if (try self.chainPlace(sub.txid)) |p| try self.foldMined(t, sub.txid, p) else tailFold(&b.now.tail, sub.txid, sorted, true);
         return .{ .outputs_to_admit = sorted, .coins_to_retain = retained, .coins_removed = removed.items, .records = records.items };
     }
 
-    /// The chain app answered `rejected` for `txid`: each of `topics` that judged it loses the
-    /// judgement and the outputs it admitted. → the judgements removed (their lookup services are told).
-    /// The view (0.12.0): the outputs it admitted (those still counted) out, then the coins it
-    /// consumed back in (those still admitted and consumed by no other judgement of the topic).
+    /// The node rejected `txid`: each of `topics` that applied it loses the judgement — ONE fact, the
+    /// judgement `declined` (plan 2.1: an unwound transaction stays judged; a later proof admits it
+    /// again from its context) — and the outputs it admitted. → the judgements removed (their lookup
+    /// services are told). 4.3 item 3: out of the block value and the mined total when its heard fact
+    /// says mined, else its outputs out of the tail. The view (0.12.0): the outputs it admitted
+    /// (those still counted) out, then the coins it consumed back in (those still admitted and
+    /// consumed by no other judgement of the topic).
     pub fn unapply(self: *State, topics: []const []const u8, txid: [32]u8) ![]Unapplied {
         const a = self.arena;
         var out: std.ArrayList(Unapplied) = .empty;
         for (topics) |t| {
-            const tp = try topicPrefix(a, t);
-            const key = try cat(a, &.{ tp, &txid });
-            const rc = (try self.map("applied").link(key)) orelse continue;
-            try self.touchBeat(t);
-            try self.unplace(t, txid, try uintList(self.arena, (try self.record(rc)).getArray("outputsToAdmit")));
-            var v = try self.view(t);
-            for (try self.map("admitted").prefixed(key)) |kv| {
-                const o = try store_mod.outpointOf(kv.key[tp.len..]);
-                if (try self.counted(t, o.txid, o.vout)) v.fold(o.txid, o.vout, false);
-            }
-            _ = try self.map("applied").remove(key);
-            const rec = try self.record(rc);
-            const raw = self.store.get(a, rec.getCid("tx") orelse return error.BadRecord) catch return error.BadRecord;
+            const rec = (try self.appliedRecord(t, txid)) orelse continue;
+            const outs = try uintList(a, rec.getArray("outputsToAdmit"));
+            const b = try self.topicBeat(t);
+            if (try self.chainPlace(txid)) |p| try self.unfoldMined(t, txid, p) else tailFold(&b.now.tail, txid, outs, false);
+            for (outs) |o| if (try self.counted(t, txid, o)) b.now.view.fold(txid, o, false);
+            try self.emit(try names.judged(a, self.app, t, txid), &.{.{ .key = "verdict", .value = .{ .text = "declined" } }});
+            const tc = rec.getCid("tx") orelse try a.dupe(u8, &store_mod.hashCid(.tx, txid));
+            const raw = self.store.get(a, tc) catch return error.BadRecord;
             const tx = Transaction.parse(a, raw) catch return error.BadRecord;
-            try self.putConsumed(tp, tx, txid, false);
-            for (try self.map("admitted").prefixed(key)) |kv| {
-                const adm = try self.record(if (kv.value == .cid) kv.value.cid else return error.BadIndex);
-                for (adm.getArray("ancillary") orelse &.{}) |x| {
-                    const at = store_mod.bitcoinHash(if (x == .cid) x.cid else return error.BadRecord) orelse return error.BadRecord;
-                    _ = try self.map("ancillary").remove(try cat(a, &.{ &at, kv.key }));
-                }
-                _ = try self.map("admitted").remove(kv.key);
-            }
+            try self.putConsumed(t, tx, txid, false);
             var given: std.ArrayList(u32) = .empty;
             for ([_][]const u8{ "coinsToRetain", "coinsRemoved" }) |field| for (rec.getArray(field) orelse &.{}) |x| {
                 if (x != .uint or x.uint >= tx.inputs.len) return error.BadRecord;
                 const po = tx.inputs[@intCast(x.uint)].previous_outpoint;
                 if (try self.counted(t, po.txid.bytes, po.index)) {
-                    v.fold(po.txid.bytes, po.index, true);
+                    b.now.view.fold(po.txid.bytes, po.index, true);
                     try given.append(a, @intCast(x.uint));
                 }
             };
             std.mem.sort(u32, given.items, {}, std.sort.asc(u32));
-            try self.putView(t, v);
             try out.append(a, .{ .topic = t, .txid = txid, .given_back = given.items });
         }
         return out.items;
     }
 
-    // ------------------------------------------------------------ the view digest (0.12.0)
-
-    /// The topic's view as the state holds it (never touched: empty).
-    pub fn view(self: *State, t: []const u8) !View {
-        const v = (try self.map("views").get(try topicPrefix(self.arena, t))) orelse return .{};
-        return View.parse(if (v == .bytes) v.bytes else return error.BadIndex);
-    }
-
-    fn putView(self: *State, t: []const u8, v: View) !void {
-        const b = v.bytes();
-        try self.map("views").put(try topicPrefix(self.arena, t), .{ .bytes = try self.arena.dupe(u8, &b) });
-    }
-
-    /// The topic's beat noted in the step's journal (its value before the step's first touch).
-    fn touchBeat(self: *State, t: []const u8) !void {
-        for (self.beat_log.items) |x| if (std.mem.eql(u8, x.topic, t)) return;
-        try self.beat_log.append(self.arena, .{ .topic = try self.arena.dupe(u8, t), .before = try self.beat(t) });
-    }
-
-    /// What the topic's beat body carries now (topics.zig `beatBody`): its view, its tail, and the
-    /// anchor at its tip (none before a transaction it judged is mined).
-    pub fn beat(self: *State, t: []const u8) !Beat {
-        try self.settleAnchors();
-        const tips = try self.tipsOf(t);
-        var out: Beat = .{ .view = try self.view(t), .tail = tips.tail };
-        if (tips.span) |sp| {
-            out.genesis = sp.genesis;
-            out.tip = .{ .height = sp.tip, .anchor = ((try self.anchorAt(t, sp.tip)) orelse return error.BadIndex).anchor };
+    /// The `consumed` rows of a transaction the topic applied (`by`) or no longer does: one per input.
+    fn putConsumed(self: *State, t: []const u8, tx: Transaction, txid: [32]u8, by: bool) !void {
+        for (tx.inputs) |in| {
+            const po = in.previous_outpoint;
+            try self.emit(try names.consumed(self.arena, self.app, t, po.txid.bytes, po.index, txid), &.{.{ .key = "by", .value = .{ .boolean = by } }});
         }
-        return out;
     }
 
     /// Whether the output is in the topic's view: admitted under it, and consumed by no transaction
-    /// the topic has a judgement of (its `applied`) — WP-O1: the topic's `consumed` rows (one per
-    /// input of each applied transaction), not the kernel's `spends` edges.
+    /// the topic applied (no `consumed` row under it says `by: true`).
     pub fn counted(self: *State, t: []const u8, txid: [32]u8, vout: u32) !bool {
-        const a = self.arena;
-        const tp = try topicPrefix(a, t);
-        const op = store_mod.outpointKey(txid, vout);
-        if (!(try self.map("admitted").has(try cat(a, &.{ tp, &op })))) return false;
-        return (try self.map("consumed").prefixed(try cat(a, &.{ tp, &op }))).len == 0;
-    }
-
-    /// The `consumed` rows of a transaction the topic applied (`add`) or no longer does: one per input.
-    fn putConsumed(self: *State, tp: []const u8, tx: Transaction, txid: [32]u8, add: bool) !void {
-        for (tx.inputs) |in| {
-            const op = store_mod.outpointKey(in.previous_outpoint.txid.bytes, in.previous_outpoint.index);
-            const key = try cat(self.arena, &.{ tp, &op, &txid });
-            if (add) try self.map("consumed").add(key) else _ = try self.map("consumed").remove(key);
+        if (!(try self.admittedOut(t, txid, vout))) return false;
+        for (try self.rows(try names.consumedPrefix(self.arena, self.app, t, txid, vout))) |r| {
+            if (r.record.getBool("by") orelse false) return false;
         }
+        return true;
     }
 
-    /// The topics whose beat this step changed (before ≠ now), in the order first touched.
+    // ------------------------------------------------------------ the topic's state (4.2)
+
+    /// The topic's running state in this step: read from its state fact at its first touch (the
+    /// step's own facts included), noted in the step's journal with its value before.
+    pub fn topicBeat(self: *State, t: []const u8) !*BeatEntry {
+        for (self.beat_log.items) |x| if (eql(u8, x.topic, t)) return x;
+        const b = try stateOf(try self.latest(try names.state(self.arena, self.app, t)));
+        const e = try self.arena.create(BeatEntry);
+        e.* = .{ .topic = try self.arena.dupe(u8, t), .before = b, .now = b };
+        try self.beat_log.append(self.arena, e);
+        return e;
+    }
+
+    /// What the topic's state fact carries now (its running value in this step).
+    pub fn beat(self: *State, t: []const u8) !Beat {
+        return (try self.topicBeat(t)).now;
+    }
+
+    /// The topic's view as it stands.
+    pub fn view(self: *State, t: []const u8) !View {
+        return (try self.beat(t)).view;
+    }
+
+    /// The topics whose state this step changed (before ≠ now), in the order first touched.
     pub fn beatChanges(self: *State) ![]BeatChange {
         var out: std.ArrayList(BeatChange) = .empty;
         for (self.beat_log.items) |x| {
-            const now = try self.beat(x.topic);
-            if (now.eql(x.before)) continue;
-            try out.append(self.arena, .{ .topic = x.topic, .before = x.before, .now = now });
+            if (x.now.eql(x.before)) continue;
+            try out.append(self.arena, .{ .topic = x.topic, .before = x.before, .now = x.now });
         }
         return out.items;
     }
 
-    // ------------------------------------------------------------ anchors (0.14.0, shruggr/skein#150)
-
-    /// The topic's tail (the outputs it admitted in transactions not mined) and its span (none: no
-    /// transaction it judged is mined). `tips`: tp → tail (40 bytes, as a view) ‖ [genesis (u32 BE) ‖ tip (u32 BE)].
-    pub fn tipsOf(self: *State, t: []const u8) !struct { tail: View, span: ?Span } {
-        const v = (try self.map("tips").get(try topicPrefix(self.arena, t))) orelse return .{ .tail = .{}, .span = null };
-        const b = if (v == .bytes) v.bytes else return error.BadIndex;
-        if (b.len != 40 and b.len != 48) return error.BadIndex;
-        return .{ .tail = try View.parse(b[0..40]), .span = if (b.len == 48) .{
-            .genesis = std.mem.readInt(u32, b[40..44], .big),
-            .tip = std.mem.readInt(u32, b[44..48], .big),
-        } else null };
+    /// The step's end (engine.zig `emitStates`): `<app>/topic/state/<t>` for each topic whose state
+    /// it changed. → how many.
+    pub fn emitStates(self: *State) !usize {
+        const changes = try self.beatChanges();
+        for (changes) |ch| try self.store.emit(self.arena, try stateFact(self.arena, self.app, ch.topic, ch.now));
+        return changes.len;
     }
 
-    /// The topic's tail as transactions (0.20.0: the sync's `tail` read): those it judged (its
-    /// `applied`) that it does not have mined (no `placed`), in admission order — the applied
-    /// record's `at`, then the txid. The outputs they admitted are what the beat's `tailDigest`
-    /// folds. Read by scanning the topic's judgements: no index is kept for it.
+    // ------------------------------------------------------------ the sync summaries (4.1-4.4)
+
+    fn tailFold(tail: *View, txid: [32]u8, outs: []const u32, in: bool) void {
+        for (outs) |o| tail.fold(txid, o, in);
+    }
+
+    fn blockAt(self: *State, t: []const u8, height: u32) !BlockValue {
+        const v = (try self.latest(try names.block(self.arena, self.app, t, height))) orelse return .{ .height = height, .block = null, .count = 0, .xor = zero32 };
+        return blockValueOf(v);
+    }
+
+    fn putBlockValue(self: *State, t: []const u8, bv: BlockValue) !void {
+        const a = self.arena;
+        var es: std.ArrayList(cbor.Entry) = .empty;
+        try es.append(a, .{ .key = "height", .value = .{ .uint = bv.height } });
+        if (bv.count > 0) if (bv.block) |b| try es.append(a, .{ .key = "block", .value = try hexText(a, b) });
+        try es.appendSlice(a, &.{
+            .{ .key = "count", .value = .{ .uint = bv.count } },
+            .{ .key = "xor", .value = .{ .bytes = try a.dupe(u8, if (bv.count > 0) &bv.xor else &zero32) } },
+        });
+        try self.emit(try names.block(a, self.app, t, bv.height), es.items);
+    }
+
+    /// T into t's block value at its place, and into t's mined total; `<app>/mined/<t>/<h10>/<txid>`
+    /// {in: true, block, offset}.
+    fn foldMined(self: *State, t: []const u8, txid: [32]u8, p: Placed) !void {
+        const a = self.arena;
+        var bv = try self.blockAt(t, p.height);
+        bv.count += 1;
+        xorInto(&bv.xor, txid);
+        bv.block = p.block;
+        try self.putBlockValue(t, bv);
+        (try self.topicBeat(t)).now.mined.fold(txid, true);
+        try self.emit(try names.mined(a, self.app, t, p.height, txid), &.{
+            .{ .key = "in", .value = .{ .boolean = true } },
+            .{ .key = "block", .value = try hexText(a, p.block) },
+            .{ .key = "offset", .value = .{ .uint = p.offset } },
+        });
+    }
+
+    /// T out of t's block value at the place it was folded at, and out of t's mined total;
+    /// `<app>/mined/<t>/<h10>/<txid>` {in: false}.
+    fn unfoldMined(self: *State, t: []const u8, txid: [32]u8, p: Placed) !void {
+        var bv = try self.blockAt(t, p.height);
+        bv.count -|= 1;
+        xorInto(&bv.xor, txid);
+        try self.putBlockValue(t, bv);
+        (try self.topicBeat(t)).now.mined.fold(txid, false);
+        try self.emit(try names.mined(self.arena, self.app, t, p.height, txid), &.{.{ .key = "in", .value = .{ .boolean = false } }});
+    }
+
+    /// 4.3 item 1: a change for `txid` in the node's event, before its heard fact is emitted — `was`
+    /// its heard fact before (null: none), `now` the change. For each of `topics` that applied it:
+    /// un-folded from the block `was` says it was mined in, folded into the block `now` says; its
+    /// admitted outputs out of the tail when it becomes mined, into it when it stops being mined (a
+    /// reorg's `seen`, which carries no height or block: the un-fold reads `was`, 4.4).
+    pub fn refold(self: *State, topics: []const []const u8, txid: [32]u8, was: ?Heard, now: Heard) !void {
+        const from: ?Placed = if (was) |w| w.place else null;
+        const to = now.place;
+        if (from != null and to != null and from.?.eql(to.?)) return;
+        if (from == null and to == null) return;
+        for (topics) |t| {
+            const rec = (try self.appliedRecord(t, txid)) orelse continue;
+            const outs = try uintList(self.arena, rec.getArray("outputsToAdmit"));
+            if (from) |p| try self.unfoldMined(t, txid, p);
+            if (to) |p| try self.foldMined(t, txid, p);
+            const b = try self.topicBeat(t);
+            if (from == null) tailFold(&b.now.tail, txid, outs, false);
+            if (to == null) tailFold(&b.now.tail, txid, outs, true);
+        }
+    }
+
+    /// The heard fact a change would make, read as the overlay reads its own (`heardOf`).
+    pub fn heardOfChange(change: Value) !Heard {
+        return heardOfRecord(change) catch error.BadEvent;
+    }
+
+    /// The topic's block values (4.1), by height, those folded down to nothing included.
+    pub fn blockValues(self: *State, t: []const u8) ![]BlockValue {
+        const a = self.arena;
+        const prefix = try names.blockPrefix(a, self.app, t);
+        const rs = try self.rows(prefix);
+        var out: std.ArrayList(BlockValue) = .empty;
+        for (rs) |r| {
+            if (r.name.len != prefix.len + 10) continue;
+            try out.append(a, try blockValueOf(r.record));
+        }
+        std.mem.sort(BlockValue, out.items, {}, struct {
+            fn lt(_: void, x: BlockValue, y: BlockValue) bool {
+                return x.height < y.height;
+            }
+        }.lt);
+        return out.items;
+    }
+
+    /// The topic's non-empty block values, by height.
+    fn filled(self: *State, t: []const u8) ![]BlockValue {
+        var out: std.ArrayList(BlockValue) = .empty;
+        for (try self.blockValues(t)) |bv| if (bv.count > 0) try out.append(self.arena, bv);
+        return out.items;
+    }
+
+    /// The heights the topic's non-empty block values span (null: none yet).
+    pub fn span(self: *State, t: []const u8) !?Span {
+        const vs = try self.filled(t);
+        if (vs.len == 0) return null;
+        return .{ .genesis = vs[0].height, .tip = vs[vs.len - 1].height };
+    }
+
+    /// The topic's totals (4.5): its span, and at each of `heights` (null: the locator's — tip, tip-1,
+    /// tip-2, tip-4 … genesis, each taken down to the nearest height with a non-empty block value,
+    /// once each, highest first) the count and XOR of its block values at heights ≤ it.
+    pub fn totals(self: *State, t: []const u8, heights: ?[]const u32) !struct { span: ?Span, totals: []const Total } {
+        const a = self.arena;
+        const vs = try self.filled(t);
+        const sp: ?Span = if (vs.len == 0) null else .{ .genesis = vs[0].height, .tip = vs[vs.len - 1].height };
+        var hs: std.ArrayList(u32) = .empty;
+        if (heights) |x| try hs.appendSlice(a, x) else if (sp) |s| {
+            for (try locatorHeights(a, s)) |h| {
+                var floor: ?u32 = null;
+                for (vs) |v| {
+                    if (v.height > h) break;
+                    floor = v.height;
+                }
+                const f = floor orelse continue;
+                if (hs.items.len > 0 and hs.items[hs.items.len - 1] <= f) continue;
+                try hs.append(a, f);
+            }
+        }
+        const out = try a.alloc(Total, hs.items.len);
+        for (hs.items, out) |h, *o| {
+            o.* = .{ .height = h, .count = 0, .total = zero32 };
+            for (vs) |v| {
+                if (v.height > h) break;
+                o.count += v.count;
+                xorInto(&o.total, v.xor);
+            }
+        }
+        return .{ .span = sp, .totals = out };
+    }
+
+    /// The topic's transactions folded into its block value at `height` (`<app>/mined/<t>/<h10>/`, the
+    /// `in: true` rows), in block order (offset), with the block they name.
+    pub fn minedAt(self: *State, t: []const u8, height: u32) !struct { block: ?[32]u8, txids: []const [32]u8 } {
+        const a = self.arena;
+        const prefix = try names.minedPrefix(a, self.app, t, height);
+        const Row = struct { offset: u64, txid: [32]u8, block: [32]u8 };
+        var got: std.ArrayList(Row) = .empty;
+        for (try self.rows(prefix)) |r| {
+            if (!(r.record.getBool("in") orelse false)) continue;
+            const txid = txidAfter(r.name, prefix) orelse continue;
+            try got.append(a, .{
+                .offset = r.record.getUint("offset") orelse return error.BadRecord,
+                .txid = txid,
+                .block = hdr.fromHex(r.record.getText("block") orelse return error.BadRecord) catch return error.BadRecord,
+            });
+        }
+        std.mem.sort(Row, got.items, {}, struct {
+            fn lt(_: void, x: Row, y: Row) bool {
+                return x.offset < y.offset;
+            }
+        }.lt);
+        const txids = try a.alloc([32]u8, got.items.len);
+        for (got.items, txids) |r, *o| o.* = r.txid;
+        return .{ .block = if (got.items.len > 0) got.items[0].block else null, .txids = txids };
+    }
+
+    /// The topic's tail as transactions (0.20.0: the sync's `tail` read): those it applied whose heard
+    /// fact does not say mined, in admission order — the judgement's `at`, then the txid. The outputs
+    /// they admitted are what the state's `tailDigest` folds.
     pub fn tailTxids(self: *State, t: []const u8) ![]const [32]u8 {
         const a = self.arena;
-        const tp = try topicPrefix(a, t);
+        const prefix = try names.judgedPrefix(a, self.app, t);
         const Item = struct { at: u64, txid: [32]u8 };
         var items: std.ArrayList(Item) = .empty;
-        for (try self.map("applied").prefixed(tp)) |kv| {
-            if (kv.key.len != tp.len + 32 or kv.value != .cid) return error.BadIndex;
-            const txid = kv.key[tp.len..][0..32].*;
-            if (try self.map("placed").has(kv.key)) continue;
-            const rec = try self.record(kv.value.cid);
-            try items.append(a, .{ .at = rec.getUint("at") orelse 0, .txid = txid });
+        for (try self.rows(prefix)) |r| {
+            const txid = txidAfter(r.name, prefix) orelse continue;
+            if (!verdictIs(r.record, "applied")) continue;
+            if ((try self.chainPlace(txid)) != null) continue;
+            try items.append(a, .{ .at = r.record.getUint("at") orelse 0, .txid = txid });
         }
         std.mem.sort(Item, items.items, {}, struct {
             fn lt(_: void, x: Item, y: Item) bool {
@@ -764,257 +927,54 @@ pub const State = struct {
         return out;
     }
 
-    fn putTips(self: *State, t: []const u8, tail: View, span: ?Span) !void {
-        const tp = try topicPrefix(self.arena, t);
-        if (span == null and tail.count == 0 and std.mem.eql(u8, &tail.digest, &([_]u8{0} ** 32))) {
-            _ = try self.map("tips").remove(tp);
-            return;
-        }
-        var b: std.ArrayList(u8) = .empty;
-        try b.appendSlice(self.arena, &tail.bytes());
-        if (span) |sp| {
-            try b.appendSlice(self.arena, &store_mod.be32(sp.genesis));
-            try b.appendSlice(self.arena, &store_mod.be32(sp.tip));
-        }
-        try self.map("tips").put(tp, .{ .bytes = b.items });
-    }
-
-    /// The topic's root and anchor at `height` (`anchors`: tp ‖ height (u32 BE) → root ‖ anchor), or
-    /// null at a height where it has no mined transaction (0.22.0: rows only there) or outside its span.
-    pub fn anchorAt(self: *State, t: []const u8, height: u32) !?struct { root: [32]u8, anchor: [32]u8 } {
-        const v = (try self.map("anchors").get(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &store_mod.be32(height) }))) orelse return null;
-        const b = if (v == .bytes and v.bytes.len == 64) v.bytes else return error.BadIndex;
-        return .{ .root = b[0..32].*, .anchor = b[32..64].* };
-    }
-
-    /// The heights of the locator (0.22.0): `locatorHeights` over the span (tip, tip-1, tip-2, tip-4 …
-    /// genesis), each taken down to the nearest height the topic keeps an anchor at (one with a mined
-    /// transaction), once each, highest first.
-    pub fn locator(self: *State, t: []const u8, span: Span) ![]const u32 {
-        const a = self.arena;
-        const tp = try topicPrefix(a, t);
-        var out: std.ArrayList(u32) = .empty;
-        for (try locatorHeights(a, span)) |h| {
-            const kv = (try self.map("anchors").floor(try cat(a, &.{ tp, &store_mod.be32(h) }))) orelse continue;
-            if (kv.key.len != tp.len + 4 or !std.mem.startsWith(u8, kv.key, tp)) continue;
-            const x = std.mem.readInt(u32, kv.key[tp.len..][0..4], .big);
-            if (x < span.genesis) continue;
-            if (out.items.len > 0 and out.items[out.items.len - 1] <= x) continue;
-            try out.append(a, x);
-        }
-        return out.items;
-    }
-
-    /// The txids the topic judged that are mined at `height`, in block order (`mined`: tp ‖ height
-    /// (u32 BE) ‖ offset (u64 BE) → txid).
-    pub fn minedAt(self: *State, t: []const u8, height: u32) ![]const [32]u8 {
-        const kvs = try self.map("mined").prefixed(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &store_mod.be32(height) }));
-        const out = try self.arena.alloc([32]u8, kvs.len);
-        for (kvs, out) |kv, *o| o.* = if (kv.value == .bytes and kv.value.bytes.len == 32) kv.value.bytes[0..32].* else return error.BadIndex;
-        return out;
-    }
-
-    /// Where the node has `txid` mined, as its callback last told (`heard`: `mined` with height,
-    /// offset and block — its proof's block on the node's best chain). Null while it is not mined.
-    pub fn chainPlace(self: *State, txid: [32]u8) !?Placed {
-        const h = (try self.heardOf(txid)) orelse return null;
-        return h.place;
-    }
-
-    /// Where the topic has `txid` mined (`placed`: tp ‖ txid → height (u32 BE) ‖ offset (u64 BE) ‖ block hash).
-    fn placedOf(self: *State, t: []const u8, txid: [32]u8) !?Placed {
-        const v = (try self.map("placed").get(try cat(self.arena, &.{ try topicPrefix(self.arena, t), &txid }))) orelse return null;
-        const b = if (v == .bytes and v.bytes.len == 44) v.bytes else return error.BadIndex;
-        return .{ .height = std.mem.readInt(u32, b[0..4], .big), .offset = std.mem.readInt(u64, b[4..12], .big), .block = b[12..44].* };
-    }
-
-    fn tailFold(tail: *View, txid: [32]u8, outs: []const u32, in: bool) void {
-        for (outs) |o| tail.fold(txid, o, in);
-    }
-
-    /// A transaction the topic judged, placed where the chain state has it now: mined (`mined`,
-    /// `placed`; its height's anchors computed again) or in the tail, its admitted outputs `outs`.
-    /// `fresh`: just judged, in neither yet.
-    fn place(self: *State, t: []const u8, txid: [32]u8, outs: []const u32, fresh: bool) !void {
-        const a = self.arena;
-        const cur: ?Placed = if (fresh) null else try self.placedOf(t, txid);
-        const now = try self.chainPlace(txid);
-        if (!fresh) if (cur) |x| if (now) |y| {
-            if (x.height == y.height and x.offset == y.offset and std.mem.eql(u8, &x.block, &y.block)) return;
-        };
-        if (!fresh and cur == null and now == null) return;
-        try self.touchBeat(t);
-        var tips = try self.tipsOf(t);
-        if (cur) |x| try self.dropMined(t, txid, x, &tips.span) else if (!fresh) tailFold(&tips.tail, txid, outs, false);
-        if (now) |y| {
-            const tp = try topicPrefix(a, t);
-            var off: [8]u8 = undefined;
-            std.mem.writeInt(u64, &off, y.offset, .big);
-            try self.map("mined").put(try cat(a, &.{ tp, &store_mod.be32(y.height), &off }), .{ .bytes = try a.dupe(u8, &txid) });
-            try self.map("placed").put(try cat(a, &.{ tp, &txid }), .{ .bytes = try cat(a, &.{ &store_mod.be32(y.height), &off, &y.block }) });
-            try self.markDirty(t, y.height, tips.span);
-            tips.span = if (tips.span) |sp| .{ .genesis = @min(sp.genesis, y.height), .tip = @max(sp.tip, y.height) } else .{ .genesis = y.height, .tip = y.height };
-        } else tailFold(&tips.tail, txid, outs, true);
-        try self.putTips(t, tips.tail, tips.span);
-    }
-
-    /// A judgement removed (a rejection): the transaction out of the topic's mined history, or out
-    /// of its tail.
-    fn unplace(self: *State, t: []const u8, txid: [32]u8, outs: []const u32) !void {
-        var tips = try self.tipsOf(t);
-        if (try self.placedOf(t, txid)) |x| try self.dropMined(t, txid, x, &tips.span) else tailFold(&tips.tail, txid, outs, false);
-        try self.putTips(t, tips.tail, tips.span);
-    }
-
-    /// `txid` out of the topic's `mined` and `placed` at `x`; its height's anchors due again, and the
-    /// span narrowed when that height held nothing else and was an end of it.
-    fn dropMined(self: *State, t: []const u8, txid: [32]u8, x: Placed, span: *?Span) !void {
-        const a = self.arena;
-        const tp = try topicPrefix(a, t);
-        var off: [8]u8 = undefined;
-        std.mem.writeInt(u64, &off, x.offset, .big);
-        _ = try self.map("mined").remove(try cat(a, &.{ tp, &store_mod.be32(x.height), &off }));
-        _ = try self.map("placed").remove(try cat(a, &.{ tp, &txid }));
-        try self.markDirty(t, x.height, span.*);
-        const sp = span.* orelse return;
-        if ((try self.minedAt(t, x.height)).len > 0 or (x.height != sp.genesis and x.height != sp.tip)) return;
-        const all = try self.map("mined").prefixed(tp);
-        if (all.len == 0) {
-            span.* = null;
-            return;
-        }
-        span.* = .{
-            .genesis = std.mem.readInt(u32, all[0].key[tp.len..][0..4], .big),
-            .tip = std.mem.readInt(u32, all[all.len - 1].key[tp.len..][0..4], .big),
-        };
-        if (span.*.?.genesis != sp.genesis) try self.markDirty(t, span.*.?.genesis, sp);
-    }
-
-    fn markDirty(self: *State, t: []const u8, from: u32, old: ?Span) !void {
-        for (self.dirty.items) |*d| if (std.mem.eql(u8, d.topic, t)) {
-            d.from = @min(d.from, from);
-            return;
-        };
-        try self.dirty.append(self.arena, .{ .topic = try self.arena.dupe(u8, t), .from = from, .old = old });
-    }
-
-    /// The anchors of each topic this step placed or removed a mined transaction of, computed again
-    /// from the lowest height it touched to its tip (BRC-136: root(H) over the txids it judged mined
-    /// at H in block order; anchor(H) = sha256d(anchor(H-1) ‖ blockhash(H) ‖ root(H)), anchor(genesis
-    /// - 1) = 32 zero bytes). A row is kept only at a height where the topic has a mined transaction
-    /// (0.22.0, David 2026-11-07): the heights between are folded from the chain's headers (root: 32
-    /// zero bytes), so the anchor at a kept height is BRC-136's; rows outside its span, or at a height
-    /// that holds nothing now, removed.
-    pub fn settleAnchors(self: *State) !void {
-        if (self.dirty.items.len == 0) return;
-        const a = self.arena;
-        const dirty = try a.dupe(@TypeOf(self.dirty.items[0]), self.dirty.items);
-        self.dirty.clearRetainingCapacity();
-        const zero: [32]u8 = .{0} ** 32;
-        for (dirty) |d| {
-            const tp = try topicPrefix(a, d.topic);
-            const span = (try self.tipsOf(d.topic)).span;
-            if (d.old) |old| {
-                for (try self.map("anchors").range(try cat(a, &.{ tp, &store_mod.be32(old.genesis) }), try cat(a, &.{ tp, &store_mod.be32(old.tip), &.{0} }))) |kv| {
-                    const h = std.mem.readInt(u32, kv.key[tp.len..][0..4], .big);
-                    const inside = if (span) |sp| h >= sp.genesis and h <= sp.tip else false;
-                    if (!inside) _ = try self.map("anchors").remove(kv.key);
-                }
-            }
-            const sp = span orelse continue;
-            const h0 = @max(d.from, sp.genesis);
-            if (h0 > sp.tip) continue;
-            // The anchor below `h0`: the kept row nearest under it, folded up through the empty heights.
-            var prev: [32]u8 = zero;
-            var h = sp.genesis;
-            if (h0 > sp.genesis) if (try self.map("anchors").floor(try cat(a, &.{ tp, &store_mod.be32(h0 - 1) }))) |kv| {
-                if (kv.key.len == tp.len + 4 and std.mem.startsWith(u8, kv.key, tp)) {
-                    const below = std.mem.readInt(u32, kv.key[tp.len..][0..4], .big);
-                    if (below >= sp.genesis) {
-                        prev = if (kv.value == .bytes and kv.value.bytes.len == 64) kv.value.bytes[32..64].* else return error.BadIndex;
-                        h = below + 1;
-                    }
-                }
-            };
-            while (h <= sp.tip) : (h += 1) {
-                const at = (try (self.headers orelse return error.NoHeaders).at(h)) orelse return error.UnknownHeader;
-                const txids = if (h < h0) &[_][32]u8{} else try self.minedAt(d.topic, h);
-                const root = try basmRoot(a, txids);
-                prev = anchorStep(prev, at.hash, root);
-                if (h < h0) continue;
-                const key = try cat(a, &.{ tp, &store_mod.be32(h) });
-                if (txids.len > 0)
-                    try self.map("anchors").put(key, .{ .bytes = try cat(a, &.{ &root, &prev }) })
-                else
-                    _ = try self.map("anchors").remove(key);
-            }
-        }
-    }
-
-    /// Each transaction of `txids` the served `topics` judged, placed where the chain state has it
-    /// now (a proof heard: mined; a reorg's: moved; reverted: back in the tail).
-    /// → whether any topic's placement of it moved (0.24.0: a status heard again changes nothing).
-    pub fn settleMined(self: *State, topics: []const []const u8, txid: [32]u8) !bool {
-        var moved = false;
-        for (topics) |t| {
-            const rec = (try self.appliedRecord(t, txid)) orelse continue;
-            const before = try self.placedOf(t, txid);
-            try self.place(t, txid, try uintList(self.arena, rec.getArray("outputsToAdmit")), false);
-            const after = try self.placedOf(t, txid);
-            if ((before == null) != (after == null)) moved = true else if (before) |x| {
-                const y = after.?;
-                if (x.height != y.height or x.offset != y.offset or !std.mem.eql(u8, &x.block, &y.block)) moved = true;
-            }
-        }
-        return moved;
-    }
-
-    /// The topic's blocks with transactions it judged mined in them, from `from` up to `to` (at most
-    /// its tip), at most `limit` of them and at most `max_span` heights looked at: each block's
-    /// height, hash, txids in block order and a compound BUMP over them (BRC-74). `next`: the height
-    /// to go on from (null: none left up to `to`).
+    /// The topic's blocks with transactions folded into its block values, from `from` up to `to`, at
+    /// most `limit` of them and at most `max_span` heights looked at (from the first height at or
+    /// above `from` and its genesis): each block's height, hash, txids in block order (the own mined
+    /// facts, 2.8) and a compound BUMP over them (BRC-74, from the node: plan 3.1 item 2). `next`: the
+    /// height to go on from (null: none left up to `to`).
     pub const MinedBlock = struct { height: u32, block: [32]u8, txids: []const [32]u8, bump: []const u8 };
     pub fn minedBlocks(self: *State, t: []const u8, from: u32, to: u32, limit: usize, max_span: u32) !struct { blocks: []const MinedBlock, next: ?u32 } {
         const a = self.arena;
         var out: std.ArrayList(MinedBlock) = .empty;
-        const span = (try self.tipsOf(t)).span orelse return .{ .blocks = &.{}, .next = null };
-        const last = @min(to, span.tip);
-        var h = @max(from, span.genesis);
-        var looked: u32 = 0;
-        while (h <= last) : (h += 1) {
-            if (out.items.len >= limit or looked >= max_span) return .{ .blocks = out.items, .next = h };
-            looked += 1;
-            const txids = try self.minedAt(t, h);
-            if (txids.len == 0) continue;
-            // One BUMP for the block's txids, selected from the chain's tree nodes (no merges).
+        const vs = try self.filled(t);
+        if (vs.len == 0) return .{ .blocks = &.{}, .next = null };
+        const start = @max(from, vs[0].height);
+        for (vs) |v| {
+            if (v.height < start) continue;
+            if (v.height > to) break;
+            if (out.items.len >= limit) return .{ .blocks = out.items, .next = out.items[out.items.len - 1].height + 1 };
+            if (v.height - start >= max_span) return .{ .blocks = out.items, .next = v.height };
+            const m = try self.minedAt(t, v.height);
+            if (m.txids.len == 0) continue;
+            // One BUMP for the block's txids, selected from the node's tree nodes (no merges).
             const ch = try self.chainRead();
             var bumps = ch.bumps();
-            for (txids) |x| if (try bumps.add(x) != 0) return error.MissingProof; // all of one block
+            for (m.txids) |x| if (try bumps.add(x) != 0) return error.MissingProof; // all of one block
             const path = (try bumps.build())[0];
-            for (path.path[0]) |*l| if (l.hash) |hh| for (txids) |x| if (std.mem.eql(u8, &hh.bytes, &x)) {
+            for (path.path[0]) |*l| if (l.hash) |hh| for (m.txids) |x| if (std.mem.eql(u8, &hh.bytes, &x)) {
                 l.txid = true;
             };
-            const at = (try ch.chain().at(h)) orelse return error.UnknownHeader;
-            try out.append(a, .{ .height = h, .block = at.hash, .txids = txids, .bump = try path.bytes(a) });
+            try out.append(a, .{ .height = v.height, .block = m.block.?, .txids = m.txids, .bump = try path.bytes(a) });
         }
         return .{ .blocks = out.items, .next = null };
     }
 
-    /// Who spent an admitted output, as the topic sees it: the chain's `spent` (the first held
-    /// spender not rejected) joined to the topic's judgement of that spender (whether it retained
-    /// the coin). Null while it is unspent (or not admitted).
+    // ------------------------------------------------------------ reads (views)
+
+    /// Who spent an admitted output, as the topic sees it: the node's `spentBy` (plan 3.1 item 3)
+    /// joined to the topic's judgement of that spender (whether it retained the coin). Null while it
+    /// is unspent (or not admitted).
     pub fn spender(self: *State, t: []const u8, txid: [32]u8, vout: u32) !?struct { txid: [32]u8, retained: bool, judged: bool } {
         const a = self.arena;
-        const tp = try topicPrefix(a, t);
-        const op = store_mod.outpointKey(txid, vout);
-        if (!(try self.map("admitted").has(try cat(a, &.{ tp, &op })))) return null;
+        if (!(try self.admittedOut(t, txid, vout))) return null;
         const ch = try self.chainRead();
         const sp = (try ch.spentBy(txid, vout)) orelse return null;
-        const rc = (try self.map("applied").link(try cat(a, &.{ tp, &sp }))) orelse return .{ .txid = sp, .retained = false, .judged = false };
+        const rec = (try self.appliedRecord(t, sp)) orelse return .{ .txid = sp, .retained = false, .judged = false };
         const raw = (try ch.txRaw(sp)) orelse return error.BadRecord;
         const tx = try Transaction.parse(a, raw);
+        const op = store_mod.outpointKey(txid, vout);
         var retained = false;
-        for ((try self.record(rc)).getArray("coinsToRetain") orelse &.{}) |x| {
+        for (rec.getArray("coinsToRetain") orelse &.{}) |x| {
             if (x != .uint or x.uint >= tx.inputs.len) continue;
             const in = tx.inputs[@intCast(x.uint)];
             retained = retained or std.mem.eql(u8, &store_mod.outpointKey(in.previous_outpoint.txid.bytes, in.previous_outpoint.index), &op);
@@ -1022,22 +982,32 @@ pub const State = struct {
         return .{ .txid = sp, .retained = retained, .judged = true };
     }
 
-    /// An admitted output as a lookup sees it.
+    /// An admitted output as a lookup sees it: `record` its transaction's judgement fact.
     pub const Admitted = struct { topic: []const u8, txid: [32]u8, vout: u32, spent: bool, record: Value };
 
-    /// The outputs admitted into a topic: the unspent ones (the chain's `spent` names no spender),
+    /// The outputs admitted into a topic: the unspent ones (the node's `spentBy` names no spender),
     /// and the spent ones too with `include_spent`, each group in outpoint order.
     pub fn inTopic(self: *State, t: []const u8, include_spent: bool) ![]Admitted {
         const a = self.arena;
-        const tp = try topicPrefix(a, t);
+        const prefix = try names.judgedPrefix(a, self.app, t);
+        var all: std.ArrayList(Admitted) = .empty;
+        for (try self.rows(prefix)) |r| {
+            const txid = txidAfter(r.name, prefix) orelse continue;
+            if (!verdictIs(r.record, "applied")) continue;
+            for (try uintList(a, r.record.getArray("outputsToAdmit"))) |vout| try all.append(a, .{ .topic = t, .txid = txid, .vout = vout, .spent = false, .record = r.record });
+        }
+        std.mem.sort(Admitted, all.items, {}, struct {
+            fn lt(_: void, x: Admitted, y: Admitted) bool {
+                return std.mem.order(u8, &store_mod.outpointKey(x.txid, x.vout), &store_mod.outpointKey(y.txid, y.vout)) == .lt;
+            }
+        }.lt);
         var unspent: std.ArrayList(Admitted) = .empty;
         var spent: std.ArrayList(Admitted) = .empty;
-        for (try self.map("admitted").prefixed(tp)) |kv| {
-            const o = try store_mod.outpointOf(kv.key[tp.len..]);
-            const is_spent = (try (try self.chainRead()).spentBy(o.txid, o.vout)) != null;
-            if (is_spent and !include_spent) continue;
-            const rec = try self.record(if (kv.value == .cid) kv.value.cid else return error.BadIndex);
-            try (if (is_spent) &spent else &unspent).append(a, .{ .topic = t, .txid = o.txid, .vout = o.vout, .spent = is_spent, .record = rec });
+        for (all.items) |x| {
+            var o = x;
+            o.spent = (try (try self.chainRead()).spentBy(x.txid, x.vout)) != null;
+            if (o.spent and !include_spent) continue;
+            try (if (o.spent) &spent else &unspent).append(a, o);
         }
         try unspent.appendSlice(a, spent.items);
         return unspent.items;
@@ -1045,35 +1015,53 @@ pub const State = struct {
 
     /// How `txid` is reachable from what `topics` hold (skein-overlay#4; a want's answer): an output
     /// of it admitted and not taken out by a judgement of the topic (`admitted`), else one admitted
-    /// and retained by the topic's judgement of its spender (`retained`), else named in an
-    /// admittance's `ancillary` (`ancillary`, the first in key order). A coin the topic removed
-    /// does not count; else judged by one of them (0.14.0). Topics in order, outputs in vout order;
-    /// null: none of them.
+    /// and retained by the topic's judgement of its spender (`retained`), else named ancillary by a
+    /// judgement a topic still applies (`ancillary`: that judgement's first admitted output; the first
+    /// by topic, then txid). A coin the topic removed does not count; else judged by one of them
+    /// (0.14.0). Topics in order, outputs in vout order; null: none of them.
     pub fn holds(self: *State, topics: []const []const u8, txid: [32]u8) !?Held {
         const a = self.arena;
         var retained: ?Held = null;
         for (topics) |t| {
-            const key = try cat(a, &.{ try topicPrefix(a, t), &txid });
-            for (try self.map("admitted").prefixed(key)) |kv| {
-                const o = try store_mod.outpointOf(kv.key[key.len - 32 ..]);
-                const held: Held = .{ .txid = txid, .via = .admitted, .topic = t, .outpoint = .{ .txid = o.txid, .vout = o.vout } };
-                const sp = (try self.spender(t, o.txid, o.vout)) orelse return held;
+            const rec = (try self.appliedRecord(t, txid)) orelse continue;
+            for (try uintList(a, rec.getArray("outputsToAdmit"))) |vout| {
+                const held: Held = .{ .txid = txid, .via = .admitted, .topic = t, .outpoint = .{ .txid = txid, .vout = vout } };
+                const sp = (try self.spender(t, txid, vout)) orelse return held;
                 if (!sp.judged) return held;
                 if (sp.retained and retained == null) retained = .{ .txid = txid, .via = .retained, .topic = t, .outpoint = held.outpoint };
             }
         }
         if (retained) |r| return r;
-        for (try self.map("ancillary").prefixed(&txid)) |kv| {
-            const rest = kv.key[32..];
-            if (rest.len < 1 or rest.len != 1 + @as(usize, rest[0]) + 36) return error.BadIndex;
-            const t = rest[1 .. 1 + @as(usize, rest[0])];
-            for (topics) |x| if (std.mem.eql(u8, x, t)) {
-                const o = try store_mod.outpointOf(rest[1 + t.len ..]);
-                return .{ .txid = txid, .via = .ancillary, .topic = x, .outpoint = .{ .txid = o.txid, .vout = o.vout } };
-            };
+        const prefix = try names.ancillaryPrefix(a, self.app, txid);
+        var best: ?Held = null;
+        for (try self.rows(prefix)) |r| {
+            const rest = r.name[prefix.len..];
+            if (rest.len < 66 or rest[rest.len - 65] != '/') continue;
+            const t = rest[0 .. rest.len - 65];
+            const by = hdr.fromHex(rest[rest.len - 64 ..]) catch continue;
+            const x = for (topics) |y| {
+                if (eql(u8, y, t)) break y;
+            } else continue;
+            const rec = (try self.appliedRecord(x, by)) orelse continue;
+            const outs = try uintList(a, rec.getArray("outputsToAdmit"));
+            if (outs.len == 0) continue;
+            const cand: Held = .{ .txid = txid, .via = .ancillary, .topic = x, .outpoint = .{ .txid = by, .vout = outs[0] } };
+            if (best == null or firstInKeyOrder(cand, best.?)) best = cand;
         }
+        if (best) |b| return b;
         for (topics) |t| if (try self.isApplied(t, txid)) return .{ .txid = txid, .via = .judged, .topic = t, .outpoint = null };
         return null;
+    }
+
+    /// The order the ancillary rows were kept in before (topic by length then bytes, then outpoint).
+    fn firstInKeyOrder(x: Held, y: Held) bool {
+        if (x.topic.len != y.topic.len) return x.topic.len < y.topic.len;
+        switch (std.mem.order(u8, x.topic, y.topic)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        }
+        return std.mem.order(u8, &x.outpoint.?.txid, &y.outpoint.?.txid) == .lt;
     }
 };
 
@@ -1291,7 +1279,7 @@ pub fn putRaw(a: Allocator, s: Store, bytes: []const u8) ![]const u8 {
     return out;
 }
 
-// ---------------------------------------------------------------- BEEF out (a lookup's answer), from the chain state
+// ---------------------------------------------------------------- BEEF out (a view's answer), from the node (plan 3.1 item 1)
 
 /// The Atomic BEEF of a transaction the chain holds: its ancestry back to proven transactions.
 pub fn beefFor(ch: *Chain, txid: [32]u8) ![]const u8 {

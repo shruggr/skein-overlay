@@ -30,7 +30,9 @@ pub const sk = struct {
     pub extern "skein" fn on(name: [*]const u8, name_len: u32, func: [*]const u8, func_len: u32) i32;
     /// The event index read (skein 0.5.0): `{name | prefix, after?, limit?, latest?}` → `[{name, place, cid, record}]`.
     pub extern "skein" fn events(q: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
-    /// skein next, step 1 (WP-K5): the `chain` import, frame dag-cbor `{op: "state"}` → `{root: <CID> | null}`.
+    /// The `chain` import (skein next, overlay-facts step 1): the node's facts, frame dag-cbor
+    /// `{op: "events", name | prefix (under "chain/"), after?, limit?, latest?}` → the rows `events`
+    /// answers. Refused in a step and a recheck.
     pub extern "skein" fn chain(frame: [*]const u8, len: u32, out: [*]u8, cap: u32) i32;
 };
 
@@ -77,12 +79,51 @@ fn edgesImpl(_: *anyopaque, arena: std.mem.Allocator, to: []const u8, rel: ?[]co
     const r = rel orelse "";
     return c.store.decodeEdges(arena, try result(arena, sk.edges, .{ to.ptr, @as(u32, @intCast(to.len)), r.ptr, @as(u32, @intCast(r.len)) }));
 }
+/// A fact query as the kernel's `events` and `chain` imports take it: `{name | prefix, latest}`.
+fn factQuery(arena: std.mem.Allocator, q: c.store.FactQuery) ![]u8 {
+    return cbor.encode(arena, .{ .map = try arena.dupe(cbor.Entry, &.{
+        .{ .key = if (q.prefix) "prefix" else "name", .value = .{ .text = q.name } },
+        .{ .key = "latest", .value = .{ .boolean = q.latest } },
+    }) });
+}
+
+/// The rows an `events` (or `chain`) answer carries: `[{name, place, cid, record}]` → each name and record.
+fn factRows(arena: std.mem.Allocator, bytes: []const u8) ![]const c.store.Fact {
+    const rows = try cbor.decode(arena, bytes);
+    if (rows != .array) return error.BadEvents;
+    const out = try arena.alloc(c.store.Fact, rows.array.len);
+    for (rows.array, out) |r, *f| f.* = .{ .name = r.getText("name") orelse return error.BadEvents, .record = r.get("record") orelse return error.BadEvents };
+    return out;
+}
+
+/// The instance's facts (the kernel's `events`): in a step the step's own facts too, in a call what is committed.
+fn eventsImpl(_: *anyopaque, arena: std.mem.Allocator, q: c.store.FactQuery) anyerror![]const c.store.Fact {
+    const qb = try factQuery(arena, q);
+    return factRows(arena, try result(arena, sk.events, .{ qb.ptr, @as(u32, @intCast(qb.len)) }));
+}
+fn emitImpl(_: *anyopaque, arena: std.mem.Allocator, fact: Value) anyerror!void {
+    _ = try emitEvent(arena, fact);
+}
 var dummy: u8 = 0;
 
 /// The record store through the `skein` get/put/putblock/keep imports: the
-/// bitcoin blocks held are kept, so their links are the kernel's edges (#42).
+/// bitcoin blocks held are kept, so their links are the kernel's edges (#42); the instance's facts
+/// through `events` and `emit`.
 pub fn store() c.store.Store {
-    return .{ .ptr = &dummy, .getFn = getImpl, .putFn = putImpl, .putBlockFn = putBlockImpl, .keepFn = keepImpl, .edgesFn = edgesImpl };
+    return .{ .ptr = &dummy, .getFn = getImpl, .putFn = putImpl, .putBlockFn = putBlockImpl, .keepFn = keepImpl, .edgesFn = edgesImpl, .eventsFn = eventsImpl, .emitFn = emitImpl };
+}
+
+/// The node's facts through the `chain` import (a query under `chain/`).
+fn chainEventsImpl(_: *anyopaque, arena: std.mem.Allocator, q: c.store.FactQuery) anyerror![]const c.store.Fact {
+    return factRows(arena, try chainEvents(arena, try factQuery(arena, q)));
+}
+
+/// The NODE's store, for a view (plan 3.2 item 3): its facts through the `chain` import, its blocks
+/// through `get` (in a call the instance's, then the node's set); what a view puts stays in the
+/// call. No edges, no keeping, no emit. skein-sdk `chain.state.State.init(a, nodeStore(), network,
+/// "chain")` reads the node over it. Never in a step (the import is refused there).
+pub fn nodeStore() c.store.Store {
+    return .{ .ptr = &dummy, .getFn = getImpl, .putFn = putImpl, .putBlockFn = putBlockImpl, .eventsFn = chainEventsImpl };
 }
 
 /// The step's input record (kernel-zig scheduler.zig stepBody).
@@ -205,22 +246,17 @@ pub fn events(a: std.mem.Allocator, query: Value) !Value {
     return cbor.decode(a, try result(a, sk.events, .{ q.ptr, @as(u32, @intCast(q.len)) }));
 }
 
-/// The chain state an unlogged read stands on (skein next, step 1, WP-O2): the `chain` import with
-/// `{op: "state"}` → the root CID of the chain state record, or null (no chain state yet). In an
-/// instance with no app `chain` the kernel's chain service answers it (the install's node, its current
-/// state); with one, the instance's own head `chain/state`. Allowed in a row's check at CHECK, a read
-/// row's handler and calls nested in either; refused in a step and a recheck (a step reads only what
-/// its instance holds). Not recorded. The twin of skein-sdk `lib/sk.zig` `chainRoot` (this package's
-/// `sk` is its own vm.zig).
-pub fn chainRoot(a: std.mem.Allocator) !?[]const u8 {
-    const q = try cbor.encode(a, .{ .map = &.{.{ .key = "op", .value = .{ .text = "state" } }} });
-    const ans = try cbor.decode(a, try result(a, sk.chain, .{ q.ptr, @as(u32, @intCast(q.len)) }));
-    const root = ans.get("root") orelse return badChainAnswer("chain: bad answer (no root)");
-    return switch (root) {
-        .null => null,
-        .cid => |cv| cv,
-        else => badChainAnswer("chain: bad answer (root is not a CID)"),
-    };
+/// The node's facts (skein next, overlay-facts step 1): the `chain` import with the dag-cbor query
+/// `q` (`{name | prefix, after?, limit?, latest?}`, names under `chain/`), sent as `{op: "events",
+/// …q}` → the answer's bytes (the rows `events` answers). In an instance with no app `chain` the
+/// kernel's chain service answers it (the install's node); with one, its own facts. Allowed in a
+/// row's check at CHECK, a read row's handler and calls nested in either; refused in a step and a
+/// recheck (a step reads only what its instance holds). Not recorded.
+pub fn chainEvents(a: std.mem.Allocator, q: []const u8) ![]u8 {
+    const qv = try cbor.decode(a, q);
+    if (qv != .map) return badChainAnswer("chain: a query is a map");
+    const frame = try cbor.encode(a, .{ .map = try std.mem.concat(a, cbor.Entry, &.{ &.{.{ .key = "op", .value = .{ .text = "events" } }}, qv.map }) });
+    return result(a, sk.chain, .{ frame.ptr, @as(u32, @intCast(frame.len)) });
 }
 
 fn badChainAnswer(text: []const u8) error{ImportFailed} {

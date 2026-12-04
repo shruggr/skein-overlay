@@ -1,5 +1,25 @@
 # skein-overlay
 
+> **0.30.0 (skein next, the overlay on facts, 2026-12-04).** This note supersedes what follows where they
+> differ (the state record, its maps, the heads, the anchors).
+>
+> - **No maps, no heads.** The overlay keeps no `<app>/state`, `<app>/topics` or `<app>/lookups` (the
+>   kernel's `<app>/app` is still read). Every write is a fact under the app's name; every read is the
+>   kernel's `events` (by name or prefix, the latest of each; a step sees its own facts). A later fact
+>   replaces the earlier one; nothing is taken away. The registered sets are the facts
+>   `<app>/topic/registered/<topic>` `{active, program}` and `<app>/lookup/registered/<service>`
+>   `{active, program, topics?}`. The full list of facts: docs/OVERLAY.md's top note, `src/state.zig`.
+> - **Own copy of the node's word.** `<app>/heard/<txid>` (the change as the node sent it) and
+>   `<app>/mined/<topic>/<height>/<txid>`; every fold is decided from the own fact's previous value and
+>   the change. A step never reads the node; a view reads the node's facts through the `chain` import
+>   only for a BEEF's merkle paths, `/admitted`'s BUMP and outside spends.
+> - **Anchors → totals.** Per topic and block `<app>/sync/<topic>/block/<height>` `{height, block,
+>   count, xor}`; the state fact is `<app>/topic/state/<topic>` `{view: {count, digest}, mined: {count,
+>   total}, tailDigest, tailCount}` (no `tipHeight` / `tipAnchor`). The read `/overlay/anchors` is now
+>   `/overlay/totals` (`?topic=&heights=` → `{topic, genesisHeight?, tipHeight?, totals: [{height,
+>   count, total (hex)}]}`); the sync `locator` frame carries `[{height, count, total: bytes(32)}]` and
+>   the answer's `agreedHeight` is the highest height whose (count, total) equals ours.
+
 > **0.29.0 (skein next, the host's network side N2, David 2026-12-03): facts, not declarations.**
 > This note supersedes what follows where they differ ("Beats", "Register a topic", the configured
 > topics and lookups, `config.overlay.market` / `.validator` / `.terms`).
@@ -13,7 +33,7 @@
 >   program: "topic-chain-demo"}`, `{service: "ls_demo", program: "lookup-demo", topics: ["tm_demo"]}`.
 > - **The facts the host follows** ("Skein next is all about standardizing communication to events"):
 >   `<app>/topic/registered/<topic>` `{active}` (register / deregister, when the set changes);
->   `<app>/topic/state/<topic>` `{view: {count, digest}, tipHeight?, tipAnchor?, tailDigest}` (the
+>   `<app>/topic/state/<topic>` `{view: {count, digest}, tipHeight?, tipAnchor?, tailDigest}` (0.30.0: `{view, mined, tailDigest, tailCount}`; the
 >   register step, then every step that changes it); `<app>/lookup/registered/<service>` `{active}`;
 >   `<app>/lookup/state/<service>` `{body}` (only when its program supplies a body: fn `beat` at the
 >   register, a hook's answer later); and, as before, the admission verdict `<app>/topic/tx/<txid>`.
@@ -92,7 +112,7 @@ The overlay services engine for a [skein](https://github.com/shruggr/skein),
 as an app: BRC-22 submit and BRC-24 lookup, served by the instance's own
 front door, with topic managers and lookup services as programs the engine
 calls. It is also a Zig package: an overlay of your own depends on it for
-the topic and lookup contracts. Version **0.29.0** (see the note at the top).
+the topic and lookup contracts. Version **0.30.0** (see the notes at the top).
 
 ## What it is
 
@@ -688,7 +708,7 @@ the anchors and answers the sync protocol's frames (0.15.0).
 
 | | |
 |---|---|
-| this app and package | 0.29.0 (local `next`; not tagged) |
+| this app and package | 0.30.0 (local `next`; not tagged) |
 | skein-sdk | v0.22.1, by tag URL and hash in `build.zig.zon` (modules `chain` and, for the engine, `sk`; bsvz comes through it) |
 | requires | `chain/1` (shruggr/skein-chain 0.12.1: its `ingest` as an in-VM call; its facts `chain/tx/<txid>` {pending, mined, rejected; seen only after a reorg}; a proof after a rejection is `mined`) |
 | skein | 0.6.1 or later (the host submits fetched BEEFs as the submit message; 0.25.1) (the event index, 0.5.0; a thread resting on a name, 0.5.4); the engine and the chain app installed as apps (a genesis program's record names no app, and emits no fact); skein's equivs pin this repo by commit |

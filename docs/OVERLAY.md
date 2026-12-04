@@ -1,4 +1,42 @@
-# Overlay services in the VM (0.28.0)
+# Overlay services in the VM (0.30.0)
+
+> **skein-overlay 0.30.0 (skein next, the overlay on facts, 2026-12-04).** The overlay keeps NO maps and
+> NO heads of its own: `<app>/state`, `<app>/topics`, `<app>/lookups` are gone (`<app>/ls_<index>` goes with
+> the lookup step). Every write is a FACT the step emits under the app's name; every read is the
+> kernel's `events` (one name, or every name a prefix starts; the latest of each), which in a step sees
+> the step's own facts too. A later fact of a name replaces the earlier one; nothing is taken away.
+> Heights and vouts in names are 10 digits; txids hex, display order. The facts (`src/state.zig`):
+>
+> | fact | record | what |
+> |---|---|---|
+> | `<app>/topic/registered/<t>` | `{active, program}` | the served topics: the set itself |
+> | `<app>/lookup/registered/<s>` | `{active, program, topics?}` | the served lookup services |
+> | `<app>/judged/<t>/<txid>` | `{verdict: applied \| declined, outputsToAdmit?, coinsToRetain?, coinsRemoved?, at?, tx?}` | topic t's judgement; a rejection unwound is one `declined` |
+> | `<app>/consumed/<t>/<txid>.<vout>/<spender>` | `{by: true \| false}` | an input of a transaction t applied (`false`: no longer) |
+> | `<app>/ancillary/<x>/<t>/<txid>` | `{}` | t's judgement of txid named x ancillary |
+> | `<app>/context/<txid>` | `{submission: <txid hex>, record: <CID>}` | the walk that judged it (`record` the context record) |
+> | `<app>/heard/<txid>` | the node's change as sent: `{status, reason?, by?, height?, block?, offset?}` | the overlay's one copy of what the node last told |
+> | `<app>/mined/<t>/<height>/<txid>` | `{in: true, block, offset}` \| `{in: false}` | t's transaction folded into (out of) its block |
+> | `<app>/sync/<t>/block/<height>` | `{height, block?, count, xor: bytes(32)}` | per block: how many of t's transactions and the XOR of their txids (internal order) |
+> | `<app>/topic/state/<t>` | `{view: {count, digest}, mined: {count, total}, tailDigest, tailCount}` | the topic's state, emitted at the end of a step that changed it |
+>
+> Every fold is decided from the own `heard` fact's previous value and the change; a reorg's `seen`
+> carries no height or block, so the unfold reads the block from the own fact. A STEP never reads the
+> node (no header, no chain state; `chainRead` refuses `NoChainInStep`). A VIEW reads the node's facts
+> through the `chain` import (skein-sdk `chain.state.State` over it) for three things only: a BEEF's
+> merkle paths (lookup answers, `/holds`, the sync `tx` frame), the BUMP of `/admitted`, and outside
+> spends (`spender`, `inTopic`).
+>
+> **Anchors → totals.** The anchors and BRC-136's fold are gone (and `tipHeight` / `tipAnchor` in the
+> state fact). The read row `/overlay/anchors` is now `/overlay/totals`: `?topic=` (served), `?heights=` a
+> comma list (none: the locator's heights — tip, tip-1, tip-2, tip-4 … genesis, each taken down to
+> the nearest height with a non-empty block value) → `{topic, genesisHeight?, tipHeight?, totals:
+> [{height, count, total}]}`, in the order asked: `count` the topic's transactions mined at heights up
+> to it, `total` the XOR of their txids, hex of 32 bytes (internal order; zero for count 0). The sync
+> frame `locator` is `{kind: "locator", topic, locator: [{height, count, total: bytes(32)}]}` →
+> `{kind: "locator", topic, genesisHeight?, tipHeight?, agreedHeight?}`: agreed is the highest
+> height whose (count, total) equals ours. Where this file below speaks of the state record, its maps,
+> heads or the anchors, it describes what is gone.
 
 > **skein-overlay 0.29.0 (skein next N2, 2026-12-03):** served = registered (the configuration names no
 > topic or lookup); the host follows the facts `<app>/topic/registered/<topic>`, `<app>/topic/state/<topic>`,
@@ -739,7 +777,7 @@ when the chain state it depended on changes.
 the chain app (pending in another submission) is not answered: the first
 submission's thread answers only its own submitter.
 
-## The state: `<app>/state`
+## The state: `<app>/state` (gone in 0.30.0: the overlay's own facts, top note)
 
 ```
 {kind: "overlay-state", maps: {admitted, applied, pending, views, ancillary, mined, placed, anchors, tips}}
@@ -835,7 +873,7 @@ spend in its admitted lists). A coin the topic removed does not count. The
 read `/holds` answers it, with the chain state's Atomic BEEF of the
 transaction ("The wire", below).
 
-### Anchors (0.14.0, shruggr/skein#150)
+### Anchors (0.14.0, shruggr/skein#150; gone in 0.30.0: the totals, top note)
 
 BRC-136's construction, per topic. `root(H)` is the merkle root over the
 txids the topic judged (an `applied` record) that the chain state has
@@ -1473,7 +1511,7 @@ overlay apps.
 | `GET /listTopicManagers`, `/listLookupServiceProviders` | read | `listTopicManagers`, `listLookupServiceProviders` | | `{name: {name, shortDescription, iconURL?, version?, informationURL?}}`: each configured topic's or service's fn `metadata` |
 | `GET /getDocumentationForTopicManager?manager=`, `/getDocumentationForLookupServiceProvider?lookupService=` | read | `topicDocumentation`, `lookupDocumentation` | | `text/markdown`: its fn `documentation`; 400 if not configured |
 | `GET /holds?txid=` | read | `holds` | `txid` hex | `{txid, tx: {"/": <tx CID hex>}, via: "admitted" \| "retained" \| "ancillary" \| "judged", outpoint?: {txid, vout}, beef?: hex}` ("Holds", above; for `ancillary` the outpoint is the admitted output naming it, for `judged` none; `beef` the chain state's Atomic BEEF of the transaction, absent when it cannot be built), or `{}`; 400 for a txid that is not hex (skein-overlay#4) |
-| `GET /anchors?topic=&heights=` | read | `anchors` | a served topic; `heights` a comma list (none: the locator's — tip, tip-1, tip-2, tip-4, tip-8 … then genesis) | `{topic, genesisHeight, tipHeight, anchors: [{height, anchor (hex, internal order)}]}` for the heights in the span, in the order named; `{topic, anchors: []}` before anything is mined; 400 for a topic not served (0.14.0) |
+| `GET /totals?topic=&heights=` | read | `totals` | a served topic; `heights` a comma list (none: the locator's — tip, tip-1, tip-2, tip-4, tip-8 … then genesis, each down to the nearest height with a block value) | `{topic, genesisHeight?, tipHeight?, totals: [{height, count, total (hex, internal order)}]}` in the order named; `{topic, totals: []}` before anything is mined; 400 for a topic not served or a height that is not one (0.30.0; was `/anchors`, 0.14.0) |
 | `GET /admitted?topic=&fromHeight=&toHeight=&limit=` | read | `admitted` | a served topic; heights (default genesis, tip); `limit` blocks (default and most 1 000) | `{topic, blocks: [{height, blockHash, txids, bump}], nextHeight}`: the heights with transactions the topic judged, txids in block order (hex, display order), `bump` a compound BUMP over them (BRC-74, hex); at most 10 000 heights looked at; `nextHeight` where to go on, `null` when none is left (0.14.0) |
 
 **A submit is the one write**, and only when a topic takes the transaction

@@ -1,7 +1,7 @@
 //! overlay: the overlay engine (issues #36, #50, #57; re-split by skein #79; skein next, SPEC.md
 //! section 7; step 1, WP-O1, WP-O2, WP-O4). Called, it is the overlay's checks and reads (routes.zig:
 //! `admits` — the check on the submit and sync rows —, the answer reads `submitted` and `synced`, the listings and
-//! documentation, `holds`, `anchors`, `admitted`, the sync read, `lookup`) and the registrations by
+//! documentation, `holds`, `totals`, `admitted`, the sync read, `lookup`) and the registrations by
 //! call; stepped, it is:
 //!
 //!   event overlay/chain       handler `heard` (the node's callback, service `chain`; WP-O1): the
@@ -23,18 +23,18 @@
 //! `beacon` or their ends), no `rebeat`, no configured declarations: what is served is what root
 //! registered; announcing it is the host's.
 //!
-//! The state is the overlay's own, under its app's name (state.zig: `<app>/state`). A step reads
-//! nothing of the node's chain state (WP-O1: `loadStep`); a read may (`load`). The topics and lookup
-//! services are the ones registered under `<app>/topics` and `<app>/lookups` (config.zig), read at
+//! The state is the overlay's own facts, under its app's name (state.zig; skein next, overlay on
+//! facts: no head, no map). A step reads nothing of the node (WP-O1: `loadStep`); a read may, for
+//! the three things of plan 3.1 (`load`). The topics and lookup services are the ones whose
+//! `<app>/topic/registered/…` and `<app>/lookup/registered/…` facts are active (config.zig), read at
 //! every step and call; `config.overlay` names none (0.29.0).
 //!
 //! Every step keeps its result record; a request handler prints its answer, the others the record's CID:
 //!
 //!   {kind: "overlay-result", op: "heard", event, txid, heard, admitted?, steak?,
-//!    admissions?, unapplied?, states?, refs, state}
-//!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed, topics?}
-//!   {kind: "overlay-result", op: "registerLookup" | "deregisterLookup", service, active, changed,
-//!    lookups?}
+//!    admissions?, unapplied?, states?, refs}
+//!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed}
+//!   {kind: "overlay-result", op: "registerLookup" | "deregisterLookup", service, active, changed}
 //!   {kind: "overlay-result", op, error}                         refused
 const std = @import("std");
 const c = @import("chain");
@@ -71,21 +71,14 @@ const cids = registry.cids;
 const hexes = registry.hexes;
 const steakOf = registry.steakOf;
 
-/// The state facts a step raises (0.29.0): `<app>/topic/state/<topic>` for each registered topic whose
-/// state it changed (state.zig `beatChanges`), and `<app>/lookup/state/<service>` for each registered
-/// lookup service a hook gave a new body (the last per service). → how many.
+/// The state facts a step raises (0.29.0; plan 4.2): `<app>/topic/state/<topic>` for each topic whose
+/// state it changed (state.zig `emitStates`: a served topic is a registered one), and
+/// `<app>/lookup/state/<service>` for each registered lookup service a hook gave a new body (the last
+/// per service). → how many.
 pub fn emitStates(a: Allocator, step: Value, st: *@import("state.zig").State) !usize {
-    const changes = try st.beatChanges();
-    if (changes.len == 0 and st.lookup_beats.items.len == 0) return 0;
-    const s = vm.store();
+    var n = try st.emitStates();
+    if (st.lookup_beats.items.len == 0) return n;
     const app = calls.appOf(step);
-    const troot = try vm.head(a, try topics.headName(a, app));
-    const tl = try topics.entriesOf(a, if (troot) |r| try s.getValue(a, r) else null);
-    var n: usize = 0;
-    for (try topics.stateEvents(a, app, tl, changes)) |e| {
-        _ = try vm.emitEvent(a, e);
-        n += 1;
-    }
     for (try lookups.stateEvents(a, app, try lookupNames(a, step), st.lookup_beats.items)) |e| {
         _ = try vm.emitEvent(a, e);
         n += 1;
@@ -93,7 +86,7 @@ pub fn emitStates(a: Allocator, step: Value, st: *@import("state.zig").State) !u
     return n;
 }
 
-/// The registered lookup services' names (`<app>/lookups`).
+/// The registered lookup services' names (their facts).
 fn lookupNames(a: Allocator, step: Value) ![]const []const u8 {
     return registry.lookupNames(a, ev_.effects(), step);
 }
@@ -112,19 +105,19 @@ fn run(a: Allocator) anyerror!void {
 }
 
 /// The node's callback (WP-O1): the event row `overlay/chain`'s handler, args `{fn: "heard", event:
-/// <the event record's CID>, box}` (skein-chain WP-C1's record; its blocks the instance's). The
-/// overlay's state loaded with no chain state and the header map at the root the event names
-/// (`headers`), the event heard (submit.zig `heard`), the state saved, the result kept.
+/// <the event record's CID>, box}` (skein-chain 0.15.0 `shape.watchEventOf`; its blocks the
+/// instance's). The overlay's state read from its own facts (no node), the event heard (submit.zig
+/// `heard`), the state facts emitted, the result kept.
 fn heardStep(a: Allocator, step: Value, args: Value) !void {
     const ec = args.getCid("event") orelse return error.BadInput;
     const ev = try vm.store().getValue(a, ec);
-    var loaded = try ev_.loadStep(a, step, ev.getCid("headers"));
-    loaded.st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(), .st = &loaded.st, .in = step };
+    var st = try ev_.loadStep(a, step);
+    st.now = @intCast(step.getUint("at") orelse return error.BadInput);
+    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(), .st = &st, .in = step };
     const done = try submit.heard(cx, ev);
     var fields: std.ArrayList(cbor.Entry) = .empty;
     try fields.append(a, .{ .key = "event", .value = .{ .cid = ec } });
-    return steppedTail(a, step, &loaded, "heard", done, &fields);
+    return steppedTail(a, step, &st, "heard", done, &fields);
 }
 
 /// A registration's request (role root): body dag-cbor `{topic, program}`, `{topic}`, `{service,
@@ -156,11 +149,10 @@ fn registrationStep(a: Allocator, step: Value, args: Value, func: []const u8) !v
     return vm.answer(a, try routes.cborAnswer(a, if (done.refused != null) 400 else 200, ans));
 }
 
-/// A step that admitted (or acted on a fact) ended: the records kept, the result record, the facts of
-/// the lookup hooks, the beats, the state saved.
-fn steppedTail(a: Allocator, step: Value, loaded: anytype, op: []const u8, done: submit.Stepped, fields: *std.ArrayList(cbor.Entry)) !void {
+/// A step that admitted (or acted on a fact) ended: the records kept, the result record, the state facts.
+fn steppedTail(a: Allocator, step: Value, st: *@import("state.zig").State, op: []const u8, done: submit.Stepped, fields: *std.ArrayList(cbor.Entry)) !void {
     try steppedFields(a, done, fields);
-    return savedTail(a, step, loaded, op, fields);
+    return savedTail(a, step, st, op, fields);
 }
 
 /// What a step admitted, for its result record — the records it wrote kept.
@@ -197,14 +189,10 @@ pub fn steppedFields(a: Allocator, done: submit.Stepped, fields: *std.ArrayList(
     }
 }
 
-/// The step's state facts emitted, the answers listed, the state saved, the result kept.
-fn savedTail(a: Allocator, step: Value, loaded: anytype, op: []const u8, fields: *std.ArrayList(cbor.Entry)) !void {
-    const s = vm.store();
-    const states = try emitStates(a, step, &loaded.st);
+/// The step's state facts emitted, the result kept.
+fn savedTail(a: Allocator, step: Value, st: *@import("state.zig").State, op: []const u8, fields: *std.ArrayList(cbor.Entry)) !void {
+    const states = try emitStates(a, step, st);
     if (states > 0) try fields.append(a, .{ .key = "states", .value = .{ .uint = states } });
-    const new_state = try loaded.st.save();
-    if (loaded.head == null or !eql(u8, loaded.head.?, new_state)) try vm.advance(try ev_.stateHead(a, step), new_state);
-    try fields.append(a, .{ .key = "state", .value = .{ .cid = new_state } });
-    _ = try vm.finish(a, s, try resultRecord(a, op, fields.items));
+    _ = try vm.finish(a, vm.store(), try resultRecord(a, op, fields.items));
 }
 

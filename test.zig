@@ -1,20 +1,23 @@
-//! The overlay natively (#36, #50; re-split by skein #79; step 1, WP-O1), as the engine runs it,
-//! with the install's chain node standing in (`Node`: skein-chain WP-C1's register and its events,
-//! through the SDK's chain state over the node's own set and the host chain's set). A registration
-//! (`take`) is the node recording the BEEF, its fan-out telling this instance what moved, then the
-//! register handler's event listing the transactions newly watched; a later word of the node
-//! (`chainStatus`, a proof, a reorg) reaches the overlay as one event (`hear`, `answer`). Every event
-//! is delivered as the kernel does (WP-K4): its blocks into the instance's own set, then the
-//! callback's step (`submit.heard`) over a STEP's state — the instance's own blocks and the host
-//! chain's headers only, no chain state, no edges. The check `overlay.admits` (WP-O2; WP-O4: it refuses
-//! what a served topic cannot judge) runs over the overlay's own records; the reads run over the node's chain state at the root the `chain` import would give (`state.openRead`,
-//! unlogged); the answer reads `submitted` / `synced` over the overlay's own records. The tm_demo topic and the ls_demo lookup service are
-//! called through a dispatch table in place of the VM's `call`; the facts are recorded. Checked: the
-//! topic runs once per (topic, transaction), at the first event naming it; later events align
-//! (placed, unwound, admitted again); a topic that cannot judge a transaction records nothing for it
-//! (WP-O4: no undecided state); the view digest and the
-//! anchors from the overlay's own records; ls_demo answers from its own map with BEEF that verifies;
-//! the configuration (the app record at `<app>/app`, the genesis defaults without one).
+//! The overlay natively (#36, #50; re-split by skein #79; step 1, WP-O1; skein next, the overlay on
+//! facts), as the engine runs it, with the install's chain node standing in (`Node`: skein-chain's
+//! steps over the SDK's chain state on the node's own facts — `record`, `register`, the subscription
+//! steps on outputs, parents and children — its watch events shaped as skein-chain shape.zig
+//! `changeOf` / `watchEventOf` sends them). A registration (`take`) is the node recording the BEEF and
+//! telling this instance what moved, the register handler's event listing the transactions newly
+//! watched, then the subscription steps the record woke; a later word of the node (`chainStatus`, a
+//! proof, a reorg) reaches the overlay as one event (`hear`, `answer`). Every event is delivered as
+//! the kernel does: its blocks into the instance's own set, then the callback's step (`submit.heard`)
+//! over a STEP's state — the instance's own blocks and facts only, nothing of the node, no edges —
+//! its state facts at the end. The check `overlay.admits` (WP-O2; WP-O4: it refuses what a served
+//! topic cannot judge) runs over the overlay's own facts; the reads have the node's reader (the
+//! `chain` import: BEEF, BUMPs, outside spends; unlogged); the answer reads `submitted` / `synced`
+//! over the overlay's own facts. The tm_demo topic and the ls_demo lookup service are called through
+//! a dispatch table in place of the VM's `call`; the facts are recorded in order. Checked: the topic
+//! runs once per (topic, transaction), at the first event naming it; later events align (placed,
+//! unwound, admitted again); a topic that cannot judge a transaction records nothing for it (WP-O4:
+//! no undecided state); the view digest, the block values and the totals from the overlay's own
+//! facts; ls_demo answers from its own map (until OV-2) with BEEF that verifies; the configuration
+//! (the app record at `<app>/app`, the registered facts).
 const std = @import("std");
 const c = @import("chain");
 const topic = @import("topic");
@@ -118,14 +121,15 @@ fn withFund(a: Allocator, f: Fund, t: Spent) ![]const u8 {
     return beef.serialize(a, .{ .version = beef.V2, .bumps = f.bumps, .entries = try a.dupe(beef.Entry, &.{ f.entry, .{ .txid = t.txid, .format = .raw, .raw = t.raw, .tx = t.tx } }) });
 }
 
-/// The front-door call's world: reads fall through to the store; what is put stays here.
+/// The front-door call's world: reads fall through to the store; what is put stays here; facts are
+/// the store's (a call reads what is committed); a call emits nothing.
 const Overlay = struct {
     inner: Store,
     blocks: std.StringHashMapUnmanaged([]const u8) = .empty,
     arena: Allocator,
 
     fn store(self: *Overlay) Store {
-        return .{ .ptr = self, .getFn = get, .putFn = put, .putBlockFn = putBlock, .keepFn = keep, .edgesFn = edges };
+        return .{ .ptr = self, .getFn = get, .putFn = put, .putBlockFn = putBlock, .keepFn = keep, .edgesFn = edges, .eventsFn = if (self.inner.eventsFn != null) events else null };
     }
     fn get(ptr: *anyopaque, a: Allocator, cid: []const u8) anyerror![]const u8 {
         const self: *Overlay = @ptrCast(@alignCast(ptr));
@@ -151,18 +155,34 @@ const Overlay = struct {
         const self: *Overlay = @ptrCast(@alignCast(ptr));
         return self.inner.edges(a, to, rel);
     }
+    fn events(ptr: *anyopaque, a: Allocator, q: c.store.FactQuery) anyerror![]const c.store.Fact {
+        const self: *Overlay = @ptrCast(@alignCast(ptr));
+        return self.inner.facts(a, q);
+    }
 };
 
 /// A store id's read gate (step1-plan A2), natively: its own blocks, then — reads only — the sets
 /// under it, in order; puts and keeps go to its own. `edges`: its own's (`with_edges`), else none at
-/// all (`NoEdges`: a step of the overlay reads no edges, WP-O1).
+/// all (`NoEdges`: a step of the overlay reads no edges, WP-O1). `facts`: whose facts `events` reads
+/// (the instance's own; null: none); `wire`: where an emit goes (a step's; null: a call emits nothing).
 const Layered = struct {
     own: Store,
     under: []const Store,
     with_edges: bool,
+    facts: ?Store = null,
+    wire: ?*FakeWire = null,
 
     fn store(self: *Layered) Store {
-        return .{ .ptr = self, .getFn = get, .putFn = put, .putBlockFn = putBlock, .keepFn = keep, .edgesFn = if (self.with_edges) edges else null };
+        return .{
+            .ptr = self,
+            .getFn = get,
+            .putFn = put,
+            .putBlockFn = putBlock,
+            .keepFn = keep,
+            .edgesFn = if (self.with_edges) edges else null,
+            .eventsFn = if (self.facts != null) events else null,
+            .emitFn = if (self.wire != null) emit else null,
+        };
     }
     fn get(ptr: *anyopaque, a: Allocator, cid: []const u8) anyerror![]const u8 {
         const self: *Layered = @ptrCast(@alignCast(ptr));
@@ -186,25 +206,60 @@ const Layered = struct {
         const self: *Layered = @ptrCast(@alignCast(ptr));
         return self.own.edges(a, to, rel);
     }
+    fn events(ptr: *anyopaque, a: Allocator, q: c.store.FactQuery) anyerror![]const c.store.Fact {
+        const self: *Layered = @ptrCast(@alignCast(ptr));
+        return self.facts.?.facts(a, q);
+    }
+    fn emit(ptr: *anyopaque, a: Allocator, fact: Value) anyerror!void {
+        const self: *Layered = @ptrCast(@alignCast(ptr));
+        try self.wire.?.emitFact(a, fact);
+    }
 };
 
-/// The step's wire, recorded: the facts emitted (WP-O4: nothing is launched).
+/// The instance's facts, recorded (the kernel's event index as a native test sees it): every fact a
+/// step emits — the overlay's own (state.zig), its verdicts, a lookup's — goes into the instance's
+/// store (`ms`: its `events` read them back, a step its own pending ones too) and this list, in order.
+/// A step that fails writes nothing (`rollback`).
 const FakeWire = struct {
     a: Allocator,
-    /// The facts emitted (0.24.0).
+    ms: *c.store.MemStore,
+    /// The facts emitted, in order.
     facts: std.ArrayList(Value) = .empty,
 
-    fn emit(ctx: *anyopaque, _: Allocator, ev: Value) anyerror!void {
-        const self: *FakeWire = @ptrCast(@alignCast(ctx));
+    fn emitFact(self: *FakeWire, a: Allocator, ev: Value) !void {
+        try self.ms.store().emit(a, ev);
         try self.facts.append(self.a, ev);
+    }
+    fn emit(ctx: *anyopaque, a: Allocator, ev: Value) anyerror!void {
+        const self: *FakeWire = @ptrCast(@alignCast(ctx));
+        try self.emitFact(a, ev);
     }
     fn wire(self: *FakeWire) submit.Wire {
         return .{ .ctx = self, .emitFn = emit };
+    }
+    const Mark = struct { rows: usize, facts: usize };
+    fn mark(self: *FakeWire) Mark {
+        return .{ .rows = self.ms.fact_rows.items.len, .facts = self.facts.items.len };
+    }
+    /// A failed step: its facts taken back (the kernel commits nothing of it).
+    fn rollback(self: *FakeWire, m: Mark) void {
+        for (self.ms.fact_rows.items[m.rows..]) |f| {
+            self.ms.gpa.free(f.name);
+            self.ms.gpa.free(f.record);
+        }
+        self.ms.fact_rows.shrinkRetainingCapacity(m.rows);
+        self.facts.shrinkRetainingCapacity(m.facts);
     }
     /// The facts emitted under `name` (each fact's record).
     fn factsNamed(self: *FakeWire, name: []const u8) []const Value {
         var out: std.ArrayList(Value) = .empty;
         for (self.facts.items) |f| if (std.mem.eql(u8, f.getText("event").?, name)) out.append(self.a, f) catch unreachable;
+        return out.items;
+    }
+    /// The facts emitted whose name `prefix` starts.
+    fn factsUnder(self: *FakeWire, prefix: []const u8) []const Value {
+        var out: std.ArrayList(Value) = .empty;
+        for (self.facts.items) |f| if (std.mem.startsWith(u8, f.getText("event").?, prefix)) out.append(self.a, f) catch unreachable;
         return out.items;
     }
     /// The verdicts emitted about `txid` (`overlay/topic/tx/<txid>`), oldest first.
@@ -217,7 +272,7 @@ const FakeWire = struct {
 };
 
 /// What a registration's callback came to for the BEEF's subject (WP-O1; the test's reading of the
-/// overlay's own records after the node's events were heard): admitted (a topic applied it and took
+/// overlay's own facts after the node's events were heard): admitted (a topic applied it and took
 /// something), unjudged (WP-O4: a served topic recorded nothing for it — it could not judge it — and
 /// none took it), repeated (the node sent nothing new: ERR_KNOWN), rejected (every served topic
 /// judged it and none took it, or the node rejected it).
@@ -226,126 +281,69 @@ const Outcome = enum { admitted, unjudged, repeated, rejected };
 const Taken = struct {
     txid: [32]u8,
     outcome: Outcome,
-    /// What the last callback did (the new-watch event's, else the fan-out's).
+    /// What the callback did (the register handler's event's step, else the last delivered).
     stepped: submit.Stepped,
-    /// The subject's context record (its `pending` record's `event`), if any.
+    /// The subject's context record (its context fact's `event`), if any.
     submission: ?[]const u8 = null,
 };
 
-/// The install's chain node, standing in (skein-chain WP-C1 as built), natively: its own set (the
-/// node's chain state, through the SDK; plan-facts-index step 3: its headers taken by
-/// `State.addHeaders`, as the chain app's `chain/headers` handler takes them — no host chain). One watcher, this instance (`ov/overlay/chain`): the txids it watches, in the
-/// order watched, and what it was last told of each (a change that restates nothing is not told).
+/// This instance's watcher id at the node (`<handle>/<callback>`).
+const watcher_id = "ov/overlay/chain";
+
+/// The install's chain node, standing in (skein-chain 0.15.0 on skein-sdk's chain state over the
+/// node's FACTS, natively): its own store (`ms`: its blocks and facts), each of its steps a fresh
+/// skein-sdk `chain.state.State` over it as the chain app runs one (`ingest`, `applyStatus`,
+/// `addHeaders`, `addWatch`), and what each step tells this instance's watcher shaped as the chain
+/// app shapes it (skein-chain src/shape.zig: `changeOf`, `watchEvents`, `watchEvent`; the record
+/// step's `recordFacts`; the subscription steps `outputs`, `parents`, `children`). The watch events
+/// raised wait in `queue` until the instance hears them (the kernel's delivery, in order).
 const Node = struct {
     a: Allocator,
     ms: *c.store.MemStore,
-    lay: *Layered,
-    root: ?[]const u8 = null,
     now: i64 = 1000,
-    /// The store the node's chain state is loaded over (a counting one in a test; else `lay`).
+    /// The store the node's chain state runs over (a counting one in a test; else its own).
     chain_store: ?Store = null,
-    watched: std.ArrayList([32]u8) = .empty,
-    told: std.ArrayList([]const u8) = .empty,
+    /// The watch events raised for this instance and not yet delivered, in order.
+    queue: std.ArrayList(Value) = .empty,
 
     fn init(a: Allocator) !Node {
         const ms = try a.create(c.store.MemStore);
         ms.* = c.store.MemStore.init(a);
-        const lay = try a.create(Layered);
-        lay.* = .{ .own = ms.store(), .under = &.{}, .with_edges = true };
-        return .{ .a = a, .ms = ms, .lay = lay };
+        return .{ .a = a, .ms = ms };
     }
     fn store(self: *Node) Store {
-        return self.lay.store();
+        return self.ms.store();
     }
-    fn chain(self: *Node) !Chain {
-        var ch = try Chain.load(self.a, self.chain_store orelse self.store(), self.root, .regtest);
+    /// One step's chain state (the chain app's `chain`).
+    fn chain(self: *Node) Chain {
+        var ch = Chain.init(self.a, self.chain_store orelse self.store(), .regtest, "chain");
         ch.now = self.now;
         return ch;
     }
-    /// The node state's `headers` map root (the event's `headers`).
-    fn headersRoot(self: *Node) !?[]const u8 {
-        var ch = try self.chain();
-        return ch.map("headers").root;
-    }
-    /// A run of headers the node takes (step 3: the `chain/headers` event's handler, `State.addHeaders`):
-    /// `from` its first header's height (null: it follows the tip).
-    fn headers(self: *Node, from: ?u32, raws: []const []const u8) !void {
-        var ch = try self.chain();
-        _ = try ch.addHeaders(raws, from);
-        self.root = try ch.save();
-    }
-    /// What the node says of `txid` now, as a change of its event (C1's `changeOf`), `was` the last
-    /// told: mined (height, block, offset), rejected (reason, by), pending — or seen (reorged) when it
-    /// was told mined and is no longer.
-    fn changeOf(self: *Node, ch: *Chain, txid: [32]u8, was: ?Value) !Value {
+
+    /// skein-chain shape.zig `changeOf`: {name: tx/<txid>, txid, tx, status, height?, block?,
+    /// offset?, reason?, by?} — `block` and `offset` for `mined`, from where it is proven.
+    fn changeOf(self: *Node, ch: *Chain, txid: [32]u8, fact: Value) !Value {
         const a = self.a;
         var es: std.ArrayList(cbor.Entry) = .empty;
         try es.appendSlice(a, &.{
+            .{ .key = "name", .value = .{ .text = try c.facts.watchedTx(a, txid) } },
             .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &hdr.toHex(txid)) } },
             .{ .key = "tx", .value = .{ .cid = try a.dupe(u8, &c.store.hashCid(.tx, txid)) } },
+            .{ .key = "status", .value = fact.get("status").? },
         });
-        switch (try ch.status(txid)) {
-            .proven => {
-                const r = (try ch.proofRecord(txid)).?;
-                const block = c.store.bitcoinHash(r.block).?;
-                try es.appendSlice(a, &.{
-                    .{ .key = "status", .value = .{ .text = "mined" } },
-                    .{ .key = "height", .value = .{ .uint = (try ch.proofHeight(txid)).? } }, // proven: its linkage's height is ours
-                    .{ .key = "block", .value = .{ .text = try a.dupe(u8, &hdr.toHex(block)) } },
-                    .{ .key = "offset", .value = .{ .uint = r.pos.offset } },
-                });
-            },
-            .rejected => {
-                const rj = try ch.rejectionOf(txid);
-                try es.appendSlice(a, &.{
-                    .{ .key = "status", .value = .{ .text = "rejected" } },
-                    .{ .key = "reason", .value = .{ .text = if (rj) |x| (if (x.reason.len > 0) x.reason else "rejected") else "rejected" } },
-                });
-                if (rj) |x| if (x.by) |b| try es.append(a, .{ .key = "by", .value = .{ .text = try a.dupe(u8, &hdr.toHex(b)) } });
-            },
-            .unproven => if (was != null and std.mem.eql(u8, was.?.getText("status").?, "mined"))
-                try es.appendSlice(a, &.{
-                    .{ .key = "status", .value = .{ .text = "seen" } },
-                    .{ .key = "reason", .value = .{ .text = "reorged" } },
-                })
-            else
-                try es.append(a, .{ .key = "status", .value = .{ .text = "pending" } }),
-        }
+        if (fact.get("height")) |h| try es.append(a, .{ .key = "height", .value = h });
+        if (std.mem.eql(u8, fact.getText("status").?, "mined")) if (try ch.proofOf(txid)) |p| {
+            try es.append(a, .{ .key = "block", .value = .{ .text = try a.dupe(u8, &hdr.toHex(p.hash)) } });
+            try es.append(a, .{ .key = "offset", .value = .{ .uint = p.pos.offset } });
+        };
+        if (fact.get("reason")) |r| try es.append(a, .{ .key = "reason", .value = r });
+        if (fact.get("by")) |b| try es.append(a, .{ .key = "by", .value = b });
         return .{ .map = es.items };
     }
-    fn toldOf(self: *Node, txid: [32]u8) ?usize {
-        for (self.watched.items, 0..) |w, i| if (std.mem.eql(u8, &w, &txid)) return i;
-        return null;
-    }
-    /// The changes since last told, for every watched transaction whose status moved (the fan-out).
-    fn moved(self: *Node) ![]Value {
-        var out: std.ArrayList(Value) = .empty;
-        var ch = try self.chain();
-        for (self.watched.items, 0..) |t, i| {
-            const was = try cbor.decode(self.a, self.told.items[i]);
-            const now = try self.changeOf(&ch, t, was);
-            const enc = try cbor.encode(self.a, now);
-            if (std.mem.eql(u8, enc, self.told.items[i])) continue;
-            self.told.items[i] = enc;
-            try out.append(self.a, now);
-        }
-        return out.items;
-    }
-    /// Watch `txids` (those not watched yet; parents first): their changes now, for the register's event.
-    fn watch(self: *Node, txids: []const [32]u8) ![]Value {
-        var out: std.ArrayList(Value) = .empty;
-        var ch = try self.chain();
-        for (txids) |t| {
-            if (self.toldOf(t) != null) continue;
-            const now = try self.changeOf(&ch, t, null);
-            try self.watched.append(self.a, t);
-            try self.told.append(self.a, try cbor.encode(self.a, now));
-            try out.append(self.a, now);
-        }
-        return out.items;
-    }
-    /// The node's event record to this watcher (C1's, with the kernel's `kind` and `app`).
-    fn event(self: *Node, changes: []const Value) !Value {
+
+    /// skein-chain shape.zig `watchEventOf`, as the kernel stores it (`kind`, `app` added).
+    fn eventOf(self: *Node, changes: []const Value) !Value {
         const a = self.a;
         var blocks: std.ArrayList(Value) = .empty;
         each: for (changes) |ch| {
@@ -353,26 +351,170 @@ const Node = struct {
             for (blocks.items) |b| if (std.mem.eql(u8, b.cid, t)) continue :each;
             try blocks.append(a, .{ .cid = t });
         }
-        const hr = try self.headersRoot();
         return .{ .map = try a.dupe(cbor.Entry, &.{
             .{ .key = "kind", .value = .{ .text = "event" } },
             .{ .key = "app", .value = .{ .text = "chain" } },
-            .{ .key = "event", .value = .{ .text = "chain/watch/ov/overlay/chain" } },
+            .{ .key = "event", .value = .{ .text = "chain/watch/" ++ watcher_id } },
             .{ .key = "watcher", .value = .{ .text = "ov" } },
             .{ .key = "callback", .value = .{ .text = "overlay/chain" } },
-            .{ .key = "node", .value = .{ .cid = self.root.? } },
-            .{ .key = "headers", .value = if (hr) |h| .{ .cid = h } else .null },
             .{ .key = "changes", .value = .{ .array = try a.dupe(Value, changes) } },
             .{ .key = "blocks", .value = .{ .array = blocks.items } },
         }) };
     }
+
+    fn txidOfFact(f: Value) ?[32]u8 {
+        const name = f.getText("event") orelse return null;
+        if (!std.mem.startsWith(u8, name, "chain/tx/")) return null;
+        return hdr.fromHex(name["chain/tx/".len..]) catch null;
+    }
+
+    /// skein-chain `fanOut` (shape.zig `watchEvents`) for this instance: the status facts `told` of
+    /// transactions it watches, in raise order, as ONE event; none when it watches none of them.
+    fn tell(self: *Node, ch: *Chain, told: []const Value) !void {
+        var changes: std.ArrayList(Value) = .empty;
+        for (told) |f| {
+            const t = txidOfFact(f) orelse continue;
+            if (!(try ch.watches(try c.facts.watchedTx(self.a, t), watcher_id))) continue;
+            try changes.append(self.a, try self.changeOf(ch, t, f));
+        }
+        if (changes.items.len > 0) try self.queue.append(self.a, try self.eventOf(changes.items));
+    }
+
+    /// The subscription steps the status facts `raised` wake, each its own step in turn (skein-chain
+    /// `onOutputs`: the output facts, which no one of this instance watches; `onParents`: each held
+    /// spender re-derived; `onChildren`: each held parent re-derived), and what they raise in turn.
+    fn wake(self: *Node, raised: []const Value) !void {
+        var todo: std.ArrayList(Value) = .empty;
+        try todo.appendSlice(self.a, raised);
+        var i: usize = 0;
+        while (i < todo.items.len) : (i += 1) {
+            const t = txidOfFact(todo.items[i]) orelse continue;
+            var so = self.chain();
+            for (try self.outputEvents(&so, t)) |e| try self.store().emit(self.a, e);
+            var sp = self.chain();
+            for (try sp.spendersOfTx(t)) |child| _ = try sp.reexamine(child);
+            try self.tell(&sp, sp.emitted.items);
+            try todo.appendSlice(self.a, sp.emitted.items);
+            var sc = self.chain();
+            if (try sc.txRaw(t)) |raw| {
+                const tx = try bsvz.transaction.Transaction.parse(self.a, raw);
+                for (tx.inputs) |in| {
+                    const prev = in.previous_outpoint;
+                    if (prev.index == 0xffffffff and std.mem.allEqual(u8, &prev.txid.bytes, 0)) continue;
+                    _ = try sc.reexamine(prev.txid.bytes);
+                }
+            }
+            try self.tell(&sc, sc.emitted.items);
+            try todo.appendSlice(self.a, sc.emitted.items);
+        }
+    }
+
+    /// skein-chain shape.zig `outputEvents` (`liveSpender` per output `t` spends).
+    fn outputEvents(self: *Node, ch: *Chain, t: [32]u8) ![]Value {
+        const a = self.a;
+        var out: std.ArrayList(Value) = .empty;
+        const raw = (try ch.txRaw(t)) orelse return out.items;
+        const tx = try bsvz.transaction.Transaction.parse(a, raw);
+        var seen: std.ArrayList([]const u8) = .empty;
+        each: for (tx.inputs) |in| {
+            const prev = in.previous_outpoint;
+            if (prev.index == 0xffffffff and std.mem.allEqual(u8, &prev.txid.bytes, 0)) continue;
+            const name = try c.facts.outputName(a, "chain", prev.txid.bytes, prev.index);
+            for (seen.items) |n| if (std.mem.eql(u8, n, name)) continue :each;
+            try seen.append(a, name);
+            const last = try ch.store.latest(a, name);
+            const last_state = if (last) |l| l.getText("state") else null;
+            const last_by = if (last) |l| l.getText("spentBy") else null;
+            var live: ?[32]u8 = null;
+            for (try ch.spendersOf(c.store.outpointKey(prev.txid.bytes, prev.index))) |sp| switch (try ch.status(sp)) {
+                .rejected => {},
+                .proven => {
+                    live = sp;
+                    break;
+                },
+                .unproven => if (live == null) {
+                    live = sp;
+                },
+            };
+            var st: []const u8 = undefined;
+            var by: [32]u8 = undefined;
+            if (live) |s| {
+                st = "spent";
+                by = s;
+                if (last_state != null and std.mem.eql(u8, last_state.?, "spent") and last_by != null and std.mem.eql(u8, last_by.?, &hdr.toHex(s))) continue;
+            } else {
+                const lb = last_by orelse continue;
+                if (last_state != null and std.mem.eql(u8, last_state.?, "rolledBack")) continue;
+                st = "rolledBack";
+                by = hdr.fromHex(lb) catch continue;
+            }
+            try out.append(a, .{ .map = try a.dupe(cbor.Entry, &.{
+                .{ .key = "event", .value = .{ .text = name } },
+                .{ .key = "state", .value = .{ .text = st } },
+                .{ .key = "spentBy", .value = .{ .text = try a.dupe(u8, &hdr.toHex(by)) } },
+            }) });
+        }
+        return out.items;
+    }
+
+    /// The chain stage's `record` step (skein-chain `onRecord`): the BEEF recorded, its subject's
+    /// status restated (`recordFacts`: a restatement that changes nothing told to no one), the
+    /// watchers told. → what it came to, and the facts it raised (their subscriptions run after the
+    /// entry's handler: `wake`).
+    fn record(self: *Node, bytes: []const u8) !struct { got: c.state.Ingested, raised: []const Value } {
+        var ch = self.chain();
+        const got = try ch.ingest(bytes);
+        const r = try ch.restate(got.txid);
+        const quiet = r != null and !r.?.changed;
+        const raised = ch.emitted.items;
+        try self.tell(&ch, if (quiet) raised[0 .. raised.len - 1] else raised);
+        return .{ .got = got, .raised = raised };
+    }
+
+    /// The register handler (skein-chain `onRegister`): this instance watches each of `txids`
+    /// (parents first); ONE event listing those newly watched with their status as it stands
+    /// (shape.zig `watchEvent`). → how many it newly watches.
+    fn register(self: *Node, txids: []const [32]u8) !usize {
+        var ch = self.chain();
+        var fresh: std.ArrayList(Value) = .empty;
+        for (txids) |t| {
+            if (!(try ch.addWatch(try c.facts.watchedTx(self.a, t), watcher_id))) continue;
+            try fresh.append(self.a, try self.changeOf(&ch, t, try ch.statusNow(t)));
+        }
+        if (fresh.items.len > 0) try self.queue.append(self.a, try self.eventOf(fresh.items));
+        return fresh.items.len;
+    }
+
+    /// Whether this instance watches `txid`.
+    fn watches(self: *Node, txid: [32]u8) !bool {
+        var ch = self.chain();
+        return ch.watches(try c.facts.watchedTx(self.a, txid), watcher_id);
+    }
+
+    /// A header event's step (skein-chain `onHeaders`, `State.addHeaders`): `from` its first header's
+    /// height (null: it follows the tip).
+    fn headers(self: *Node, from: ?u32, raws: []const []const u8) !void {
+        var ch = self.chain();
+        _ = try ch.addHeaders(raws, from);
+        try self.tell(&ch, ch.emitted.items);
+        try self.wake(ch.emitted.items);
+    }
+
+    /// A proof event's step or a rejection's (skein-chain `onEvent`, `onRejected`: `applyStatus`).
+    fn status(self: *Node, txid: [32]u8, tx_status: []const u8, path: ?[]const u8) !Chain.Outcome {
+        var ch = self.chain();
+        const o = try ch.applyStatus(txid, tx_status, path);
+        try self.tell(&ch, ch.emitted.items);
+        try self.wake(ch.emitted.items);
+        return o;
+    }
 };
 
-/// An instance, natively: the overlay's own store (the instance's set: what the node's events
-/// carried and what its steps put), its heads `overlay/state` and `overlay/ls_demo`, the config, the
-/// programs behind the `call`s, and the install's chain node (`Node`). A step's store reads its own
-/// blocks then the host chain's (the header exception), with no edges and no chain state; a read's
-/// and a check's reads also the node's (an unlogged read).
+/// An instance, natively: the overlay's own store (the instance's set and its facts: what the
+/// node's events carried, what its steps put and emitted), its head `overlay/ls_demo` (ls_demo's
+/// maps, until skein next OV-2), the config, the programs behind the `call`s, and the install's
+/// chain node (`Node`). A step's store reads its own blocks and facts only — no edges, nothing of the
+/// node; a read's state also has the node's chain reader (`load`: plan 3.1's three reads).
 const Instance = struct {
     a: Allocator,
     ms: *c.store.MemStore,
@@ -380,7 +522,6 @@ const Instance = struct {
     node: Node,
     step_lay: *Layered,
     read_lay: *Layered,
-    ov_root: ?[]const u8 = null,
     ls_state: ?[]const u8 = null,
     in: Value,
     now: i64 = 1000,
@@ -393,13 +534,10 @@ const Instance = struct {
     /// `tm_chain_demo`, tm_demo's shipped one for any other — so one instance serves both demo topics.
     identify_: enum { demo, funding, unknown, strict, chain, pair } = .demo,
     calls_: std.StringHashMapUnmanaged(usize) = .empty,
-    /// Transactions a proof linked in a registration whose chain-app `proof` step (skein-sdk 0.21.0
-    /// `settleProven`: double spends, inputs' spent, the broadcast) has not run.
-    unsettled: std.ArrayList([32]u8) = .empty,
     /// The arguments of the lookup's `rejected` hook calls, in order (0.26.0: `givenBack`).
     rejected_args: std.ArrayList(Value) = .empty,
     wire_: *FakeWire,
-    /// The view changes (0.12.0) and lookup beats of the last step.
+    /// The state changes (0.12.0; plan 4.2) and lookup beats of the last step.
     view_changes: []const state.BeatChange = &.{},
     lookup_beats: []const state.LookupBeat = &.{},
     /// A lookup built for the 0.20.4 contract: its answer still hands back `events` (0.27.0 refuses it).
@@ -427,21 +565,21 @@ const Instance = struct {
             .{ .key = "app", .value = .{ .text = "overlay" } },
         }) };
         const wire_ = try a.create(FakeWire);
-        wire_.* = .{ .a = a };
+        wire_.* = .{ .a = a, .ms = ms };
         const node = try Node.init(a);
         const step_lay = try a.create(Layered);
-        // Step 3: the header map a step reads (the node's event's `headers`, bridge B-1) is the node's own.
-        step_lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{node.ms.store()}), .with_edges = false };
+        // WP-O1: a step's store is the instance's own (its blocks and facts); nothing of the node.
+        step_lay.* = .{ .own = ms.store(), .under = &.{}, .with_edges = false, .facts = ms.store(), .wire = wire_ };
         const read_lay = try a.create(Layered);
-        read_lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{node.ms.store()}), .with_edges = false };
+        read_lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{node.ms.store()}), .with_edges = false, .facts = ms.store() };
         return .{ .a = a, .ms = ms, .current = ms.store(), .node = node, .step_lay = step_lay, .read_lay = read_lay, .in = in, .topic_prog = tp, .lookup_prog = lp, .wire_ = wire_ };
     }
 
-    /// A step's store (WP-O1): the instance's own blocks, then the node's (its header map, bridge B-1); no edges.
+    /// A step's store (WP-O1): the instance's own blocks and facts; no edges, nothing of the node.
     fn stepStore(self: *Instance) Store {
         return self.step_lay.store();
     }
-    /// A read's (or a check's) store: own, then the node's.
+    /// A read's (or a check's) store: own blocks, then the node's; the instance's own facts.
     fn readStore(self: *Instance) Store {
         return self.read_lay.store();
     }
@@ -465,7 +603,9 @@ const Instance = struct {
         if (std.mem.eql(u8, program, self.lookup_prog)) {
             try std.testing.expectEqualStrings("overlay", arg.getText("app").?);
             if (std.mem.eql(u8, func, "rejected")) try self.rejected_args.append(self.a, arg);
-            const h = try lookup.handleWith(a, self.ls_spec, self.current, .regtest, self.ls_state, self.node.root, func, arg, self.kernelOf());
+            // A lookup (a read) reads the node through the `chain` import; a hook (a step) does not.
+            const node: ?Store = if (std.mem.eql(u8, func, "lookup")) self.node.store() else null;
+            const h = try lookup.handleWith(a, self.ls_spec, self.current, .regtest, self.ls_state, node, func, arg, self.kernelOf());
             if (h.state) |sc| self.ls_state = sc;
             if (self.old_contract and !std.mem.eql(u8, func, "lookup") and !std.mem.eql(u8, func, "beat")) return .{ .map = try std.mem.concat(a, cbor.Entry, &.{ h.answer.map, &.{.{ .key = "events", .value = .{ .array = &.{} } }} }) };
             return h.answer;
@@ -478,25 +618,26 @@ const Instance = struct {
         const self: *Instance = @ptrCast(@alignCast(ctx));
         return std.mem.concat(self.a, u8, &.{ "call topic-demo.identify: topic: ", topic.missingText(self.a, topic.lastNeeds()) catch return "" }) catch "";
     }
-    /// The kernel a lookup raises and reads its events with (0.27.0), natively: its facts join the
-    /// step's (the FakeWire's, in order); a read sees every fact so far (as skein 0.8.0's own-step read).
+    /// The kernel a lookup raises and reads its events with (0.27.0), natively: its facts are the
+    /// instance's (the FakeWire's, in order); a read sees every fact so far (a step's own included).
     fn kernelOf(self: *Instance) lookup.Kernel {
         return .{ .ctx = self, .emitFn = kEmit, .eventsFn = kEvents };
     }
-    fn kEmit(ctx: *anyopaque, _: Allocator, ev: Value) anyerror!void {
+    fn kEmit(ctx: *anyopaque, a: Allocator, ev: Value) anyerror!void {
         const self: *Instance = @ptrCast(@alignCast(ctx));
-        try self.wire_.facts.append(self.a, ev);
+        try self.wire_.emitFact(a, ev);
     }
     fn kEvents(ctx: *anyopaque, a: Allocator, q: Value) anyerror!Value {
         const self: *Instance = @ptrCast(@alignCast(ctx));
-        const name = q.getText("name") orelse return error.BadQuery;
-        var out: std.ArrayList(Value) = .empty;
-        for (self.wire_.facts.items) |f| if (std.mem.eql(u8, f.getText("event") orelse "", name)) try out.append(a, try mapOf(a, &.{
-            .{ .key = "name", .value = .{ .text = name } },
-            .{ .key = "record", .value = f },
-        }));
-        if ((q.getBool("latest") orelse false) and out.items.len > 1) return .{ .array = out.items[out.items.len - 1 ..] };
-        return .{ .array = out.items };
+        const prefix = q.getText("prefix");
+        const name = prefix orelse q.getText("name") orelse return error.BadQuery;
+        const rows = try self.ms.store().facts(a, .{ .name = name, .prefix = prefix != null, .latest = q.getBool("latest") orelse false });
+        const out = try a.alloc(Value, rows.len);
+        for (rows, out) |r, *o| o.* = try mapOf(a, &.{
+            .{ .key = "name", .value = .{ .text = r.name } },
+            .{ .key = "record", .value = r.record },
+        });
+        return .{ .array = out };
     }
     fn caller(self: *Instance) calls.Caller {
         return .{ .ctx = self, .callFn = callImpl, .errorFn = errorImpl };
@@ -507,48 +648,40 @@ const Instance = struct {
 
     // ------------------------------------------------ the node, standing in
 
+    /// The node's chain state as it stands (the test's reading of it).
     fn chain(self: *Instance) !Chain {
         self.node.now = self.now;
         return self.node.chain();
     }
     fn headers(self: *Instance, raws: []const []const u8) !void {
+        self.node.now = self.now;
         try self.node.headers(null, raws);
     }
     /// A run from a height (a heavier branch from a fork).
     fn headersFrom(self: *Instance, from: u32, raws: []const []const u8) !void {
+        self.node.now = self.now;
         try self.node.headers(from, raws);
     }
     /// The node takes a BEEF from elsewhere (another instance's registration, or what this one never
-    /// watches): → the subject's status. A proof it saves is settled by the chain app's `proof` step
-    /// (skein-sdk 0.21.0), run here right after. Nothing is told to this instance.
+    /// watches): its record step and the subscriptions it wakes. → the subject's status. What it
+    /// tells this instance waits for `hear`.
     fn ingest(self: *Instance, bytes: []const u8) !c.state.Status {
-        var ch = try self.chain();
-        const got = try ch.ingest(bytes);
-        for (ch.linked.items) |l| try ch.settleProven(l.txid);
-        self.node.root = try ch.save();
-        return got.status;
+        self.node.now = self.now;
+        const r = try self.node.record(bytes);
+        try self.node.wake(r.raised);
+        return r.got.status;
     }
-    /// A status (or a proof, "MINED" with its path) reaching the node, and (skein-sdk 0.21.0) the chain
-    /// app's `proof` step for what the path linked. Its watchers are told by `hear`.
+    /// A status (or a proof, "MINED" with its path) reaching the node, and the subscriptions it
+    /// wakes. Its watchers are told by `hear`.
     fn chainStatus(self: *Instance, txid: [32]u8, tx_status: []const u8, path: ?[]const u8) !Chain.Outcome {
-        var ch = try self.chain();
-        const o = try ch.applyStatus(txid, tx_status, path);
-        for (ch.linked.items) |l| try ch.settleProven(l.txid);
-        self.node.root = try ch.save();
-        return o;
-    }
-    /// The chain app's `proof` steps (skein-sdk 0.21.0) for what a registration's proof linked.
-    fn chainSettle(self: *Instance) !void {
-        var ch = try self.chain();
-        for (self.unsettled.items) |t| try ch.settleProven(t);
-        self.unsettled.clearRetainingCapacity();
-        self.node.root = try ch.save();
+        self.node.now = self.now;
+        return self.node.status(txid, tx_status, path);
     }
 
     // ------------------------------------------------ the overlay
 
     /// The public row's check `overlay.admits`, the lenient gate (WP-O2; a call over a write cache of
-    /// its own, dropped afterwards): the overlay's own records only (WP-O3: no chain state — a chain
+    /// its own, dropped afterwards): the overlay's own facts only (WP-O3: nothing of the node — a node
     /// read in the gate fails `NoChainInStep`). null: it passes; else why not.
     fn admits(self: *Instance, bytes: []const u8) !?[]const u8 {
         return switch (try self.gateOf(.{ .bytes = bytes })) {
@@ -557,7 +690,7 @@ const Instance = struct {
         };
     }
     /// The gate over a request body as the check is handed it (WP-O3, routes `loadOwn`): the overlay's
-    /// own state, no chain state; its store the check's (own, then the node's set, then the host chain's).
+    /// own facts; its store the check's (own blocks, then the node's set).
     fn gateOf(self: *Instance, body: Value) !submit.Gate {
         return self.gateIn(body, self.readStore());
     }
@@ -566,7 +699,7 @@ const Instance = struct {
         var ovl = Overlay{ .inner = under, .arena = self.a };
         self.current = ovl.store();
         defer self.current = self.ms.store();
-        var st = try state.State.load(self.a, ovl.store(), self.ov_root, null);
+        var st = state.State.init(self.a, ovl.store(), "overlay");
         st.now = self.now;
         return submit.gate(self.a, self.caller(), &st, self.in, body);
     }
@@ -575,7 +708,7 @@ const Instance = struct {
         var ovl = Overlay{ .inner = self.readStore(), .arena = self.a };
         self.current = ovl.store();
         defer self.current = self.ms.store();
-        var st = try state.State.load(self.a, ovl.store(), self.ov_root, null);
+        var st = state.State.init(self.a, ovl.store(), "overlay");
         st.now = self.now;
         const d = try submit.decodeBytes(self.a, &st, self.topics, bytes);
         return submit.judgeDecoded(self.a, self.caller(), &st, self.in, d, self.topics);
@@ -585,71 +718,88 @@ const Instance = struct {
     fn cx(self: *Instance, st: *state.State) !submit.Ctx {
         return .{ .a = self.a, .caller = self.caller(), .wire = self.wire_.wire(), .st = st, .in = self.in };
     }
-    /// A STEP's state (WP-O1, engine_vm `loadStep`): the instance's own, no chain state (a chain read
-    /// fails `NoChainInStep`), no edges, the header map at `headers`.
-    fn stepLoad(self: *Instance, hroot: ?[]const u8) !state.State {
+    /// A STEP's state (WP-O1, engine_vm `loadStep`): the instance's own facts and blocks, nothing of
+    /// the node (a node read fails `NoChainInStep`), no edges.
+    fn stepLoad(self: *Instance) !state.State {
         self.current = self.stepStore();
-        var st = try state.State.load(self.a, self.current, self.ov_root, null);
-        try st.useHeaders(hroot, .regtest);
+        var st = state.State.init(self.a, self.current, "overlay");
         st.now = self.now;
         return st;
     }
-    /// A READ's state (an unlogged read, the test's assertions): over the node's chain state.
+    /// A READ's state (an unlogged read, the test's assertions): the instance's own facts, with the
+    /// node's chain reader (engine_vm `load`).
     fn load(self: *Instance) !state.State {
         self.current = self.ms.store();
-        var st = try state.openRead(self.a, self.readStore(), self.ov_root, self.node.root, .regtest);
+        var st = state.State.init(self.a, self.readStore(), "overlay");
+        const ch = try self.a.create(Chain);
+        ch.* = try self.chain();
+        st.ch = ch;
         st.now = self.now;
         return st;
     }
 
     /// The node's event delivered (WP-K4 / H7, standing in): its blocks copied from the node's set into
     /// the instance's, the record put (the kernel's), then the callback's step (`submit.heard`) over a
-    /// step's state at the event's headers root. → what the step did.
-    fn deliver(self: *Instance, changes: []const Value) !submit.Stepped {
-        const rec = try self.node.event(changes);
+    /// step's state, its state facts at the end (engine.zig `savedTail`). A step that fails writes no
+    /// fact. → what the step did.
+    fn deliver(self: *Instance, rec: Value) !submit.Stepped {
         for (rec.getArray("blocks").?) |b| try self.ms.store().putBlock(b.cid, try self.node.store().get(self.a, b.cid));
         _ = try self.ms.store().putValue(self.a, rec);
         try self.heard_events.append(self.a, rec);
-        var st = try self.stepLoad(rec.getCid("headers"));
-        const done = try submit.heard(try self.cx(&st), rec);
+        const m = self.wire_.mark();
+        var st = try self.stepLoad();
+        defer self.current = self.ms.store();
+        const done = submit.heard(try self.cx(&st), rec) catch |e| {
+            self.wire_.rollback(m);
+            return e;
+        };
         self.view_changes = try st.beatChanges();
         self.lookup_beats = st.lookup_beats.items;
-        self.ov_root = try st.save();
-        self.current = self.ms.store();
+        _ = try st.emitStates();
         return done;
     }
 
-    /// The node's fan-out for this watcher: one event listing every watched transaction whose status
-    /// moved since it was last told; none when nothing moved. → what the step did, or null.
+    /// Every event the node raised for this instance and it has not heard, delivered in order. →
+    /// what the last step did, or null (none).
     fn hear(self: *Instance) !?submit.Stepped {
-        const changes = try self.node.moved();
-        if (changes.len == 0) return null;
-        return try self.deliver(changes);
+        var last: ?submit.Stepped = null;
+        while (self.node.queue.items.len > 0) {
+            const e = self.node.queue.orderedRemove(0);
+            last = try self.deliver(e);
+        }
+        return last;
     }
 
     /// A registration through `/overlay/submit` or `/overlay/sync` (the kernel's chain service and the
-    /// node's register row, standing in): the node records the BEEF (`State.ingest`; what a proof linked
-    /// settled later, `chainSettle`), its fan-out tells what moved of what this instance watched, then
-    /// the register handler's event lists the transactions newly watched (every one of the BEEF,
-    /// txid-only ones too, parents first) — none: the node's ERR_KNOWN, no event. A refusal by the node
+    /// node's register row, standing in): the chain stage's record step (`Node.record`: what it tells
+    /// of what this instance watched), the register handler's event listing the transactions newly
+    /// watched (every one of the BEEF, txid-only ones too, parents first) — none: the node's ERR_KNOWN
+    /// —, then the subscription steps the record woke; each event heard in order. A refusal by the node
     /// is the error; nothing recorded. → what the callback came to for the subject.
     fn take(self: *Instance, bytes: []const u8) !Taken {
-        var ch = try self.chain();
-        const got = try ch.ingest(bytes);
-        self.node.root = try ch.save();
-        for (ch.linked.items) |l| try self.unsettled.append(self.a, l.txid);
-        try self.recorded.append(self.a, got.txid);
+        self.node.now = self.now;
+        const r = try self.node.record(bytes);
+        try self.recorded.append(self.a, r.got.txid);
         const parsed = try beef.parse(self.a, bytes);
         const sorted = try beef.sorted(self.a, parsed);
         const txids = try self.a.alloc([32]u8, sorted.entries.len);
         for (sorted.entries, txids) |e, *t| t.* = e.txid;
-        var last: ?submit.Stepped = try self.hear();
-        const fresh = try self.node.watch(txids);
-        const subject = got.txid;
-        if (fresh.len > 0) last = try self.deliver(fresh);
-        var out: Taken = .{ .txid = subject, .outcome = .rejected, .stepped = last orelse .{ .txid = subject } };
+        const before = self.node.queue.items.len;
+        const fresh = try self.node.register(txids);
+        try self.node.wake(r.raised);
+        // The register event's step is the one the subject's outcome is read after.
+        var reg_step: ?submit.Stepped = null;
+        var last: ?submit.Stepped = null;
+        var i: usize = 0;
+        while (self.node.queue.items.len > 0) : (i += 1) {
+            const e = self.node.queue.orderedRemove(0);
+            last = try self.deliver(e);
+            if (fresh > 0 and i == before) reg_step = last;
+        }
+        const subject = r.got.txid;
+        var out: Taken = .{ .txid = subject, .outcome = .rejected, .stepped = reg_step orelse last orelse .{ .txid = subject } };
         var st = try self.load();
-        if (fresh.len == 0) out.outcome = .repeated else {
+        if (fresh == 0) out.outcome = .repeated else {
             for (self.topics) |t| if (try st.appliedRecord(t, subject)) |rec| {
                 for ([_][]const u8{ "outputsToAdmit", "coinsToRetain", "coinsRemoved" }) |k| if ((rec.getArray(k) orelse @as([]const Value, &.{})).len > 0) {
                     out.outcome = .admitted;
@@ -661,19 +811,24 @@ const Instance = struct {
                 break;
             };
         }
-        if (try st.pendingRecord(subject)) |p| out.submission = p.getCid("event");
+        if (try st.contextOf(subject)) |p| out.submission = p.event;
         return out;
     }
 
     /// The node's later word on a transaction this instance watches (a proof, a rejection, a reorg),
-    /// heard: the fan-out's event, which must name `txid`. → what the step did.
+    /// heard: every waiting event delivered in order. → what the first step whose event names `txid`
+    /// did (none names it: nothing).
     fn answer(self: *Instance, txid: [32]u8) !submit.Stepped {
-        try std.testing.expect(self.node.toldOf(txid) != null);
-        const changes = try self.node.moved();
-        var named = false;
-        for (changes) |ch| named = named or std.mem.eql(u8, ch.getText("txid").?, &hdr.toHex(txid));
-        if (!named) return .{ .txid = txid };
-        return self.deliver(changes);
+        try std.testing.expect(try self.node.watches(txid));
+        var named: ?submit.Stepped = null;
+        while (self.node.queue.items.len > 0) {
+            const e = self.node.queue.orderedRemove(0);
+            var names_it = false;
+            for (e.getArray("changes").?) |ch| names_it = names_it or std.mem.eql(u8, ch.getText("txid").?, &hdr.toHex(txid));
+            const done = try self.deliver(e);
+            if (names_it and named == null) named = done;
+        }
+        return named orelse .{ .txid = txid };
     }
 
     /// A later status of an admitted transaction, heard.
@@ -681,10 +836,11 @@ const Instance = struct {
         return self.answer(txid);
     }
 
-    /// Whether the overlay keeps a `pending` record of `txid` (an item's context for later events).
+    /// Whether the overlay keeps a context of `txid` (`<app>/context/<txid>`: an item's context for
+    /// later events).
     fn pending(self: *Instance, txid: [32]u8) !bool {
         var st = try self.load();
-        return (try st.pendingRecord(txid)) != null;
+        return (try st.contextOf(txid)) != null;
     }
     /// The served topic's applied judgement of `txid` (the first topic's).
     fn judged(self: *Instance, txid: [32]u8) !struct { outputs_to_admit: []u32, coins_to_retain: []u32 } {
@@ -838,9 +994,12 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         // Its context for the subscription's step (the submission and its event); no thread rests on
         // its `chain/tx`: the engine's app subscribes `chainTx` to it.
         var st = try inst.load();
-        const rec = (try st.pendingRecord(t1.txid)).?;
-        try std.testing.expect(rec.get("undecided") == null);
-        try std.testing.expectEqualSlices(u8, t.submission.?, rec.getCid("event").?);
+        const rec = (try st.contextOf(t1.txid)).?;
+        try std.testing.expectEqualSlices(u8, t.submission.?, rec.event);
+        // The fact `overlay/context/<txid>` {submission, record}: no `undecided`.
+        const cf = (try ms.store().latest(a, try state.names.context(a, "overlay", t1.txid))).?;
+        try std.testing.expect(cf.get("undecided") == null);
+        try std.testing.expectEqualStrings(&hdr.toHex(t1.txid), cf.getText("submission").?);
         // WP-O1: no subscription; what the node said of it is its `heard` row.
         try std.testing.expectEqual(state.HeardStatus.pending, (try st.heardOf(t1.txid)).?.status);
         // The facts — the transaction admitted, its output admitted.
@@ -866,7 +1025,7 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         // Its BEEF verifies against a node that holds only the headers.
         var headers_only = c.store.MemStore.init(std.testing.allocator);
         defer headers_only.deinit();
-        var hc = try Chain.load(a, headers_only.store(), null, .regtest);
+        var hc = Chain.init(a, headers_only.store(), .regtest, "chain");
         _ = try hc.addHeaders(&.{&f.h1}, null);
         var sctx = Chain.SpvCtx{ .st = &hc };
         _ = try c.spv.verify(a, try beef.parse(a, by_topic[0].getBytes("beef").?), .{ .ptr = &sctx, .rootAtFn = Chain.SpvCtx.rootAt, .knownRawFn = Chain.SpvCtx.knownRaw });
@@ -978,7 +1137,7 @@ test "the intake (0.28.0, David 2026-11-11; the chain stage 2026-11-30): admitte
         // broadcast registered); the handler's step called no ingest, admitted, no status delivered.
         try std.testing.expectEqual(rec0 + 1, inst.recorded.items.len);
         var ch = try inst.chain();
-        try std.testing.expect((try ch.broadcastRecord(ta.txid)) != null);
+        try std.testing.expectEqualStrings("pending", (try ch.latestTx(ta.txid)).?.getText("status").?);
         try std.testing.expectEqual(c.state.Status.unproven, try ch.status(ta.txid));
         try std.testing.expect(ok.admitted);
         try std.testing.expectEqual(@as(usize, 1), try inst.lookTopic());
@@ -1088,16 +1247,35 @@ test "every proof places it (0.25.0: none published, no -proof gossip): a reorg'
     try inst.headersFrom(2, &.{ &h2x, &h3x });
     _ = try inst.watched(ta.txid);
     {
+        // Plan 4.4: the reorg's `seen` carries no height or block; the un-fold read the block from the
+        // own heard fact — the block value at 2 folded down to nothing, the mined total empty, the
+        // transaction's outputs back in the tail, its mined fact at 2 {in: false}.
         var st = try inst.load();
-        try std.testing.expect((try st.tipsOf("tm_demo")).span == null); // nothing mined in the topic now
-        try std.testing.expectEqual(@as(u64, 1), (try st.tipsOf("tm_demo")).tail.count);
+        try std.testing.expect((try st.span("tm_demo")) == null); // nothing mined in the topic now
+        const b = try st.beat("tm_demo");
+        try std.testing.expectEqual(@as(u64, 1), b.tail.count);
+        try std.testing.expect(b.mined.eql(.{}));
+        const vs = try st.blockValues("tm_demo");
+        try std.testing.expectEqual(@as(usize, 1), vs.len);
+        try std.testing.expectEqual(@as(u32, 2), vs[0].height);
+        try std.testing.expectEqual(@as(u64, 0), vs[0].count);
+        try std.testing.expectEqual(@as(usize, 0), (try st.minedAt("tm_demo", 2)).txids.len);
+        const m2 = (try ms.store().latest(a, try state.names.mined(a, "overlay", "tm_demo", 2, ta.txid))).?;
+        try std.testing.expect(!m2.getBool("in").?);
+        try std.testing.expectEqual(state.HeardStatus.seen, (try st.heardOf(ta.txid)).?.status);
     }
     _ = try inst.chainStatus(ta.txid, "MINED", try soloPath(a, 3, ta.txid));
     _ = try inst.watched(ta.txid);
     {
         var st = try inst.load();
         const at3 = try st.minedAt("tm_demo", 3);
-        try std.testing.expectEqual(@as(usize, 1), at3.len); // placed at 3, the new proof
+        try std.testing.expectEqual(@as(usize, 1), at3.txids.len); // placed at 3, the new proof
+        try std.testing.expectEqualSlices(u8, &hdr.hash(&h3x), &at3.block.?);
+        const b = try st.beat("tm_demo");
+        try std.testing.expectEqual(@as(u64, 0), b.tail.count);
+        try std.testing.expectEqual(@as(u64, 1), b.mined.count);
+        try std.testing.expectEqualSlices(u8, &ta.txid, &b.mined.total);
+        try std.testing.expectEqual(state.Span{ .genesis = 3, .tip = 3 }, (try st.span("tm_demo")).?);
     }
     // Its verdict never changed: one fact, admitted.
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(ta.txid));
@@ -1119,11 +1297,15 @@ test "ancillary txids (skein-overlay#4): kept on the admittance with mentions re
     // ------------------------------------------------ a verdict naming the funding parent: kept on the admittance
     inst.identify_ = .funding;
     const t1 = try spend(a, &f.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    try std.testing.expect((try inst.admitted(try withFund(a, f, t1), t1.txid)).admitted);
+    const d1 = try inst.admitted(try withFund(a, f, t1), t1.txid);
+    try std.testing.expect(d1.admitted);
     {
         var st = try inst.load();
-        const tp = try state.topicPrefix(a, "tm_demo");
-        const rec = try st.record((try st.map("admitted").link(try std.mem.concat(a, u8, &.{ tp, &c.store.outpointKey(t1.txid, 0) }))).?);
+        // The admittance record of t1:0 (the step's records: admittances, then the applied record).
+        const rec = try ms.store().getValue(a, d1.applied[0].records[0]);
+        try std.testing.expectEqual(@as(u64, 0), rec.getUint("vout").?);
+        // The fact `overlay/ancillary/<f>/tm_demo/<t1>` names it.
+        try std.testing.expect((try ms.store().latest(a, try state.names.ancillary(a, "overlay", f.txid, "tm_demo", t1.txid))) != null);
         const anc = rec.getArray("ancillary").?;
         try std.testing.expectEqual(@as(usize, 1), anc.len);
         try std.testing.expectEqualSlices(u8, &fund_cid, anc[0].cid);
@@ -1154,12 +1336,12 @@ test "ancillary txids (skein-overlay#4): kept on the admittance with mentions re
 
     // ------------------------------------------------ a spend that retains the coin: holds answers `retained`
     const t2 = try spend(a, &t1.tx, 0, &.{.{ 1, &k.token }}, k.priv);
-    try std.testing.expect((try inst.admitted(try atomic(a, t2), t2.txid)).admitted);
+    const d2 = try inst.admitted(try atomic(a, t2), t2.txid);
+    try std.testing.expect(d2.admitted);
     {
         var st = try inst.load();
-        const tp = try state.topicPrefix(a, "tm_demo");
         // Its one input is a previous coin: nothing named.
-        const rec = try st.record((try st.map("admitted").link(try std.mem.concat(a, u8, &.{ tp, &c.store.outpointKey(t2.txid, 0) }))).?);
+        const rec = try ms.store().getValue(a, d2.applied[0].records[0]);
         try std.testing.expect(rec.get("ancillary") == null);
         try std.testing.expectEqual(@as(usize, 1), rec.getArray("refs").?.len);
         const h = (try st.holds(topics, t1.txid)).?;
@@ -1329,12 +1511,12 @@ fn appRecordOf(a: Allocator, s: Store, name: []const u8, engine: []const u8, tp:
     }));
 }
 
-/// The registered sets of `app` as its register steps write them (0.29.0: the only served sets): the
-/// topics `ts` under `<app>/topics`, and with `ls_demo` the lookup service ls_demo over tm_demo under
-/// `<app>/lookups`.
-fn registered(a: Allocator, s: Store, hm: *HeadMap, app: []const u8, ts: []const topics_mod.Entry, ls_demo: bool) !void {
-    try hm.m.put(a, try topics_mod.headName(a, app), try s.putValue(a, try topics_mod.recordOf(a, ts)));
-    if (ls_demo) try hm.m.put(a, try lookups_mod.headName(a, app), try s.putValue(a, try lookups_mod.recordOf(a, &.{.{ .service = "ls_demo", .program = "lookup-demo", .topics = &.{"tm_demo"} }})));
+/// The registered sets of `app` as its register steps write them (0.29.0: the only served sets; plan
+/// 2.11: their facts): each of the topics `ts` `<app>/topic/registered/<topic>` {active, program},
+/// and with `ls_demo` the lookup service ls_demo over tm_demo `<app>/lookup/registered/ls_demo`.
+fn registered(a: Allocator, s: Store, app: []const u8, ts: []const topics_mod.Entry, ls_demo: bool) !void {
+    for (ts) |e| try s.emit(a, try topics_mod.registeredFact(a, app, e.topic, true, e.program));
+    if (ls_demo) try s.emit(a, try lookups_mod.registeredFact(a, app, .{ .service = "ls_demo", .program = "lookup-demo", .topics = &.{"tm_demo"} }, true));
 }
 
 /// `in` stepped on a thread whose origin runs `program`.
@@ -1346,7 +1528,7 @@ fn withThread(a: Allocator, s: Store, in: Value, program: []const u8) !Value {
     return .{ .map = try std.mem.concat(a, cbor.Entry, &.{ in.map, &.{.{ .key = "thread", .value = .{ .cid = t } }} }) };
 }
 
-test "the configuration (skein #72, #79; 0.29.0): an installed engine's roles from its app record at <app>/app, its heads under its app's name; what it serves only what root registered under <app>/topics and <app>/lookups — config.overlay and the genesis defaults serve nothing" {
+test "the configuration (skein #72, #79; 0.29.0): an installed engine's roles from its app record at <app>/app, its heads under its app's name; what it serves only what root registered (its <app>/topic/registered/… and <app>/lookup/registered/… facts) — config.overlay and the genesis defaults serve nothing" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1389,8 +1571,8 @@ test "the configuration (skein #72, #79; 0.29.0): an installed engine's roles fr
     const bare = try config.resolve(a, s, hm.heads(), try withThread(a, s, genesis_in, engine), null);
     try std.testing.expectEqual(@as(usize, 0), (try calls.configObject(a, bare, "overlayTopics")).count());
     try std.testing.expectEqual(@as(usize, 0), (try calls.configObject(a, bare, "overlayLookups")).count());
-    try registered(a, s, &hm, "overlay", &.{ .{ .topic = "tm_demo", .program = "topic-demo" }, .{ .topic = "tm_two", .program = "topic-demo" } }, true);
-    try registered(a, s, &hm, "amm", &.{.{ .topic = "tm_two", .program = "topic-demo" }}, true);
+    try registered(a, s, "overlay", &.{ .{ .topic = "tm_demo", .program = "topic-demo" }, .{ .topic = "tm_two", .program = "topic-demo" } }, true);
+    try registered(a, s, "amm", &.{.{ .topic = "tm_two", .program = "topic-demo" }}, true);
 
     // A step (its thread's program is the installed engine): the registered sets, the roles as programs, `app`.
     const step = try config.resolve(a, s, hm.heads(), try withThread(a, s, genesis_in, engine), null);
@@ -1476,14 +1658,14 @@ test "the configuration (skein #72, #79; 0.29.0): an installed engine's roles fr
     // funding transaction then the subject each (oldest first, skein-overlay#1).
     try std.testing.expectEqual(@as(usize, 4), inst.count("identify"));
 
-    // A deregister (the set under overlay/topics written without tm_demo): read at the next call.
-    try registered(a, s, &hm, "overlay", &.{.{ .topic = "tm_two", .program = "topic-demo" }}, true);
+    // A deregister (tm_demo's registration fact {active: false}): read at the next call.
+    try s.emit(a, try topics_mod.registeredFact(a, "overlay", "tm_demo", false, "topic-demo"));
     const after = try config.resolve(a, s, hm.heads(), genesis_in, arg);
     const now_topics = try calls.configObject(a, after, "overlayTopics");
     try std.testing.expect(!now_topics.contains("tm_demo") and now_topics.contains("tm_two"));
 }
 
-test "register and deregister (skein #120; 0.29.0): the set under <app>/topics, the fact <app>/topic/registered/<topic> {active}, idempotent, an unknown role refused; a registered topic judged and seen by a registered lookup with no topic list" {
+test "register and deregister (skein #120; 0.29.0; plan 2.11): the set its facts <app>/topic/registered/<topic> {active, program}, idempotent, an unknown role refused; a registered topic judged and seen by a registered lookup with no topic list" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1514,7 +1696,7 @@ test "register and deregister (skein #120; 0.29.0): the set under <app>/topics, 
     const genesis_in = try mapOf(a, &.{.{ .key = "defaults", .value = try mapOf(a, &.{.{ .key = "walletNetwork", .value = .{ .text = "regtest" } }}) }});
     const in = try withThread(a, s, genesis_in, engine);
     // 0.29.0: the configuration's ls_demo serves nothing; registered, it does (no topic list).
-    try hm.m.put(a, "overlay/lookups", try s.putValue(a, try lookups_mod.recordOf(a, &.{.{ .service = "ls_demo", .program = "lookup-demo" }})));
+    try s.emit(a, try lookups_mod.registeredFact(a, "overlay", .{ .service = "ls_demo", .program = "lookup-demo" }, true));
 
     const before = try config.resolve(a, s, hm.heads(), in, null);
     try std.testing.expectEqual(@as(usize, 0), (try calls.configObject(a, before, "overlayTopics")).count());
@@ -1532,17 +1714,18 @@ test "register and deregister (skein #120; 0.29.0): the set under <app>/topics, 
         }
     }.of;
 
-    // register: the set, and ONE fact (0.29.0): `overlay/topic/registered/tm_reg` {active: true} — no
-    // intention (`subscribe`, `liveness`, `beacon`): joining the network is the host's.
+    // register: the set, and ONE fact (0.29.0; plan 2.11 the set itself): `overlay/topic/registered/tm_reg`
+    // {active: true, program} — no intention (`subscribe`, `liveness`, `beacon`): joining the network is the host's.
     const reg = (try topics_mod.register(a, &.{}, try args(a, "tm_reg", "topic-demo"), programs, "overlay")).done;
     try std.testing.expectEqual(@as(usize, 1), reg.list.?.len);
     try std.testing.expectEqualStrings("topic-demo", reg.list.?[0].program);
     try std.testing.expect(reg.answer.get("active").?.boolean);
     try std.testing.expectEqualStrings("tm_reg", reg.answer.getText("topic").?);
     try std.testing.expectEqual(@as(usize, 1), reg.events.len);
-    try std.testing.expectEqual(@as(usize, 2), reg.events[0].map.len);
+    try std.testing.expectEqual(@as(usize, 3), reg.events[0].map.len);
     try std.testing.expectEqualStrings("overlay/topic/registered/tm_reg", reg.events[0].getText("event").?);
     try std.testing.expect(reg.events[0].get("active").?.boolean);
+    try std.testing.expectEqualStrings("topic-demo", reg.events[0].getText("program").?);
     // Idempotent: again, nothing written, nothing emitted.
     const again = (try topics_mod.register(a, reg.list.?, try args(a, "tm_reg", "topic-demo"), programs, "overlay")).done;
     try std.testing.expect(again.list == null and again.events.len == 0 and again.answer.get("active").?.boolean);
@@ -1551,11 +1734,9 @@ test "register and deregister (skein #120; 0.29.0): the set under <app>/topics, 
     try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_x", null), programs, "overlay") == .refused);
     try std.testing.expect(try topics_mod.register(a, reg.list.?, try args(a, "tm_reg", "lookup-demo"), programs, "overlay") == .refused);
 
-    // The engine writes the set under `overlay/topics`: served from the next step or call on.
-    const rec = try topics_mod.recordOf(a, reg.list.?);
-    try std.testing.expectEqualDeep(reg.list.?, try topics_mod.entriesOf(a, rec));
-    try std.testing.expectEqualStrings("overlay/topics", try topics_mod.headName(a, "overlay"));
-    try hm.m.put(a, "overlay/topics", try s.putValue(a, rec));
+    // The engine emits the set's fact: the set read back from the facts, served from the next step or call on.
+    for (reg.events) |e| try s.emit(a, e);
+    try std.testing.expectEqualDeep(reg.list.?, try topics_mod.registered(a, s, "overlay"));
     const now = try config.resolve(a, s, hm.heads(), in, null);
     const served = try calls.configObject(a, now, "overlayTopics");
     try std.testing.expectEqual(@as(usize, 1), served.count());
@@ -1587,14 +1768,16 @@ test "register and deregister (skein #120; 0.29.0): the set under <app>/topics, 
     try std.testing.expect(!dereg.answer.get("active").?.boolean);
     try std.testing.expectEqualStrings("overlay/topic/registered/tm_reg", dereg.events[0].getText("event").?);
     try std.testing.expect(!dereg.events[0].get("active").?.boolean);
+    try std.testing.expectEqualStrings("topic-demo", dereg.events[0].getText("program").?);
     const none = (try topics_mod.deregister(a, dereg.list.?, try args(a, "tm_reg", null), "overlay")).done;
     try std.testing.expect(none.list == null and none.events.len == 0 and !none.answer.get("active").?.boolean);
-    try hm.m.put(a, "overlay/topics", try s.putValue(a, try topics_mod.recordOf(a, dereg.list.?)));
+    for (dereg.events) |e| try s.emit(a, e);
+    try std.testing.expectEqual(@as(usize, 0), (try topics_mod.registered(a, s, "overlay")).len);
     try std.testing.expect(!(try calls.configObject(a, try config.resolve(a, s, hm.heads(), in, null), "overlayTopics")).contains("tm_reg"));
 
     // 0.29.0: a topic the genesis defaults name is not served; the registered one's program is the one;
     // a genesis-wired engine's role is its record's name.
-    try hm.m.put(a, "overlay/topics", try s.putValue(a, try topics_mod.recordOf(a, &.{.{ .topic = "tm_demo", .program = "lookup-demo" }})));
+    try s.emit(a, try topics_mod.registeredFact(a, "overlay", "tm_demo", true, "lookup-demo"));
     const g = try s.putValue(a, try mapOf(a, &.{ .{ .key = "kind", .value = .{ .text = "program" } }, .{ .key = "name", .value = .{ .text = "overlay" } } }));
     const wired = try mapOf(a, &.{
         .{ .key = "defaults", .value = try mapOf(a, &.{.{ .key = "overlayTopics", .value = .{ .text = "{\"tm_demo\":\"topic-demo\"}" } }}) },
@@ -1649,33 +1832,43 @@ test "the view digest (0.12.0, David 2026-10-09): count and an order-independent
     z.fold(t3, 2, false);
     try std.testing.expect(z.eql(.{}));
     try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), &z.digest);
-    // Kept as 40 bytes: count (big-endian) ‖ digest.
-    try std.testing.expect((try state.View.parse(&x.bytes())).eql(x));
-    try std.testing.expectError(error.BadIndex, state.View.parse("short"));
-
-    // The state fact (0.29.0): `<app>/topic/state/<topic>` {view: {count, digest}, tailDigest} (no tip
-    // before a transaction it judged is mined; no `terms`, ever).
+    // The state fact (skein next, plan 4.2): `<app>/topic/state/<topic>` {view: {count, digest}, mined:
+    // {count, total}, tailDigest, tailCount} — no tip height, no anchor; no `terms`, ever.
     const sf = try topics_mod.stateFact(a, "overlay", "tm_a", .{ .view = x });
     try std.testing.expectEqualStrings("overlay/topic/state/tm_a", sf.getText("event").?);
-    try std.testing.expectEqual(@as(usize, 3), sf.map.len); // event, view, tailDigest (0.14.0)
+    try std.testing.expectEqual(@as(usize, 5), sf.map.len); // event, view, mined, tailDigest, tailCount
     try std.testing.expectEqual(@as(u64, 4), sf.get("view").?.getUint("count").?);
     try std.testing.expectEqualSlices(u8, &x.digest, sf.get("view").?.getBytes("digest").?);
-    try std.testing.expect(sf.get("terms") == null and sf.get("tipHeight") == null);
-    const tipped = try topics_mod.stateFact(a, "overlay", "tm_a", .{ .view = x, .tip = .{ .height = 7, .anchor = .{0xab} ** 32 } });
-    try std.testing.expectEqual(@as(u64, 7), tipped.getUint("tipHeight").?);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0xab} ** 32), tipped.getBytes("tipAnchor").?);
+    try std.testing.expectEqual(@as(u64, 0), sf.get("mined").?.getUint("count").?);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 32), sf.get("mined").?.getBytes("total").?);
+    try std.testing.expectEqual(@as(u64, 0), sf.getUint("tailCount").?);
+    try std.testing.expect(sf.get("terms") == null and sf.get("tipHeight") == null and sf.get("tipAnchor") == null);
+    const mined = try topics_mod.stateFact(a, "overlay", "tm_a", .{ .view = x, .mined = .{ .count = 2, .total = .{0xab} ** 32 } });
+    try std.testing.expectEqual(@as(u64, 2), mined.get("mined").?.getUint("count").?);
+    try std.testing.expectEqualSlices(u8, &([_]u8{0xab} ** 32), mined.get("mined").?.getBytes("total").?);
+    // Read back as the overlay reads its own state.
+    try std.testing.expect((try state.stateOf(mined)).eql(.{ .view = x, .mined = .{ .count = 2, .total = .{0xab} ** 32 } }));
 
-    // Raised on change: one fact per registered topic whose state changed, over its state now; a topic
-    // not registered, none.
-    const list = [_]topics_mod.Entry{.{ .topic = "tm_a", .program = "topic-demo" }};
-    const changes = [_]state.BeatChange{
-        .{ .topic = "tm_a", .before = .{}, .now = .{ .view = x } },
-        .{ .topic = "tm_other", .before = .{}, .now = .{ .view = x } },
-    };
-    const evs = try topics_mod.stateEvents(a, "overlay", &list, &changes);
-    try std.testing.expectEqual(@as(usize, 1), evs.len);
-    try std.testing.expectEqualStrings("overlay/topic/state/tm_a", evs[0].getText("event").?);
-    try std.testing.expectEqual(@as(u64, 4), evs[0].get("view").?.getUint("count").?);
+    // Raised on change (state.zig `emitStates`, the step's end): one fact per topic whose state the
+    // step changed, over its state now; the next step reads it back and, changing nothing, raises none.
+    var ms = c.store.MemStore.init(std.testing.allocator);
+    defer ms.deinit();
+    {
+        var st = state.State.init(a, ms.store(), "overlay");
+        (try st.topicBeat("tm_a")).now.view = x;
+        _ = try st.topicBeat("tm_other");
+        try std.testing.expectEqual(@as(usize, 1), try st.emitStates());
+        try std.testing.expectEqual(@as(usize, 1), ms.factCount());
+        const evs = try ms.store().facts(a, .{ .name = "overlay/topic/state/", .prefix = true });
+        try std.testing.expectEqualStrings("overlay/topic/state/tm_a", evs[0].name);
+        try std.testing.expectEqual(@as(u64, 4), evs[0].record.get("view").?.getUint("count").?);
+    }
+    {
+        var st = state.State.init(a, ms.store(), "overlay");
+        try std.testing.expect((try st.view("tm_a")).eql(x));
+        try std.testing.expectEqual(@as(usize, 0), try st.emitStates());
+        try std.testing.expectEqual(@as(usize, 1), ms.factCount());
+    }
 }
 
 test "lookup state (0.12.0; 0.29.0 facts): the body the program's own — fn beat at the registration, a hook's answer to update it — raised as <app>/lookup/state/<service> for each registered service; the registration as <app>/lookup/registered/<service>" {
@@ -1747,10 +1940,19 @@ test "lookup state (0.12.0; 0.29.0 facts): the body the program's own — fn bea
     try std.testing.expectEqualStrings("amm/lookup/state/ls_x", evs[0].getText("event").?);
     try std.testing.expectEqualStrings("price 4", evs[0].getBytes("body").?);
     // The registration's fact, as a topic's.
-    const on = try lookups_mod.registeredFact(a, "amm", "ls_x", true);
+    // The registration's fact, as a topic's (plan 2.11: the set itself — its program and topics).
+    const ex: lookups_mod.Entry = .{ .service = "ls_x", .program = "x-lookup", .topics = &.{"tm_a"} };
+    const on = try lookups_mod.registeredFact(a, "amm", ex, true);
     try std.testing.expectEqualStrings("amm/lookup/registered/ls_x", on.getText("event").?);
     try std.testing.expect(on.get("active").?.boolean);
-    try std.testing.expect(!(try lookups_mod.registeredFact(a, "amm", "ls_x", false)).get("active").?.boolean);
+    try std.testing.expectEqualStrings("x-lookup", on.getText("program").?);
+    try std.testing.expectEqualStrings("tm_a", on.getArray("topics").?[0].text);
+    try std.testing.expect(!(try lookups_mod.registeredFact(a, "amm", ex, false)).get("active").?.boolean);
+    // Read back: active ones only.
+    try s.emit(a, on);
+    try std.testing.expectEqualDeep(@as([]const lookups_mod.Entry, &.{ex}), try lookups_mod.registered(a, s, "amm"));
+    try s.emit(a, try lookups_mod.registeredFact(a, "amm", ex, false));
+    try std.testing.expectEqual(@as(usize, 0), (try lookups_mod.registered(a, s, "amm")).len);
 }
 
 test "a lookup raises its own events (0.27.0, David 2026-11-10: \"The Lookup is what handles its own storage and events\"): in its hook's own execution, in the order its hooks run, before the overlay's facts of that admission; nothing handed back; an answer still carrying `events` fails the step, the lookup named" {
@@ -2031,7 +2233,7 @@ test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2, WP-O4): services [c
         "/overlay/deregisterLookup",                        "/overlay/lookup",
         "/overlay/listTopicManagers",                       "/overlay/listLookupServiceProviders",
         "/overlay/getDocumentationForTopicManager",         "/overlay/getDocumentationForLookupServiceProvider",
-        "/overlay/holds",                                   "/overlay/anchors",
+        "/overlay/holds",                                   "/overlay/totals",
         "/overlay/admitted",                                "/overlay/syncFrame",
     };
     const rows = j.object.get("routes").?.array.items;
@@ -2088,7 +2290,7 @@ test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2, WP-O4): services [c
         .{ "/overlay/getDocumentationForTopicManager", "topicDocumentation" },
         .{ "/overlay/getDocumentationForLookupServiceProvider", "lookupDocumentation" },
         .{ "/overlay/holds", "holds" },
-        .{ "/overlay/anchors", "anchors" },
+        .{ "/overlay/totals", "totals" },
         .{ "/overlay/admitted", "admitted" },
         .{ "/overlay/syncFrame", "sync" },
     };
@@ -2109,7 +2311,7 @@ test "the manifest (skein next, SPEC 3 and 7; step 1, WP-O2, WP-O4): services [c
     try std.testing.expect(j.object.get("config").?.object.get("overlay") == null);
     const ps = j.object.get("programs").?.object;
     for ([_][]const u8{ "overlay", "topic-demo", "topic-chain-demo", "lookup-demo" }) |role| try std.testing.expect(ps.get(role) != null);
-    try std.testing.expectEqualStrings("0.29.0", j.object.get("version").?.string);
+    try std.testing.expectEqualStrings("0.30.0", j.object.get("version").?.string);
 }
 
 
@@ -2134,7 +2336,7 @@ fn expectStrings(v: std.json.Value, want: []const []const u8) !void {
 
 const lookups_mod = @import("src/lookups.zig");
 
-test "registerLookup / deregisterLookup (0.11.0, David 2026-10-08): the set under <app>/lookups, idempotent, refusals; separate from the topics' register" {
+test "registerLookup / deregisterLookup (0.11.0, David 2026-10-08; plan 2.11): the set its facts <app>/lookup/registered/<service>, idempotent, refusals; separate from the topics' register" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2160,7 +2362,7 @@ test "registerLookup / deregisterLookup (0.11.0, David 2026-10-08): the set unde
     // The calls, by `fn`: their own pair, apart from register / deregister.
     for ([_][]const u8{ "registerLookup", "deregisterLookup", "register" }) |x| try std.testing.expect(registry.isRegistration(x));
     try std.testing.expect(!registry.isRegistration("lookup"));
-    try std.testing.expectEqualStrings("amm/lookups", try lookups_mod.headName(a, "amm"));
+    try std.testing.expectEqualStrings("amm/lookup/registered/", try lookups_mod.registeredPrefix(a, "amm"));
 
     // Register: the set, answered {service, active}.
     const reg = (try lookups_mod.register(a, &.{}, try args(a, "ls_x", "lookup-demo", &.{"tm_x"}), programs)).done;
@@ -2188,11 +2390,11 @@ test "registerLookup / deregisterLookup (0.11.0, David 2026-10-08): the set unde
     try std.testing.expect(try lookups_mod.register(a, two, try args(a, "ls_x", "lookup-demo", &.{"tm_y"}), programs) == .refused);
     try std.testing.expect(try lookups_mod.register(a, two, try args(a, "ls_x", "lookup-demo", null), programs) == .refused);
 
-    // The record round-trips.
-    const rec = try lookups_mod.recordOf(a, two);
-    try std.testing.expectEqualStrings("overlay-lookups", rec.getText("kind").?);
-    try std.testing.expectEqualDeep(two, try lookups_mod.entriesOf(a, rec));
-    try std.testing.expectError(error.BadLookupSet, lookups_mod.entriesOf(a, try mapOf(a, &.{.{ .key = "kind", .value = .{ .text = "overlay-topics" } }})));
+    // The set round-trips through its facts (plan 2.11): each entry's registration fact, read back sorted.
+    for (two) |e| try s.emit(a, try lookups_mod.registeredFact(a, "amm", e, true));
+    try std.testing.expectEqualDeep(two, try lookups_mod.registered(a, s, "amm"));
+    try s.emit(a, try mapOf(a, &.{.{ .key = "event", .value = .{ .text = "amm/lookup/registered/ls_bad" } }}));
+    try std.testing.expectError(error.BadLookupSet, lookups_mod.registered(a, s, "amm"));
 
     // Deregister: the set without it; again (or never registered), nothing, active false.
     const dereg = (try lookups_mod.deregister(a, two, try args(a, "ls_x", null, null))).done;
@@ -2238,7 +2440,7 @@ test "a registered lookup is served (0.11.0; 0.29.0: only a registered one): /lo
         .{ .key = "service", .value = .{ .text = "ls_demo" } },
         .{ .key = "program", .value = .{ .text = "topic-demo" } },
     }), before.get("programs").?)).done.list.?;
-    try hm.m.put(a, "overlay/lookups", try s.putValue(a, try lookups_mod.recordOf(a, shadow)));
+    for (shadow) |e| try s.emit(a, try lookups_mod.registeredFact(a, "overlay", e, true));
     const now = try config.resolve(a, s, hm.heads(), in, null);
     const served = try calls.configObject(a, now, "overlayLookups");
     try std.testing.expectEqual(@as(usize, 2), served.count());
@@ -2351,13 +2553,13 @@ test "a lookup program's index (0.11.0): Spec.index, else ls_<role> after the ro
     const st = hooked.state.?;
     try std.testing.expectEqualStrings("ls_mandala-lookup", (try s.getValue(a, st)).getText("service").?);
     for ([_][]const u8{ "ls_mandala_a", "ls_mandala_b" }) |name| {
-        const got = (try lookup.handle(a, Shared.spec, s, .regtest, st, null, "lookup", try call(a, "lookup-call", name, "mandala-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }}))).answer.get("result").?;
+        const got = (try lookup.handle(a, Shared.spec, s, .regtest, st, s, "lookup", try call(a, "lookup-call", name, "mandala-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }}))).answer.get("result").?;
         try std.testing.expectEqualStrings(name, got.getText("called").?);
         try std.testing.expectEqualStrings("ls_mandala-lookup", got.getText("index").?);
         try std.testing.expectEqual(@as(u64, 1), got.getUint("seen").?);
     }
     // Another index's record is not this one's.
-    try std.testing.expectError(error.BadState, lookup.handle(a, Shared.spec, s, .regtest, st, null, "lookup", try call(a, "lookup-call", "ls_q", "other-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }})));
+    try std.testing.expectError(error.BadState, lookup.handle(a, Shared.spec, s, .regtest, st, s, "lookup", try call(a, "lookup-call", "ls_q", "other-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }})));
 }
 
 
@@ -2386,21 +2588,31 @@ fn admittedProven(inst: *Instance, bytes: []const u8, txid: [32]u8, path: []cons
     try std.testing.expect(first.admitted != later.admitted);
 }
 
-test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height from the topic's genesis, kept as proofs land; the tail; the beat; the locator; the admitted lists with a compound BUMP" {
+fn xor3(xs: []const [32]u8) [32]u8 {
+    var out: [32]u8 = .{0} ** 32;
+    for (xs) |x| for (&out, x) |*o, b| {
+        o.* ^= b;
+    };
+    return out;
+}
+
+/// A topic's block value at `height` as the overlay keeps it (`<app>/sync/<t>/block/<h10>`), or null.
+fn blockValueAt(st: *state.State, t: []const u8, height: u32) !?state.BlockValue {
+    for (try st.blockValues(t)) |v| if (v.height == height) return v;
+    return null;
+}
+
+fn expectBlockValue(st: *state.State, t: []const u8, height: u32, count: u64, xs: []const [32]u8) !void {
+    const v = (try blockValueAt(st, t, height)).?;
+    try std.testing.expectEqual(count, v.count);
+    try std.testing.expectEqualSlices(u8, &xor3(xs), &v.xor);
+}
+
+test "totals (skein next, plan 4.1-4.5; was the anchors of 0.14.0): a block value per height (count, XOR of its mined txids), the mined total and the tail in the state fact, folded from the own heard fact as changes land; the totals and the locator; the admitted lists with a compound BUMP; another order, the same values; un-applied, folded out" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const zero: [32]u8 = .{0} ** 32;
-    const x: [32]u8 = .{0x11} ** 32;
-    const y: [32]u8 = .{0x22} ** 32;
-    const z: [32]u8 = .{0x33} ** 32;
-
-    // ------------------------------------------------ the root: none → zero; one → itself; more → Bitcoin's tree, the odd last paired with itself
-    try std.testing.expectEqualSlices(u8, &zero, &(try state.basmRoot(a, &.{})));
-    try std.testing.expectEqualSlices(u8, &x, &(try state.basmRoot(a, &.{x})));
-    try std.testing.expectEqualSlices(u8, &dbl(x, y), &(try state.basmRoot(a, &.{ x, y })));
-    try std.testing.expectEqualSlices(u8, &dbl(dbl(x, y), dbl(z, z)), &(try state.basmRoot(a, &.{ x, y, z })));
-    try std.testing.expectEqualSlices(u8, &c.store.dblSha256(&(x ++ y ++ z)), &state.anchorStep(x, y, z));
 
     // ------------------------------------------------ the locator: tip, tip-1, tip-2, tip-4, tip-8 … then genesis
     try std.testing.expectEqualSlices(u32, &.{ 20, 19, 18, 16, 12, 4, 0 }, try state.locatorHeights(a, .{ .genesis = 0, .tip = 20 }));
@@ -2422,65 +2634,76 @@ test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height 
     const h4 = mine(hdr.hash(&h3), t3.txid, 1_700_002_200);
     const pair = try pairPath(a, 2, t1.txid, t2.txid);
 
-    // ------------------------------------------------ t1 admitted on acceptance: in the tail, no tip yet
+    // ------------------------------------------------ t1 admitted on acceptance: in the tail, nothing mined
     _ = try inst.admitted(try withFund(a, f, t1), t1.txid);
     {
         var st = try inst.load();
         const b = try st.beat("tm_demo");
-        try std.testing.expect(b.tip == null and b.genesis == null);
+        try std.testing.expect(b.mined.eql(.{}));
+        try std.testing.expect((try st.span("tm_demo")) == null);
         try std.testing.expect(b.tail.eql(viewOf(&.{.{ t1.txid, 0 }})));
-        const body = try topics_mod.stateFact(a, "overlay", "tm_demo", b);
-        try std.testing.expect(body.get("tipHeight") == null and body.get("tipAnchor") == null);
-        try std.testing.expectEqualSlices(u8, &b.tail.digest, body.getBytes("tailDigest").?);
+        // The state fact the step emitted is the state read back.
+        const fact = (try ms.store().latest(a, "overlay/topic/state/tm_demo")).?;
+        try std.testing.expect((try state.stateOf(fact)).eql(b));
+        try std.testing.expect(fact.get("tipHeight") == null and fact.get("tipAnchor") == null);
+        try std.testing.expectEqualSlices(u8, &b.tail.digest, fact.getBytes("tailDigest").?);
+        try std.testing.expectEqual(@as(u64, 1), fact.getUint("tailCount").?);
         try std.testing.expect(inst.view_changes[0].now.eql(b));
+        try std.testing.expectEqual(@as(usize, 0), (try st.blockValues("tm_demo")).len);
     }
 
-    // ------------------------------------------------ its proof (the watch): mined at 2, the tail empty; genesis = tip = 2
+    // ------------------------------------------------ its proof (the node's event: mined at 2, its block and offset): folded into the block value at 2, out of the tail
     try inst.headers(&.{ &h2, &h3, &h4 });
     _ = try inst.chainStatus(t1.txid, "MINED", pair);
     _ = try inst.watched(t1.txid);
-    const a2_alone = state.anchorStep(zero, hdr.hash(&h2), t1.txid);
     {
         var st = try inst.load();
         const b = try st.beat("tm_demo");
-        try std.testing.expectEqual(@as(?u32, 2), b.genesis);
-        try std.testing.expectEqual(@as(u32, 2), b.tip.?.height);
-        try std.testing.expectEqualSlices(u8, &a2_alone, &b.tip.?.anchor);
+        try std.testing.expectEqual(state.Span{ .genesis = 2, .tip = 2 }, (try st.span("tm_demo")).?);
+        try expectBlockValue(&st, "tm_demo", 2, 1, &.{t1.txid});
+        try std.testing.expectEqualSlices(u8, &hdr.hash(&h2), &(try blockValueAt(&st, "tm_demo", 2)).?.block.?);
+        try std.testing.expectEqual(@as(u64, 1), b.mined.count);
+        try std.testing.expectEqualSlices(u8, &t1.txid, &b.mined.total);
         try std.testing.expect(b.tail.eql(.{}));
-        // The step's beat changed: the beacon is declared again.
+        // The own copy of what the node said (plan 2.7): mined, its height, block and offset.
+        const heard = (try ms.store().latest(a, try state.names.heard(a, "overlay", t1.txid))).?;
+        try std.testing.expectEqualStrings("mined", heard.getText("status").?);
+        try std.testing.expectEqual(@as(u64, 2), heard.getUint("height").?);
+        try std.testing.expectEqualStrings(&hdr.toHex(hdr.hash(&h2)), heard.getText("block").?);
+        try std.testing.expectEqual(@as(u64, 0), heard.getUint("offset").?);
+        // The mined fact (plan 2.8).
+        const m = (try ms.store().latest(a, try state.names.mined(a, "overlay", "tm_demo", 2, t1.txid))).?;
+        try std.testing.expect(m.getBool("in").?);
+        try std.testing.expectEqual(@as(u64, 0), m.getUint("offset").?);
+        // The step's state changed: one topic.
         try std.testing.expectEqual(@as(usize, 1), inst.view_changes.len);
         try std.testing.expect(inst.view_changes[0].now.eql(b));
+        // Fixed-width names: the height in ten digits.
+        try std.testing.expectEqualStrings("overlay/sync/tm_demo/block/0000000002", try state.names.block(a, "overlay", "tm_demo", 2));
     }
 
-    // ------------------------------------------------ t2, proven first: the same block, after t1 in block order
+    // ------------------------------------------------ t2, proven first: the same block; t3 at 4: an empty height between; t4 accepted, not mined: the tail
     try admittedProven(&inst, try withFund(a, f, t2), t2.txid, pair);
-    const a2 = state.anchorStep(zero, hdr.hash(&h2), dbl(t1.txid, t2.txid));
-    // ------------------------------------------------ t3 at 4: the span 2..4, an empty height between
     try admittedProven(&inst, try withFund(a, f, t3), t3.txid, try soloPath(a, 4, t3.txid));
-    const a3 = state.anchorStep(a2, hdr.hash(&h3), zero);
-    const a4 = state.anchorStep(a3, hdr.hash(&h4), t3.txid);
-    // ------------------------------------------------ t4 accepted, not mined: the tail
     _ = try inst.admitted(try withFund(a, f, t4), t4.txid);
+    const all3 = xor3(&.{ t1.txid, t2.txid, t3.txid });
     {
         var st = try inst.load();
         const b = try st.beat("tm_demo");
-        try std.testing.expectEqual(@as(?u32, 2), b.genesis);
-        try std.testing.expectEqual(@as(u32, 4), b.tip.?.height);
-        try std.testing.expectEqualSlices(u8, &a4, &b.tip.?.anchor);
+        try std.testing.expectEqual(state.Span{ .genesis = 2, .tip = 4 }, (try st.span("tm_demo")).?);
+        try expectBlockValue(&st, "tm_demo", 2, 2, &.{ t1.txid, t2.txid });
+        try std.testing.expect((try blockValueAt(&st, "tm_demo", 3)) == null); // nothing mined there: no value
+        try expectBlockValue(&st, "tm_demo", 4, 1, &.{t3.txid});
+        try std.testing.expectEqual(@as(u64, 3), b.mined.count);
+        try std.testing.expectEqualSlices(u8, &all3, &b.mined.total);
         try std.testing.expect(b.tail.eql(viewOf(&.{.{ t4.txid, 0 }})));
-        try std.testing.expectEqualSlices(u8, &a2, &(try st.anchorAt("tm_demo", 2)).?.anchor);
-        // 0.22.0: no row at 3 (no mined transaction there); the chain still runs through it (a4 over a3).
-        try std.testing.expect((try st.anchorAt("tm_demo", 3)) == null);
-        try std.testing.expectEqualSlices(u8, &a4, &(try st.anchorAt("tm_demo", 4)).?.anchor);
-        try std.testing.expectEqualSlices(u8, &t3.txid, &(try st.anchorAt("tm_demo", 4)).?.root);
-        try std.testing.expect((try st.anchorAt("tm_demo", 1)) == null and (try st.anchorAt("tm_demo", 5)) == null);
         const body = try topics_mod.stateFact(a, "overlay", "tm_demo", b);
-        try std.testing.expectEqual(@as(u64, 4), body.getUint("tipHeight").?);
-        try std.testing.expectEqualSlices(u8, &a4, body.getBytes("tipAnchor").?);
+        try std.testing.expectEqual(@as(u64, 3), body.get("mined").?.getUint("count").?);
+        try std.testing.expectEqualSlices(u8, &all3, body.get("mined").?.getBytes("total").?);
         try std.testing.expectEqualSlices(u8, &b.tail.digest, body.getBytes("tailDigest").?);
 
-        // The admitted lists: only heights with admissions, txids in block order, a compound BUMP whose
-        // root is the header's and which flags each.
+        // The admitted lists: only heights with admissions, txids in block order (the own mined
+        // facts), a compound BUMP whose root is the header's and which flags each (the node's).
         const got = try st.minedBlocks("tm_demo", 0, std.math.maxInt(u32), 100, 10_000);
         try std.testing.expect(got.next == null);
         try std.testing.expectEqual(@as(usize, 2), got.blocks.len);
@@ -2501,29 +2724,43 @@ test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height 
         try std.testing.expectEqual(@as(?u32, 4), short.next);
         try std.testing.expectEqual(@as(usize, 0), (try st.minedBlocks("tm_demo", 3, 3, 100, 10_000)).blocks.len);
 
-        // The reads' answers.
-        const an = try routes.anchorsAnswer(a, &st, "tm_demo", null);
+        // The reads' answers: `/overlay/totals` (plan 4.5) — the locator's heights by default (4, 3
+        // taken down to 2, 2: once each), each height's count and XOR of the values at or below it.
+        const an = try routes.totalsAnswer(a, &st, "tm_demo", null);
         try std.testing.expectEqual(@as(u64, 2), an.getUint("genesisHeight").?);
         try std.testing.expectEqual(@as(u64, 4), an.getUint("tipHeight").?);
-        const loc = an.getArray("anchors").?;
-        try std.testing.expectEqual(@as(usize, 2), loc.len); // 4, 2 (0.22.0: 3 has no row; tip-1 taken down to 2)
+        const loc = an.getArray("totals").?;
+        try std.testing.expectEqual(@as(usize, 2), loc.len);
         try std.testing.expectEqual(@as(u64, 4), loc[0].getUint("height").?);
-        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(a4, .lower), loc[0].getText("anchor").?);
+        try std.testing.expectEqual(@as(u64, 3), loc[0].getUint("count").?);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(all3, .lower), loc[0].getText("total").?);
         try std.testing.expectEqual(@as(u64, 2), loc[1].getUint("height").?);
-        try std.testing.expectEqualSlices(u32, &.{ 4, 2 }, try st.locator("tm_demo", .{ .genesis = 2, .tip = 4 }));
-        const named = try routes.anchorsAnswer(a, &st, "tm_demo", &.{ 9, 3, 4 });
-        try std.testing.expectEqual(@as(usize, 1), named.getArray("anchors").?.len);
-        try std.testing.expectEqual(@as(u64, 4), named.getArray("anchors").?[0].getUint("height").?);
+        try std.testing.expectEqual(@as(u64, 2), loc[1].getUint("count").?);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(xor3(&.{ t1.txid, t2.txid }), .lower), loc[1].getText("total").?);
+        // Heights named: every one answered, in the order named — above the tip the whole history, at
+        // an empty height what is below it, below the genesis nothing (count 0, zero).
+        const named = try routes.totalsAnswer(a, &st, "tm_demo", &.{ 9, 3, 4, 1 });
+        const nt = named.getArray("totals").?;
+        try std.testing.expectEqual(@as(usize, 4), nt.len);
+        try std.testing.expectEqual(@as(u64, 9), nt[0].getUint("height").?);
+        try std.testing.expectEqual(@as(u64, 3), nt[0].getUint("count").?);
+        try std.testing.expectEqual(@as(u64, 2), nt[1].getUint("count").?);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(xor3(&.{ t1.txid, t2.txid }), .lower), nt[1].getText("total").?);
+        try std.testing.expectEqual(@as(u64, 3), nt[2].getUint("count").?);
+        try std.testing.expectEqual(@as(u64, 0), nt[3].getUint("count").?);
+        try std.testing.expectEqualStrings(&std.fmt.bytesToHex(zero, .lower), nt[3].getText("total").?);
         const ad = try routes.admittedAnswer(a, &st, "tm_demo", 0, std.math.maxInt(u32), 100);
         const blk = ad.getArray("blocks").?[0];
         try std.testing.expectEqualStrings(&hdr.toHex(hdr.hash(&h2)), blk.getText("blockHash").?);
         try std.testing.expectEqualStrings(&hdr.toHex(t1.txid), blk.getArray("txids").?[0].text);
         try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{x}", .{got.blocks[0].bump}), blk.getText("bump").?);
         try std.testing.expect(ad.get("nextHeight").? == .null);
-        try std.testing.expectEqual(@as(usize, 0), (try routes.anchorsAnswer(a, &st, "tm_other", null)).getArray("anchors").?.len);
+        const other_topic = try routes.totalsAnswer(a, &st, "tm_other", null);
+        try std.testing.expectEqual(@as(usize, 0), other_topic.getArray("totals").?.len);
+        try std.testing.expect(other_topic.get("genesisHeight") == null and other_topic.get("tipHeight") == null);
     }
 
-    // ------------------------------------------------ holds (0.14.0): with the chain state's BEEF; a spend the topic took, `judged`
+    // ------------------------------------------------ holds (0.14.0): with the node's BEEF; a spend the topic took, `judged`
     const t5 = try spend(a, &t3.tx, 0, &.{.{ 1, &k.p2pkh }}, k.priv);
     try std.testing.expectEqualSlices(u32, &.{0}, (try inst.admitted(try atomic(a, t5), t5.txid)).applied[0].coins_removed);
     {
@@ -2540,7 +2777,7 @@ test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height 
         try std.testing.expectEqualSlices(u8, &t5.txid, &(try beef.parse(a, try hexBytes(a, ans5.getText("beef").?))).subject().?);
     }
 
-    // ------------------------------------------------ another instance, the same history in another order: the same anchors
+    // ------------------------------------------------ another instance, the same history in another order: the same values and totals
     {
         var ms2 = c.store.MemStore.init(std.testing.allocator);
         defer ms2.deinit();
@@ -2550,26 +2787,33 @@ test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height 
         try admittedProven(&other, try withFund(a, f, t2), t2.txid, pair);
         {
             var st = try other.load();
-            try std.testing.expect(!std.mem.eql(u8, &a4, &(try st.beat("tm_demo")).tip.?.anchor));
+            try std.testing.expect(!std.mem.eql(u8, &all3, &(try st.beat("tm_demo")).mined.total));
         }
         try admittedProven(&other, try withFund(a, f, t1), t1.txid, pair);
         var st = try other.load();
         const b = try st.beat("tm_demo");
-        try std.testing.expectEqual(@as(?u32, 2), b.genesis);
-        try std.testing.expectEqualSlices(u8, &a4, &b.tip.?.anchor);
+        try std.testing.expectEqual(@as(u64, 3), b.mined.count);
+        try std.testing.expectEqualSlices(u8, &all3, &b.mined.total);
+        try expectBlockValue(&st, "tm_demo", 2, 2, &.{ t1.txid, t2.txid });
+        try expectBlockValue(&st, "tm_demo", 4, 1, &.{t3.txid});
         try std.testing.expect(b.tail.eql(.{}));
+        // Its minedAt in block order whatever the order admitted.
+        try std.testing.expectEqualSlices([32]u8, &.{ t1.txid, t2.txid }, (try st.minedAt("tm_demo", 2)).txids);
     }
 
-    // ------------------------------------------------ t3's judgement removed: the tip back to 2, the anchors above gone
+    // ------------------------------------------------ t3's judgement removed: out of the block value at 4 (count 0), the span back to 2
     // (0.25.0: a proven transaction is never rejected by the chain app — its latest status is its proof —
     // so the judgements are removed here directly, as an unwind does.)
     try unapplyIn(&inst, t3.txid);
     {
         var st = try inst.load();
+        try std.testing.expectEqual(state.Span{ .genesis = 2, .tip = 2 }, (try st.span("tm_demo")).?);
+        try expectBlockValue(&st, "tm_demo", 4, 0, &.{});
+        try std.testing.expect((try blockValueAt(&st, "tm_demo", 4)).?.block == null);
         const b = try st.beat("tm_demo");
-        try std.testing.expectEqual(@as(u32, 2), b.tip.?.height);
-        try std.testing.expectEqualSlices(u8, &a2, &b.tip.?.anchor);
-        try std.testing.expect((try st.anchorAt("tm_demo", 3)) == null and (try st.anchorAt("tm_demo", 4)) == null);
+        try std.testing.expectEqual(@as(u64, 2), b.mined.count);
+        try std.testing.expectEqualSlices(u8, &xor3(&.{ t1.txid, t2.txid }), &b.mined.total);
+        try std.testing.expectEqual(@as(usize, 0), (try st.minedAt("tm_demo", 4)).txids.len);
     }
     // ------------------------------------------------ t4 rejected while unmined: out of the tail
     _ = try inst.chainStatus(t4.txid, "REJECTED", null);
@@ -2578,26 +2822,28 @@ test "anchors (0.14.0, shruggr/skein#150): BRC-136's root and anchor per height 
         var st = try inst.load();
         try std.testing.expect((try st.beat("tm_demo")).tail.eql(.{}));
     }
-    // ------------------------------------------------ t1 and t2 removed: no span, no anchors
+    // ------------------------------------------------ t1 and t2 removed: nothing mined, no span
     try unapplyIn(&inst, t2.txid);
     {
         var st = try inst.load();
-        try std.testing.expectEqualSlices(u8, &a2_alone, &(try st.beat("tm_demo")).tip.?.anchor);
+        try expectBlockValue(&st, "tm_demo", 2, 1, &.{t1.txid});
     }
     try unapplyIn(&inst, t1.txid);
     {
         var st = try inst.load();
         const b = try st.beat("tm_demo");
-        try std.testing.expect(b.tip == null and b.genesis == null);
-        try std.testing.expect((try st.anchorAt("tm_demo", 2)) == null);
+        try std.testing.expect(b.mined.eql(.{}));
+        try std.testing.expect((try st.span("tm_demo")) == null);
+        try std.testing.expectEqual(@as(usize, 0), (try routes.totalsAnswer(a, &st, "tm_demo", null)).getArray("totals").?.len);
     }
 }
 
-/// A transaction's judgements removed from the overlay's state directly (`State.unapply`).
+/// A transaction's judgements removed from the overlay's state directly (`State.unapply`), in a step.
 fn unapplyIn(inst: *Instance, txid: [32]u8) !void {
-    var st = try inst.stepLoad(try inst.node.headersRoot());
+    var st = try inst.stepLoad();
+    defer inst.current = inst.ms.store();
     _ = try st.unapply(&.{"tm_demo"}, txid);
-    inst.ov_root = try st.save();
+    _ = try st.emitStates();
 }
 
 fn hexBytes(a: Allocator, h: []const u8) ![]u8 {
@@ -2612,9 +2858,10 @@ fn syncFrame(a: Allocator, es: []const cbor.Entry) ![]u8 {
     return cbor.encode(a, .{ .map = try a.dupe(cbor.Entry, es) });
 }
 
-fn locatorFrame(a: Allocator, tp: []const u8, entries: []const struct { u64, []const u8 }) ![]u8 {
+/// A locator frame (plan 4.5): each entry {height, count, total: bytes(32)}.
+fn locatorFrame(a: Allocator, tp: []const u8, entries: []const struct { u64, u64, []const u8 }) ![]u8 {
     const loc = try a.alloc(Value, entries.len);
-    for (entries, loc) |e, *v| v.* = try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = e[0] } }, .{ .key = "anchor", .value = .{ .bytes = e[1] } } });
+    for (entries, loc) |e, *v| v.* = try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = e[0] } }, .{ .key = "count", .value = .{ .uint = e[1] } }, .{ .key = "total", .value = .{ .bytes = e[2] } } });
     return syncFrame(a, &.{ .{ .key = "kind", .value = .{ .text = "locator" } }, .{ .key = "topic", .value = .{ .text = tp } }, .{ .key = "locator", .value = .{ .array = loc } } });
 }
 
@@ -2628,7 +2875,7 @@ fn expectSyncError(v: Value, message: []const u8) !void {
     try std.testing.expectEqualStrings(message, v.getText("message").?);
 }
 
-test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2p row; locator agreement, admitted ranges, a transaction's BEEF; errors for a topic not served, an unknown kind, a frame not dag-cbor" {
+test "the sync protocol (0.15.0, skein-overlay#5; skein next plan 4.5): fn sync a filter on the libp2p row; locator agreement by totals, admitted ranges, a transaction's BEEF; errors for a topic not served, an unknown kind, a frame not dag-cbor" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2639,7 +2886,8 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
         const r = (try manifestRow(a, "/overlay/syncFrame")).?;
         try std.testing.expectEqualStrings("read", r.get("kind").?.string);
         try std.testing.expectEqualStrings("overlay.overlay.sync", r.get("handler").?.string);
-        for ([_][]const u8{ "/overlay/anchors", "/overlay/admitted", "/overlay/holds" }) |p| try std.testing.expect((try manifestRow(a, p)) != null);
+        for ([_][]const u8{ "/overlay/totals", "/overlay/admitted", "/overlay/holds" }) |p| try std.testing.expect((try manifestRow(a, p)) != null);
+        try std.testing.expect((try manifestRow(a, "/overlay/anchors")) == null);
     }
 
     var ms = c.store.MemStore.init(std.testing.allocator);
@@ -2669,33 +2917,41 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
     try admittedProven(&inst, try withFund(a, f, t1), t1.txid, pair);
     try admittedProven(&inst, try withFund(a, f, t2), t2.txid, pair);
     try admittedProven(&inst, try withFund(a, f, t3), t3.txid, try soloPath(a, 4, t3.txid));
-    const a2 = state.anchorStep(zero, hdr.hash(&h2), dbl(t1.txid, t2.txid));
-    const a3 = state.anchorStep(a2, hdr.hash(&h3), zero);
-    const a4 = state.anchorStep(a3, hdr.hash(&h4), t3.txid);
+    // The totals (plan 4.5): at 2 and 3 the pair, at 4 all three.
+    const a2 = xor3(&.{ t1.txid, t2.txid });
+    const a3 = a2;
+    const a4 = xor3(&.{ t1.txid, t2.txid, t3.txid });
     const other: [32]u8 = .{0x99} ** 32;
 
     var st = try inst.load();
 
-    // ------------------------------------------------ the locator: the highest height where the anchors agree
+    // ------------------------------------------------ the locator: the highest height where the totals (count and XOR) agree
     {
         // Agree at every height named: the highest, 4.
-        const all = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, &a4 }, .{ 3, &a3 }, .{ 2, &a2 } }));
+        const all = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, 3, &a4 }, .{ 3, 2, &a3 }, .{ 2, 2, &a2 } }));
         try std.testing.expectEqualStrings("locator", all.getText("kind").?);
         try std.testing.expectEqual(@as(u64, 2), all.getUint("genesisHeight").?);
         try std.testing.expectEqual(@as(u64, 4), all.getUint("tipHeight").?);
         try std.testing.expectEqual(@as(u64, 4), all.getUint("agreedHeight").?);
-        // A peer ahead of us (heights past our tip) that agrees below: 2, whatever the order named (0.22.0:
-        // no row at 3, an empty height, so a3 named there agrees on nothing).
-        const below = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 2, &a2 }, .{ 6, &other }, .{ 4, &other }, .{ 3, &a3 } }));
-        try std.testing.expectEqual(@as(u64, 2), below.getUint("agreedHeight").?);
+        // A peer ahead of us (heights past our tip) that agrees below: 3, whatever the order named (an
+        // empty height's total is the one below it: the pair).
+        const below = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 2, 2, &a2 }, .{ 6, 4, &other }, .{ 4, 3, &other }, .{ 3, 2, &a3 } }));
+        try std.testing.expectEqual(@as(u64, 3), below.getUint("agreedHeight").?);
         // Agreeing only at the genesis.
-        const low = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, &other }, .{ 3, &other }, .{ 2, &a2 } }));
+        const low = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, 3, &other }, .{ 3, 2, &other }, .{ 2, 2, &a2 } }));
         try std.testing.expectEqual(@as(u64, 2), low.getUint("agreedHeight").?);
-        // Agreeing at none (another history; heights below our genesis): the span, no agreedHeight.
-        const none = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, &other }, .{ 2, &other }, .{ 1, &a2 }, .{ 0, &zero } }));
+        // The same XOR with another count does not agree.
+        const counted = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, 5, &a4 }, .{ 2, 4, &a2 } }));
+        try std.testing.expect(counted.get("agreedHeight") == null);
+        // Agreeing at none (another history): the span, no agreedHeight.
+        const none = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, 3, &other }, .{ 2, 2, &other }, .{ 1, 2, &a2 } }));
         try std.testing.expect(none.get("agreedHeight") == null);
         try std.testing.expectEqual(@as(u64, 2), none.getUint("genesisHeight").?);
         try std.testing.expectEqual(@as(u64, 4), none.getUint("tipHeight").?);
+        // Below our genesis both hold nothing (count 0, zero): that agrees (plan 4.5: the highest height
+        // whose total equals ours).
+        const before_genesis = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{ .{ 4, 3, &other }, .{ 1, 0, &zero } }));
+        try std.testing.expectEqual(@as(u64, 1), before_genesis.getUint("agreedHeight").?);
         // An empty locator: the span only.
         const empty = try syncAsk(a, &st, try locatorFrame(a, "tm_demo", &.{}));
         try std.testing.expect(empty.get("agreedHeight") == null);
@@ -2704,14 +2960,16 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
         // No `locator` at all: the same.
         const missing = try syncAsk(a, &st, try syncFrame(a, &.{ .{ .key = "kind", .value = .{ .text = "locator" } }, .{ .key = "topic", .value = .{ .text = "tm_demo" } } }));
         try std.testing.expect(missing.get("agreedHeight") == null and missing.getUint("tipHeight").? == 4);
-        // Entries without a height or an anchor (bytes) do not count.
+        // Entries without a height, a count or a total (32 bytes) do not count.
         const odd = try syncAsk(a, &st, try syncFrame(a, &.{
             .{ .key = "kind", .value = .{ .text = "locator" } },
             .{ .key = "topic", .value = .{ .text = "tm_demo" } },
             .{ .key = "locator", .value = .{ .array = &.{
-                try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = 4 } }, .{ .key = "anchor", .value = .{ .text = try a.dupe(u8, &std.fmt.bytesToHex(a4, .lower)) } } }),
-                try mapOf(a, &.{.{ .key = "anchor", .value = .{ .bytes = &a3 } }}),
-                try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = 2 } }, .{ .key = "anchor", .value = .{ .bytes = &a2 } } }),
+                try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = 4 } }, .{ .key = "count", .value = .{ .uint = 3 } }, .{ .key = "total", .value = .{ .text = try a.dupe(u8, &std.fmt.bytesToHex(a4, .lower)) } } }),
+                try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = 4 } }, .{ .key = "total", .value = .{ .bytes = &a4 } } }),
+                try mapOf(a, &.{ .{ .key = "count", .value = .{ .uint = 2 } }, .{ .key = "total", .value = .{ .bytes = &a3 } } }),
+                try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = 3 } }, .{ .key = "count", .value = .{ .uint = 2 } }, .{ .key = "total", .value = .{ .bytes = a3[0..31] } } }),
+                try mapOf(a, &.{ .{ .key = "height", .value = .{ .uint = 2 } }, .{ .key = "count", .value = .{ .uint = 2 } }, .{ .key = "total", .value = .{ .bytes = &a2 } } }),
             } } },
         }));
         try std.testing.expectEqual(@as(u64, 2), odd.getUint("agreedHeight").?);
@@ -2719,7 +2977,7 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
         const neg = try syncAsk(a, &st, try syncFrame(a, &.{
             .{ .key = "kind", .value = .{ .text = "locator" } },
             .{ .key = "topic", .value = .{ .text = "tm_demo" } },
-            .{ .key = "locator", .value = .{ .array = &.{try mapOf(a, &.{ .{ .key = "height", .value = .{ .nint = 0 } }, .{ .key = "anchor", .value = .{ .bytes = &a2 } } })} } },
+            .{ .key = "locator", .value = .{ .array = &.{try mapOf(a, &.{ .{ .key = "height", .value = .{ .nint = 0 } }, .{ .key = "count", .value = .{ .uint = 2 } }, .{ .key = "total", .value = .{ .bytes = &a2 } } })} } },
         }));
         try expectSyncError(neg, "Invalid request: heights must be a comma list of heights");
     }
@@ -2800,7 +3058,7 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
         try std.testing.expectEqual(@as(usize, 2), two.len);
         try std.testing.expectEqualStrings(&hdr.toHex(t4.txid), two[0].text);
         try std.testing.expectEqualStrings(&hdr.toHex(t5.txid), two[1].text);
-        try std.testing.expect((try st2.tipsOf("tm_demo")).tail.count > 0);
+        try std.testing.expect((try st2.beat("tm_demo")).tail.count > 0);
         // t4 mined: out of the tail.
         const h5 = mine(hdr.hash(&h4), t4.txid, 1_700_002_800);
         try inst.headers(&.{&h5});
@@ -2814,7 +3072,7 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
 
     // ------------------------------------------------ errors: not served, no topic, unknown kind, not dag-cbor
     {
-        try expectSyncError(try syncAsk(a, &st, try locatorFrame(a, "tm_other", &.{.{ 4, &a4 }})), "tm_other is not served here");
+        try expectSyncError(try syncAsk(a, &st, try locatorFrame(a, "tm_other", &.{.{ 4, 3, &a4 }})), "tm_other is not served here");
         try expectSyncError(try syncAsk(a, &st, try syncFrame(a, &.{.{ .key = "kind", .value = .{ .text = "locator" } }})), "no topic");
         try expectSyncError(try syncAsk(a, &st, try syncFrame(a, &.{ .{ .key = "kind", .value = .{ .text = "gossip" } }, .{ .key = "topic", .value = .{ .text = "tm_demo" } } })), "no request gossip");
         try expectSyncError(try syncAsk(a, &st, "\xa1\x64kind"), "not dag-cbor");
@@ -2825,9 +3083,9 @@ test "the sync protocol (0.15.0, skein-overlay#5): fn sync a filter on the libp2
 
 // ---------------------------------------------------------------- register by call (0.18.0)
 
-/// A registration's effects in memory (registry.zig `Fx`): the heads a map (a head moved reads back
-/// moved, as in a step), the events and kept records collected, the overlay's state under
-/// `<app>/state` over the Instance's chain state, the Instance's topic and lookup programs and wire.
+/// A registration's effects in memory (registry.zig `Fx`): the heads a map (the kernel's `<app>/app`),
+/// the facts collected and emitted into the Instance's store (read back as a step reads its own), kept
+/// records collected, the overlay's state over the Instance's own facts, its topic and lookup programs.
 const FakeFx = struct {
     inst: *Instance,
     hm: *HeadMap,
@@ -2836,27 +3094,22 @@ const FakeFx = struct {
     /// The subscriptions made (`on(name, fn)`), one per (name, fn) as the kernel keeps them.
     subs: std.ArrayList([2][]const u8) = .empty,
 
-    fn advance(ctx: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
-        const self: *FakeFx = @ptrCast(@alignCast(ctx));
-        try self.hm.m.put(self.inst.a, try self.inst.a.dupe(u8, name), try self.inst.a.dupe(u8, cid));
-    }
     fn emit(ctx: *anyopaque, a: Allocator, ev: Value) anyerror![]const u8 {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
         try self.events.append(self.inst.a, ev);
+        try self.inst.ms.store().emit(a, ev);
         return a.dupe(u8, &cbor.cidOf(try cbor.encode(a, ev)));
     }
     fn keep(ctx: *anyopaque, cid: []const u8) anyerror!void {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
         try self.kept.append(self.inst.a, try self.inst.a.dupe(u8, cid));
     }
-    fn load(ctx: *anyopaque, a: Allocator, in: Value) anyerror!registry.Loaded {
+    fn load(ctx: *anyopaque, a: Allocator, in: Value) anyerror!state.State {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
-        // A registration's step (WP-O1, engine_vm `loadStep`): no chain state.
-        const s = self.inst.ms.store();
-        const h = self.hm.m.get(try std.fmt.allocPrint(a, "{s}/state", .{calls.appOf(in)}));
-        var st = try state.State.load(a, s, h, null);
+        // A registration's step (WP-O1, engine_vm `loadStep`): its own facts, nothing of the node.
+        var st = state.State.init(a, self.inst.ms.store(), calls.appOf(in));
         st.now = self.inst.now;
-        return .{ .st = st, .head = h };
+        return st;
     }
     fn on(ctx: *anyopaque, name: []const u8, func: []const u8) anyerror!void {
         const self: *FakeFx = @ptrCast(@alignCast(ctx));
@@ -2870,7 +3123,7 @@ const FakeFx = struct {
         return out.items;
     }
     fn fx(self: *FakeFx) registry.Fx {
-        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .advanceFn = advance, .emitFn = emit, .keepFn = keep, .loadFn = load };
+        return .{ .ctx = self, .store = self.inst.ms.store(), .heads = self.hm.heads(), .caller = self.inst.caller(), .emitFn = emit, .keepFn = keep, .loadFn = load };
     }
     /// The events emitted since `from`, by name.
     fn names(self: *FakeFx, a: Allocator, from: usize) ![]const []const u8 {
@@ -2966,7 +3219,7 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     try std.testing.expectEqual(@as(u64, 5000), step.getUint("at").?);
     try std.testing.expectEqualStrings("overlay", try config.selfRole(a, s, step, null));
 
-    // register {topic, program}: the set under `overlay/topics`, the facts (0.29.0): registered, then its state.
+    // register {topic, program}: the facts (0.29.0; plan 2.11 the set itself): registered, then its state.
     const reg = try byCall(a, &f, "register", try mapOf(a, &.{
         .{ .key = "topic", .value = .{ .text = "tm_call" } },
         .{ .key = "program", .value = .{ .text = "topic-demo" } },
@@ -2976,7 +3229,7 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     const result = reg.get("result").?;
     try std.testing.expectEqualStrings("tm_call", result.getText("topic").?);
     try std.testing.expect(result.get("active").?.boolean);
-    const set = try topics_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/topics").?));
+    const set = try topics_mod.registered(a, s, "overlay");
     try std.testing.expectEqual(@as(usize, 1), set.len);
     try std.testing.expectEqualStrings("tm_call", set[0].topic);
     try std.testing.expectEqualStrings("topic-demo", set[0].program);
@@ -2984,14 +3237,16 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     try std.testing.expectEqual(@as(usize, 2), evs.len);
     for (evs, [_][]const u8{ "overlay/topic/registered/tm_call", "overlay/topic/state/tm_call" }) |got, want| try std.testing.expectEqualStrings(want, got);
     try std.testing.expect(f.events.items[0].get("active").?.boolean);
+    try std.testing.expectEqualStrings("topic-demo", f.events.items[0].getText("program").?);
     try std.testing.expectEqual(@as(u64, 0), f.events.items[1].get("view").?.getUint("count").?);
-    // The record kept on the step: op register, the set, changed, and the call's caller.
+    try std.testing.expectEqual(@as(u64, 0), f.events.items[1].get("mined").?.getUint("count").?);
+    // The record kept on the step: op register, changed, and the call's caller (no set record: the facts are the set).
     try std.testing.expectEqual(@as(usize, 1), f.kept.items.len);
     const rec = try s.getValue(a, f.kept.items[0]);
     try std.testing.expectEqualStrings("overlay-result", rec.getText("kind").?);
     try std.testing.expectEqualStrings("register", rec.getText("op").?);
     try std.testing.expect(rec.get("changed").?.boolean);
-    try std.testing.expectEqualSlices(u8, hm.m.get("overlay/topics").?, rec.getCid("topics").?);
+    try std.testing.expect(rec.get("topics") == null);
     try std.testing.expectEqualSlices(u8, app.thread, rec.getBytes("caller").?);
     // Served from the next step or call on, as a registration by message is.
     const now = try config.resolve(a, s, hm.heads(), try withThread(a, s, try mapOf(a, &.{}), app.engine), null);
@@ -3006,7 +3261,7 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     try std.testing.expectEqual(@as(usize, 2), f.events.items.len);
     try std.testing.expect(!(try s.getValue(a, f.kept.items[1])).get("changed").?.boolean);
 
-    // registerLookup {service, program}: the set under `overlay/lookups`, the fact registered (the demo
+    // registerLookup {service, program}: the fact registered — the set itself (the demo
     // lookup supplies no beat body: no state fact).
     const lreg = try byCall(a, &f, "registerLookup", try mapOf(a, &.{
         .{ .key = "service", .value = .{ .text = "ls_call" } },
@@ -3015,7 +3270,7 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     try std.testing.expectEqualStrings("registerLookup", lreg.getText("fn").?);
     try std.testing.expectEqualStrings("ls_call", lreg.get("result").?.getText("service").?);
     try std.testing.expect(lreg.get("result").?.get("active").?.boolean);
-    const lset = try lookups_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/lookups").?));
+    const lset = try lookups_mod.registered(a, s, "overlay");
     try std.testing.expectEqual(@as(usize, 1), lset.len);
     try std.testing.expectEqualStrings("ls_call", lset[0].service);
     const levs = try f.names(a, 2);
@@ -3026,14 +3281,14 @@ test "register / registerLookup / deregister by call (0.18.0, skein-overlay#10):
     // deregister {topic} and deregisterLookup {service}: the sets without them, the facts {active: false}.
     const dereg = try byCall(a, &f, "deregister", try mapOf(a, &.{.{ .key = "topic", .value = .{ .text = "tm_call" } }}), app.thread);
     try std.testing.expect(!dereg.get("result").?.get("active").?.boolean);
-    try std.testing.expectEqual(@as(usize, 0), (try topics_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/topics").?))).len);
+    try std.testing.expectEqual(@as(usize, 0), (try topics_mod.registered(a, s, "overlay")).len);
     const devs = try f.names(a, 3);
     try std.testing.expectEqual(@as(usize, 1), devs.len);
     try std.testing.expectEqualStrings("overlay/topic/registered/tm_call", devs[0]);
     try std.testing.expect(!f.events.items[3].get("active").?.boolean);
     const ldereg = try byCall(a, &f, "deregisterLookup", try mapOf(a, &.{.{ .key = "service", .value = .{ .text = "ls_call" } }}), app.thread);
     try std.testing.expect(!ldereg.get("result").?.get("active").?.boolean);
-    try std.testing.expectEqual(@as(usize, 0), (try lookups_mod.entriesOf(a, try s.getValue(a, hm.m.get("overlay/lookups").?))).len);
+    try std.testing.expectEqual(@as(usize, 0), (try lookups_mod.registered(a, s, "overlay")).len);
     const ldevs = try f.names(a, 4);
     try std.testing.expectEqual(@as(usize, 1), ldevs.len);
     try std.testing.expectEqualStrings("overlay/lookup/registered/ls_call", ldevs[0]);
@@ -3075,7 +3330,7 @@ test "a registration by call refused (0.18.0): bad args answered bad-args with t
     }), app.thread), "register", "register: program nope is not a role in programs");
     const lbad = try byCall(a, &f, "registerLookup", try mapOf(a, &.{.{ .key = "program", .value = .{ .text = "lookup-demo" } }}), app.thread);
     try std.testing.expectEqualStrings("bad-args", lbad.get("error").?.getText("code").?);
-    try std.testing.expect(hm.m.get("overlay/topics") == null and hm.m.get("overlay/lookups") == null);
+    try std.testing.expectEqual(@as(usize, 0), ms.factCount());
     try std.testing.expectEqual(@as(usize, 0), f.events.items.len);
     // Each refusal's record kept on the step, its error and the caller.
     try std.testing.expectEqual(@as(usize, 3), f.kept.items.len);
@@ -3097,7 +3352,7 @@ test "a registration by call refused (0.18.0): bad args answered bad-args with t
         .{ .key = "program", .value = .{ .text = "topic-demo" } },
     }), lt), "register", "register: by call, the calling thread's program is of no app with an overlay engine (role `overlay`)");
     try std.testing.expectEqual(@as(usize, 4), f.kept.items.len);
-    try std.testing.expect(hm.m.get("overlay/topics") == null);
+    try std.testing.expectEqual(@as(usize, 0), (try topics_mod.registered(a, s, "overlay")).len);
 }
 
 // ---------------------------------------------------------------- undecided is not rejected (0.19.0)
@@ -3271,7 +3526,7 @@ test "a proof after a rejection (0.25.0, case a, skein-sdk 0.18.0; 0.28.0): admi
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "admitted", "reverted" }), inst.wire_.verdicts(t.txid));
     {
         var st = try inst.load();
-        try std.testing.expect((try st.pendingRecord(t.txid)) != null and !(try st.isApplied("tm_demo", t.txid))); // its context kept
+        try std.testing.expect((try st.contextOf(t.txid)) != null and !(try st.isApplied("tm_demo", t.txid))); // its context kept
         // Plan B10 [P]: unwound, it stays judged (declined), not walked again from a later BEEF.
         try std.testing.expect(try st.isDeclined("tm_demo", t.txid));
         try std.testing.expect(try st.judgedByAll(&.{"tm_demo"}, t.txid));
@@ -3299,7 +3554,7 @@ test "a proof after a rejection (0.25.0, case a, skein-sdk 0.18.0; 0.28.0): admi
     var st = try inst.load();
     try std.testing.expect(try st.isApplied("tm_demo", t.txid));
     const at2 = try st.minedAt("tm_demo", 2);
-    try std.testing.expectEqual(@as(usize, 1), at2.len);
+    try std.testing.expectEqual(@as(usize, 1), at2.txids.len);
 }
 
 
@@ -3323,7 +3578,7 @@ test "plan B10: a declined ancestor is not judged again; M18 — a later BEEF ca
     try std.testing.expect(try st0.isDeclined("tm_demo", p.txid));
     try std.testing.expect(try st0.isDeclined("tm_demo", f.txid));
     try std.testing.expect(!(try st0.isApplied("tm_demo", p.txid)));
-    const ev_p = (try st0.pendingRecord(p.txid)).?.getCid("event").?;
+    const ev_p = (try st0.contextOf(p.txid)).?.event;
     // C mints a token from P, its BEEF carrying F and P raw: only C is judged (the overlay's own
     // record says P and F were; the chain app is not asked); P's context is its own submission still.
     const cc = try spend(a, &p.tx, 0, &.{ .{ 1, &k.token }, .{ 8_000, &k.p2pkh } }, k.priv);
@@ -3340,15 +3595,15 @@ test "plan B10: a declined ancestor is not judged again; M18 — a later BEEF ca
     const tc = try inst.take(wire);
     try std.testing.expectEqual(Outcome.admitted, tc.outcome);
     var st1 = try inst.load();
-    try std.testing.expectEqualSlices(u8, ev_p, (try st1.pendingRecord(p.txid)).?.getCid("event").?);
-    try std.testing.expectEqualSlices(u8, tc.submission.?, (try st1.pendingRecord(cc.txid)).?.getCid("event").?);
+    try std.testing.expectEqualSlices(u8, ev_p, (try st1.contextOf(p.txid)).?.event);
+    try std.testing.expectEqualSlices(u8, tc.submission.?, (try st1.contextOf(cc.txid)).?.event);
     // A third delivery of the same BEEF: the subject applied — nothing judged, nothing rewritten.
     const n_2 = inst.count("identify");
     _ = try inst.take(wire);
     try std.testing.expectEqual(n_2, inst.count("identify"));
     var st2 = try inst.load();
-    try std.testing.expectEqualSlices(u8, tc.submission.?, (try st2.pendingRecord(cc.txid)).?.getCid("event").?);
-    try std.testing.expectEqualSlices(u8, ev_p, (try st2.pendingRecord(p.txid)).?.getCid("event").?);
+    try std.testing.expectEqualSlices(u8, tc.submission.?, (try st2.contextOf(cc.txid)).?.event);
+    try std.testing.expectEqualSlices(u8, ev_p, (try st2.contextOf(p.txid)).?.event);
 }
 
 test "WP-O1 one event F, t1, t2: F declined, t1 then t2 admitted in order in one callback (one walk, one entry); t2's previous coin t1:0 is consumed by t2 in the topic's own record; the same BEEF again: the node sends nothing, nothing changes" {
@@ -3376,21 +3631,19 @@ test "WP-O1 one event F, t1, t2: F declined, t1 then t2 admitted in order in one
     var st = try inst.load();
     try std.testing.expect(try st.isDeclined("tm_demo", x.f.txid));
     // `consumed`: t1's input (F:0) by t1, t2's (t1:0) by t2; so t1:0 is not counted, t2:0 is.
-    const tp = try state.topicPrefix(a, "tm_demo");
-    const t1_0 = c.store.outpointKey(x.t1.txid, 0);
-    try std.testing.expect(try st.map("consumed").has(try std.mem.concat(a, u8, &.{ tp, &t1_0, &x.t2.txid })));
+    const consumed = (try ms.store().latest(a, try state.names.consumed(a, "overlay", "tm_demo", x.t1.txid, 0, x.t2.txid))).?;
+    try std.testing.expect(consumed.getBool("by").?);
+    try std.testing.expect((try ms.store().latest(a, try state.names.consumed(a, "overlay", "tm_demo", x.f.txid, 0, x.t1.txid))).?.getBool("by").?);
     try std.testing.expect(!(try st.counted("tm_demo", x.t1.txid, 0)));
     try std.testing.expect(try st.counted("tm_demo", x.t2.txid, 0));
     try std.testing.expect((try st.view("tm_demo")).eql(viewOf(&.{.{ x.t2.txid, 0 }})));
     const facts = factCount(&inst);
-    const root = inst.ov_root.?;
-    // Again: every transaction held and watched — the node's ERR_KNOWN, no event; nothing judged.
+    // Again: every transaction held and watched — the node's ERR_KNOWN, no event; nothing judged, no fact.
     const again = try inst.take(two);
     try std.testing.expectEqual(Outcome.repeated, again.outcome);
     try std.testing.expectEqual(@as(usize, 1), inst.heard_events.items.len);
     try std.testing.expectEqual(@as(usize, 3), inst.count("identify"));
     try std.testing.expectEqual(facts, factCount(&inst));
-    try std.testing.expectEqualSlices(u8, root, inst.ov_root.?);
 }
 
 test "doStuff (alignWithChain): the handler's direct run and the subscription's step are the same work — mined known at intake places it as a later proof does; a rejection unwinds it the same by either" {
@@ -3415,19 +3668,19 @@ test "doStuff (alignWithChain): the handler's direct run and the subscription's 
         } else {
             try std.testing.expect((try inst.take(try withFund(a, f, t))).stepped.admitted);
             var st0 = try inst.load();
-            try std.testing.expectEqual(@as(usize, 0), (try st0.minedAt("tm_demo", 2)).len);
+            try std.testing.expectEqual(@as(usize, 0), (try st0.minedAt("tm_demo", 2)).txids.len);
             try std.testing.expectEqual(Chain.Outcome.proven, try inst.chainStatus(t.txid, "MINED", try soloPath(a, 2, t.txid)));
             _ = try inst.watched(t.txid);
         }
         var st = try inst.load();
         const at2 = try st.minedAt("tm_demo", 2);
-        try std.testing.expectEqual(@as(usize, 1), at2.len);
-        try std.testing.expectEqualSlices(u8, &t.txid, &at2[0]);
+        try std.testing.expectEqual(@as(usize, 1), at2.txids.len);
+        try std.testing.expectEqualSlices(u8, &t.txid, &at2.txids[0]);
         beats[i] = try st.beat("tm_demo");
     }
     try std.testing.expect(beats[0].eql(beats[1]));
     // Rejected: admitted, then the chain app rejects it — by the subscription's step (X) or the
-    // same function run directly as a handler runs it (Y): the same records, the same facts.
+    // same function run directly as a handler runs it (Y): the same facts.
     var roots: [2][]const u8 = undefined;
     var verdicts: [2][]const []const u8 = undefined;
     for (0..2) |i| {
@@ -3442,20 +3695,22 @@ test "doStuff (alignWithChain): the handler's direct run and the subscription's 
         if (i == 0) {
             try std.testing.expectEqual(@as(usize, 1), (try inst.watched(t.txid)).unapplied.len);
         } else {
-            // The node's change kept as the callback keeps it (`heard`), then the same function run
-            // directly over a step's state.
-            const chs = try inst.node.moved();
+            // The node's change kept as the callback keeps it (its heard fact), then the same function
+            // run directly over a step's state.
+            try std.testing.expectEqual(@as(usize, 1), inst.node.queue.items.len);
+            const chs = inst.node.queue.orderedRemove(0).getArray("changes").?;
             try std.testing.expectEqual(@as(usize, 1), chs.len);
-            var st = try inst.stepLoad(try inst.node.headersRoot());
+            var st = try inst.stepLoad();
             try st.putHeard(t.txid, chs[0]);
-            const ev = try ms.store().getValue(a, (try st.pendingRecord(t.txid)).?.getCid("event").?);
+            const ev = try ms.store().getValue(a, (try st.contextOf(t.txid)).?.event);
             try std.testing.expectEqual(@as(usize, 1), (try submit.alignWithChain(try inst.cx(&st), ev, &.{t.txid}, true)).unapplied.len);
-            inst.ov_root = try st.save();
+            _ = try st.emitStates();
+            inst.current = ms.store();
         }
         var st = try inst.load();
         try std.testing.expect(!(try st.isApplied("tm_demo", t.txid)));
         try std.testing.expect(try st.isDeclined("tm_demo", t.txid));
-        roots[i] = try a.dupe(u8, inst.ov_root.?);
+        roots[i] = try cbor.encode(a, .{ .array = inst.wire_.facts.items });
         verdicts[i] = inst.wire_.verdicts(t.txid);
     }
     try std.testing.expectEqualSlices(u8, roots[0], roots[1]);
@@ -3491,6 +3746,7 @@ fn provenAgainstHeld(a: Allocator) !void {
     try inst.headers(&.{&m2.header});
     // Not refused (proven: the chain stage's recheck passes a mined one), and judged WITH the coin: B's token
     // output admitted, the coin retained (the sync row's intake).
+    const rej0 = inst.rejected_args.items.len;
     const r = try inst.take(m2.beef);
     try std.testing.expectEqual(Outcome.admitted, r.outcome);
     const topics = (try ms.store().getValue(a, r.submission.?)).getArray("topics").?;
@@ -3505,23 +3761,23 @@ fn provenAgainstHeld(a: Allocator) !void {
     try std.testing.expect(try inst.applied(sb.txid));
     var ch = try inst.chain();
     try std.testing.expectEqual(c.state.Status.proven, try ch.status(sb.txid));
-    // skein-sdk 0.21.0: A is rejected (double-spent, by B) in the chain app's `proof` step for B.
-    try std.testing.expectEqual(c.state.Status.unproven, try ch.status(x.sa.txid));
-    try inst.chainSettle();
-    ch = try inst.chain();
+    // skein-sdk (facts): A is rejected (double-spent, by B) in the record step that holds B mined.
     try std.testing.expectEqual(c.state.Status.rejected, try ch.status(x.sa.txid));
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"admitted"}), inst.wire_.verdicts(sb.txid));
-    // A's subscription's step on its rejection (the chain app's fact: double-spent, by B) reads the
-    // chain state (rejected) and unwinds A.
-    const rej0 = inst.rejected_args.items.len;
-    const un = try inst.watched(x.sa.txid);
-    try std.testing.expect(un.unapplied.len > 0);
-    // The lookup's `rejected` hook is told A gives back nothing: the coin it consumed, B consumes.
+    // A's subscription's step on its rejection (the chain app's fact: double-spent, by B, raised in
+    // that same record step, which tells it to this instance there) unwinds A: its event heard with
+    // B's intake, BEFORE the register event that judges B.
+    try std.testing.expect(!(try inst.applied(x.sa.txid)));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "admitted", "reverted" }), inst.wire_.verdicts(x.sa.txid));
+    try std.testing.expect((try inst.watched(x.sa.txid)).unapplied.len == 0); // nothing more to hear
+    // The lookup's `rejected` hook is told A gives back the coin it consumed (t1:0): B, judged after,
+    // has not consumed it yet. (skein-sdk 0.21.0 rejected A in a later step, after B's admission: then
+    // A gave back nothing.)
     try std.testing.expectEqual(rej0 + 1, inst.rejected_args.items.len);
     const rarg = inst.rejected_args.items[rej0];
     try std.testing.expectEqualSlices(u8, &c.store.hashCid(.tx, x.sa.txid), rarg.getCid("tx").?);
-    try expectUints(&.{}, rarg.get("givenBack"));
-    // So ls_demo keeps t1:0 spent (by B): it lists it only with includeSpent.
+    try expectUints(&.{0}, rarg.get("givenBack"));
+    // B then consumes it: ls_demo keeps t1:0 spent (by B): it lists it only with includeSpent.
     const live = try inst.look(&.{ .{ .key = "txid", .value = .{ .text = &hdr.toHex(x.t1.txid) } }, .{ .key = "outputIndex", .value = .{ .uint = 0 } }, .{ .key = "topic", .value = .{ .text = "tm_demo" } } });
     try std.testing.expectEqual(@as(usize, 0), live.len);
     const any = try inst.look(&.{ .{ .key = "txid", .value = .{ .text = &hdr.toHex(x.t1.txid) } }, .{ .key = "outputIndex", .value = .{ .uint = 0 } }, .{ .key = "topic", .value = .{ .text = "tm_demo" } }, .{ .key = "includeSpent", .value = .{ .boolean = true } } });
@@ -3594,7 +3850,15 @@ const KeepCount = struct {
     inner: Store,
     keeps: usize = 0,
     fn store(self: *KeepCount) Store {
-        return .{ .ptr = self, .getFn = get, .putFn = put, .putBlockFn = putBlock, .keepFn = keep, .edgesFn = edges };
+        return .{ .ptr = self, .getFn = get, .putFn = put, .putBlockFn = putBlock, .keepFn = keep, .edgesFn = edges, .eventsFn = events, .emitFn = emit };
+    }
+    fn events(ptr: *anyopaque, a: Allocator, q: c.store.FactQuery) anyerror![]const c.store.Fact {
+        const self: *KeepCount = @ptrCast(@alignCast(ptr));
+        return self.inner.facts(a, q);
+    }
+    fn emit(ptr: *anyopaque, a: Allocator, fact: Value) anyerror!void {
+        const self: *KeepCount = @ptrCast(@alignCast(ptr));
+        return self.inner.emit(a, fact);
     }
     fn get(ptr: *anyopaque, a: Allocator, cid: []const u8) anyerror![]const u8 {
         const self: *KeepCount = @ptrCast(@alignCast(ptr));
@@ -3656,7 +3920,6 @@ fn heldRun(n: usize, raw_held: bool) !HeldRun {
         try held.append(a, t);
         prev_tx = t.tx;
     }
-    inst.node.root = try ch.save();
     const s = try spend(a, &prev_tx, 0, &.{ .{ 1, &k.token }, .{ 500, &k.p2pkh } }, k.priv);
     var es: std.ArrayList(beef.Entry) = .empty;
     try es.append(a, if (raw_held) f.entry else .{ .txid = f.txid, .format = .txid_only });
@@ -3764,10 +4027,7 @@ test "0.28.1 a held unmined entry carried raw with a BUMP we lack, beside a new 
     try std.testing.expectEqual(@as(usize, 1), items.len);
     const done = t.stepped;
     try std.testing.expect(done.admitted);
-    // The chain stage's record linked P (its `chain/proof` fact raised by the chain app), P proven.
-    var linked_p = false;
-    for (inst.unsettled.items) |ux| linked_p = linked_p or std.mem.eql(u8, &ux, &p.txid);
-    try std.testing.expect(linked_p);
+    // The chain stage's record proved P (its `chain/proof/…` facts raised by the chain app), P mined.
     var ch = try inst.chain();
     try std.testing.expectEqual(c.state.Status.proven, try ch.status(p.txid));
     try std.testing.expect(try inst.applied(s.txid));
@@ -3834,7 +4094,7 @@ test "skein next (CF1): register takes no BEEF — {topic, program} under role r
         .{ .key = "seed", .value = .{ .bytes = &.{ 1, 0, 0xbe, 0xef } } },
     }), app.thread);
     try std.testing.expectEqualStrings("register: unknown argument seed: want {topic, program}", bad.get("error").?.getText("message").?);
-    try std.testing.expect(hm.m.get("overlay/topics") == null);
+    try std.testing.expectEqual(@as(usize, 0), (try topics_mod.registered(a, s, "overlay")).len);
     try std.testing.expectEqual(@as(usize, 0), f.events.items.len);
     try std.testing.expectEqual(calls0, inst.recorded.items.len);
     // Without one: registered.
@@ -3844,7 +4104,7 @@ test "skein next (CF1): register takes no BEEF — {topic, program} under role r
     }), app.thread);
     try std.testing.expect(ok.get("error") == null);
     try std.testing.expect(ok.get("result").?.get("active").?.boolean);
-    try std.testing.expect(hm.m.get("overlay/topics") != null);
+    try std.testing.expectEqual(@as(usize, 1), (try topics_mod.registered(a, s, "overlay")).len);
     try std.testing.expectEqual(calls0, inst.recorded.items.len);
 }
 
@@ -3912,7 +4172,7 @@ test "CF4 tm_chain_demo: a root admitted; a child of an admitted output admitted
 
 // ---------------------------------------------------------------- step 1, WP-O1: the callback
 
-test "WP-O1 the callback judges once: the first event names a transaction and the topic runs; a later `mined` only places it (no topic run, its anchor kept); a later `rejected` unwinds it (no topic run)" {
+test "WP-O1 the callback judges once: the first event names a transaction and the topic runs; a later `mined` only places it (no topic run, its block value folded); a later `rejected` unwinds it (no topic run)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -3929,7 +4189,7 @@ test "WP-O1 the callback judges once: the first event names a transaction and th
     try std.testing.expectEqual(n0 + 2, inst.count("identify")); // F (declined), ta
     try std.testing.expectEqual(Outcome.admitted, (try inst.take(try atomic(a, tb))).outcome);
     try std.testing.expectEqual(n0 + 3, inst.count("identify")); // tb alone: F is watched already
-    // ta mined at 2: the node tells `mined`; placed, its anchor at 2; no topic run.
+    // ta mined at 2: the node tells `mined`; folded into the block value at 2; no topic run.
     const h2 = mine(hdr.hash(&f.h1), ta.txid, 1_700_001_200);
     try inst.headers(&.{&h2});
     try std.testing.expectEqual(Chain.Outcome.proven, try inst.chainStatus(ta.txid, "MINED", try soloPath(a, 2, ta.txid)));
@@ -3937,8 +4197,8 @@ test "WP-O1 the callback judges once: the first event names a transaction and th
     try std.testing.expect(!placed.admitted);
     try std.testing.expectEqual(n0 + 3, inst.count("identify"));
     var st = try inst.load();
-    try std.testing.expectEqualSlices(u8, &ta.txid, &(try st.minedAt("tm_demo", 2))[0]);
-    try std.testing.expect((try st.anchorAt("tm_demo", 2)) != null);
+    try std.testing.expectEqualSlices(u8, &ta.txid, &(try st.minedAt("tm_demo", 2)).txids[0]);
+    try expectBlockValue(&st, "tm_demo", 2, 1, &.{ta.txid});
     // tb rejected: unwound — the judgement removed, the lookup told; no topic run.
     try std.testing.expectEqual(Chain.Outcome.rejected, try inst.chainStatus(tb.txid, "REJECTED", null));
     const un = try inst.answer(tb.txid);
@@ -3950,7 +4210,7 @@ test "WP-O1 the callback judges once: the first event names a transaction and th
     try std.testing.expect((try inst.hear()) == null);
 }
 
-test "WP-O1 a step reads only what its instance holds: no chain state (a chain read refuses), no edges; the instance holds the event's blocks and not the node's state; every block a record of the callback names is held" {
+test "WP-O1 a step reads only what its instance holds: nothing of the node (a node read refuses), no edges; the instance holds the event's blocks and none of the node's facts; every block a record of the callback names is held" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -3964,14 +4224,17 @@ test "WP-O1 a step reads only what its instance holds: no chain state (a chain r
     const t = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
     const tk = try inst.take(try withFund(a, f, t));
     try std.testing.expectEqual(Outcome.admitted, tk.outcome);
-    // A step's state: no chain state, no edges.
-    var st = try inst.stepLoad(try inst.node.headersRoot());
+    // A step's state: nothing of the node, no edges.
+    var st = try inst.stepLoad();
+    inst.current = ms.store();
     try std.testing.expectError(error.NoChainInStep, st.chainRead());
     try std.testing.expectError(error.NoEdges, inst.stepStore().edges(a, &c.store.hashCid(.tx, f.txid), "spends"));
-    // The instance holds the event's blocks (F, t), not the node's state record.
+    // The instance holds the event's blocks (F, t); the event names no node state and no headers
+    // (skein-chain 0.15.0 `watchEventOf`); the instance holds none of the node's facts.
     const ev = inst.heard_events.items[0];
     for (ev.getArray("blocks").?) |b| try std.testing.expect(ms.blocks.contains(b.cid));
-    try std.testing.expect(!ms.blocks.contains(ev.getCid("node").?));
+    try std.testing.expect(ev.get("node") == null and ev.get("headers") == null);
+    try std.testing.expectEqual(@as(usize, 0), (try ms.store().facts(a, .{ .name = "chain/", .prefix = true })).len);
     // Every block the records name (tx, ancillary, refs) is held; no record names a BEEF.
     for (tk.stepped.records) |rc| {
         const r = try ms.store().getValue(a, rc);
@@ -3984,7 +4247,7 @@ test "WP-O1 a step reads only what its instance holds: no chain state (a chain r
     try std.testing.expect(ctx.get("beef") == null and ctx.get("offChainValues") == null);
 }
 
-test "WP-O1 / WP-O4 the headers root: the root then its mined child, each heard in order; the child placed at 3 and the anchors settled from the root the event names (BRC-136's fold over the host chain's headers)" {
+test "WP-O1 / WP-O4 (skein next, plan 4.3) the root then its mined child, each heard in order: the child folded into the block value at 3 from the change's own height and block — no header read in the step" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4008,16 +4271,17 @@ test "WP-O1 / WP-O4 the headers root: the root then its mined child, each heard 
     try std.testing.expectEqual(Outcome.admitted, (try inst.take(m3.beef)).outcome);
     var st = try inst.load();
     try std.testing.expect(try st.isApplied("tm_chain_demo", child.txid));
-    try std.testing.expectEqualSlices(u8, &child.txid, &(try st.minedAt("tm_chain_demo", 3))[0]);
-    // The anchors over heights 2..3 from the host chain's headers: BRC-136's fold.
-    const r2 = try state.basmRoot(a, &.{root.txid});
-    const r3 = try state.basmRoot(a, &.{child.txid});
-    const a2 = state.anchorStep(.{0} ** 32, hdr.hash(&m2.header), r2);
-    const a3 = state.anchorStep(a2, hdr.hash(&m3.header), r3);
-    try std.testing.expectEqualSlices(u8, &a3, &(try st.anchorAt("tm_chain_demo", 3)).?.anchor);
-    // A step given no root cannot settle anchors: the step reads no node state.
-    const bare = try inst.stepLoad(null);
-    try std.testing.expect(bare.headers == null);
+    try std.testing.expectEqualSlices(u8, &child.txid, &(try st.minedAt("tm_chain_demo", 3)).txids[0]);
+    // The block values at 2 and 3, each naming its block as the node's change did; the totals.
+    try expectBlockValue(&st, "tm_chain_demo", 2, 1, &.{root.txid});
+    try expectBlockValue(&st, "tm_chain_demo", 3, 1, &.{child.txid});
+    try std.testing.expectEqualSlices(u8, &hdr.hash(&m2.header), &(try blockValueAt(&st, "tm_chain_demo", 2)).?.block.?);
+    try std.testing.expectEqualSlices(u8, &hdr.hash(&m3.header), &(try blockValueAt(&st, "tm_chain_demo", 3)).?.block.?);
+    const tt = (try st.totals("tm_chain_demo", &.{3})).totals[0];
+    try std.testing.expectEqual(@as(u64, 2), tt.count);
+    try std.testing.expectEqualSlices(u8, &xor3(&.{ root.txid, child.txid }), &tt.total);
+    // The instance holds no header (the node's facts are the node's).
+    try std.testing.expectEqual(@as(usize, 0), (try ms.store().facts(a, .{ .name = "chain/header/", .prefix = true })).len);
 }
 
 test "WP-O1 `consumed`: a row for EVERY input of an applied transaction (as the kernel's `spends` edges answered `counted`) — a spender applied before its coin's transaction was admitted keeps that coin out of the view's count" {
@@ -4038,17 +4302,16 @@ test "WP-O1 `consumed`: a row for EVERY input of an applied transaction (as the 
     // X heard afterwards: a root, admitted — its output 0 admitted, consumed already by S.
     try std.testing.expectEqual(Outcome.admitted, (try inst.take(try withFund(a, f, x))).outcome);
     var st = try inst.load();
-    const tp = try state.topicPrefix(a, "tm_chain_demo");
-    const op = c.store.outpointKey(x.txid, 0);
-    try std.testing.expect(try st.map("admitted").has(try std.mem.concat(a, u8, &.{ tp, &op })));
-    try std.testing.expect(try st.map("consumed").has(try std.mem.concat(a, u8, &.{ tp, &op, &s.txid })));
+    const consumed_name = try state.names.consumed(a, "overlay", "tm_chain_demo", x.txid, 0, s.txid);
+    try std.testing.expect(try st.admittedOut("tm_chain_demo", x.txid, 0));
+    try std.testing.expect((try ms.store().latest(a, consumed_name)).?.getBool("by").?);
     try std.testing.expect(!(try st.counted("tm_chain_demo", x.txid, 0)));
     try std.testing.expect(try st.counted("tm_chain_demo", x.txid, 1));
-    // S unwound (rejected): its rows go; X:0 counted again.
+    // S unwound (rejected): its rows say `by: false`; X:0 counted again.
     try std.testing.expectEqual(Chain.Outcome.rejected, try inst.chainStatus(s.txid, "REJECTED", null));
     try std.testing.expectEqual(@as(usize, 1), (try inst.answer(s.txid)).unapplied.len);
     var st2 = try inst.load();
-    try std.testing.expect(!(try st2.map("consumed").has(try std.mem.concat(a, u8, &.{ tp, &op, &s.txid }))));
+    try std.testing.expect(!(try ms.store().latest(a, consumed_name)).?.getBool("by").?);
     try std.testing.expect(try st2.counted("tm_chain_demo", x.txid, 0));
 }
 
@@ -4088,8 +4351,8 @@ test "WP-O1 judged per topic (Q8): a topic served after a transaction was judged
     var st = try inst.load();
     try std.testing.expect(try st.isApplied("tm_late", t.txid));
     try std.testing.expect(try st.isApplied("tm_demo", t.txid));
-    try std.testing.expectEqualSlices(u8, &t.txid, &(try st.minedAt("tm_demo", 2))[0]);
-    try std.testing.expectEqualSlices(u8, &t.txid, &(try st.minedAt("tm_late", 2))[0]);
+    try std.testing.expectEqualSlices(u8, &t.txid, &(try st.minedAt("tm_demo", 2)).txids[0]);
+    try std.testing.expectEqualSlices(u8, &t.txid, &(try st.minedAt("tm_late", 2)).txids[0]);
     // Both judged it now: a later event (a reorg's) runs no topic.
     const h2b = mine(hdr.hash(&f.h1), f.txid, 1_700_001_300);
     const h3b = mine(hdr.hash(&h2b), f.txid, 1_700_001_900);
@@ -4256,7 +4519,7 @@ test "WP-O2 `submitted` and `synced` answer from the overlay's own records: admi
     }
 }
 
-test "WP-O2 the unlogged reads stand on the chain state at the root the `chain` import gives (the node's current one; the instance holds none): ls_demo's lookup and the compact form's BEEF, /holds and syncFrame `tx` with the BEEF; with no chain state the BEEF is not there; /anchors reads no chain state" {
+test "WP-O2 (skein next, plan 3.1) the unlogged reads read the node's facts through the `chain` import (the instance holds none): ls_demo's lookup and the compact form's BEEF, /holds and syncFrame `tx` with the BEEF; over a node that does not hold it the BEEF is not there, and a lookup given no node reader refuses; /totals reads nothing of the node" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -4269,24 +4532,30 @@ test "WP-O2 the unlogged reads stand on the chain state at the root the `chain` 
     try inst.headers(&.{&f.h1});
     const tok = try spend(a, &f.tx, 0, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
     _ = try inst.admitted(try withFund(a, f, tok), tok.txid);
-    // The instance's own store holds no chain state record: only the node's root names one.
-    try std.testing.expect(inst.node.root != null);
-    try std.testing.expect(ms.store().tryGet(a, inst.node.root.?) == null);
+    // The instance's own store holds none of the node's facts.
+    try std.testing.expectEqual(@as(usize, 0), (try ms.store().facts(a, .{ .name = "chain/", .prefix = true })).len);
 
-    var at_node = try state.openRead(a, inst.readStore(), inst.ov_root, inst.node.root, .regtest);
-    var none = try state.openRead(a, inst.readStore(), inst.ov_root, null, .regtest);
-    // ls_demo's lookup (the lookup program, fn "lookup", the chain state's root given): the output with its BEEF.
+    var at_node = try inst.load();
+    // A read whose node holds nothing (an empty node's facts).
+    var empty_node = c.store.MemStore.init(std.testing.allocator);
+    defer empty_node.deinit();
+    var none = state.State.init(a, inst.readStore(), "overlay");
+    const none_ch = try a.create(Chain);
+    none_ch.* = Chain.init(a, empty_node.store(), .regtest, "chain");
+    none.ch = none_ch;
+    // ls_demo's lookup (the lookup program, fn "lookup", the node's reader given): the output with its BEEF.
     const query = try mapOf(a, &.{.{ .key = "topic", .value = .{ .text = "tm_demo" } }});
     const outs = try inst.look(&.{.{ .key = "topic", .value = .{ .text = "tm_demo" } }});
     try std.testing.expectEqual(@as(usize, 1), outs.len);
     const want_beef = (try (try at_node.chainRead()).beefOf(tok.txid)).?;
     try std.testing.expectEqualSlices(u8, want_beef, outs[0].getBytes("beef").?);
-    try std.testing.expectError(error.UnknownTransaction, lookup.handle(a, ls.spec, inst.readStore(), .regtest, inst.ls_state, null, "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query)));
+    try std.testing.expectError(error.UnknownTransaction, lookup.handle(a, ls.spec, inst.readStore(), .regtest, inst.ls_state, empty_node.store(), "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query)));
+    try std.testing.expectError(error.NoChainRead, lookup.handle(a, ls.spec, inst.readStore(), .regtest, inst.ls_state, null, "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query)));
     // The compact form's one BEEF of them all.
     const many = try state.beefOfMany(try at_node.chainRead(), &.{tok.txid});
     try std.testing.expectEqual(tok.txid, (try beef.parse(a, many)).subject().?);
     try std.testing.expect(std.meta.isError(state.beefOfMany(try none.chainRead(), &.{tok.txid})));
-    // /holds: the BEEF at the node's root; none without chain state.
+    // /holds: the BEEF from the node's facts; none over a node that does not hold it.
     const h = (try at_node.holds(served, tok.txid)).?;
     try std.testing.expect((try routes.heldAnswer(a, &at_node, h)).get("beef") != null);
     try std.testing.expect((try routes.heldAnswer(a, &none, h)).get("beef") == null);
@@ -4298,9 +4567,9 @@ test "WP-O2 the unlogged reads stand on the chain state at the root the `chain` 
     }));
     try std.testing.expect((try routes.syncAnswer(a, &at_node, served, frame)).get("beef") != null);
     try std.testing.expect((try routes.syncAnswer(a, &none, served, frame)).get("beef") == null);
-    // /anchors: the overlay's own state alone (no chain state opened) answers as over the node's.
-    var own = try state.State.load(a, inst.readStore(), inst.ov_root, null);
-    try std.testing.expectEqualSlices(u8, try cbor.encode(a, try routes.anchorsAnswer(a, &at_node, "tm_demo", null)), try cbor.encode(a, try routes.anchorsAnswer(a, &own, "tm_demo", null)));
+    // /totals: the overlay's own facts alone (no node reader) answer as with it.
+    var own = state.State.init(a, inst.readStore(), "overlay");
+    try std.testing.expectEqualSlices(u8, try cbor.encode(a, try routes.totalsAnswer(a, &at_node, "tm_demo", null)), try cbor.encode(a, try routes.totalsAnswer(a, &own, "tm_demo", null)));
 }
 
 // ---------------------------------------------------------------- step 1, WP-O3: the gate asks the callback's question
@@ -4396,12 +4665,11 @@ fn unknownWhy(a: Allocator, t: []const u8, needs: []const [32]u8) ![]const u8 {
     return std.mem.concat(a, u8, &.{ submit.unknown_prefix, t, ": ", try topic.missingText(a, needs) });
 }
 
-/// WP-O4: the overlay's state record names no `waiting` map, and no `pending` record of `txids` an
-/// `undecided` field.
+/// WP-O4: the overlay keeps no `waiting` fact, and no context fact of `txids` an `undecided` field.
 fn noUndecidedState(inst: *Instance, txids: []const [32]u8) !void {
-    var st = try inst.load();
-    if (inst.ov_root) |r| try std.testing.expect((try st.record(r)).get("maps").?.get("waiting") == null);
-    for (txids) |t| if (try st.pendingRecord(t)) |p| try std.testing.expect(p.get("undecided") == null);
+    const a = inst.a;
+    try std.testing.expectEqual(@as(usize, 0), (try inst.ms.store().facts(a, .{ .name = "overlay/waiting", .prefix = true })).len);
+    for (txids) |t| if (try inst.ms.store().latest(a, try state.names.context(a, "overlay", t))) |p| try std.testing.expect(p.get("undecided") == null);
 }
 
 const O3Case = enum { root, child_with_parent, child_parent_admitted, child_parent_unheard, child_parent_txid_only, child_racing_parent, plain_spend };
@@ -4417,7 +4685,7 @@ test "WP-O3 / WP-O4 the check asks the callback's question: one rule (held = hea
         const x = try O3.make(a, &inst);
         var subject = x.c.txid;
         var bytes: []const u8 = x.bC;
-        var fresh: []const Value = &.{};
+        var fresh: usize = 0;
         switch (case) {
             .root => {
                 subject = x.p.txid;
@@ -4434,7 +4702,8 @@ test "WP-O3 / WP-O4 the check asks the callback's question: one rule (held = hea
             // P registered by this instance, its event not delivered yet (the parent in flight).
             .child_racing_parent => {
                 _ = try inst.ingest(x.bP);
-                fresh = try inst.node.watch(&.{ x.f.txid, x.p.txid });
+                fresh = try inst.node.register(&.{ x.f.txid, x.p.txid });
+                try std.testing.expect(fresh > 0);
             },
             .plain_spend => {
                 subject = x.x.txid;
@@ -4461,7 +4730,7 @@ test "WP-O3 / WP-O4 the check asks the callback's question: one rule (held = hea
         }
         if (case == .child_racing_parent) {
             // The parent's event heard: the child sent again passes.
-            _ = try inst.deliver(fresh);
+            _ = try inst.hear();
             g = try inst.gateOf(.{ .bytes = bytes });
             try std.testing.expect(g == .pass);
         }
@@ -4544,7 +4813,7 @@ test "WP-O3 / WP-O4 the gate reads nothing of the node: no chain state (a chain 
         defer ms.deinit();
         var inst = try servedInstance(a, &ms, .both);
         const x = try O3.make(a, &inst);
-        var st = try state.State.load(a, ms.store(), inst.ov_root, null);
+        var st = state.State.init(a, ms.store(), "overlay");
         try std.testing.expectError(error.NoChainInStep, st.chainRead());
         _ = try inst.ingest(x.bP);
         const g0 = try inst.gateIn(.{ .bytes = x.bC }, ms.store());

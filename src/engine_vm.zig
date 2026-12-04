@@ -1,10 +1,10 @@
 //! The engine's wiring over the `skein` imports (the `sk` module, vm.zig):
 //! its configuration (config.zig, through the `head` import), its calls of
 //! topics and lookup services (`call`), the facts (WP-O4: no launched step), and the overlay's
-//! state as a step loads it (`loadStep`: no chain state —
-//! WP-O1, a step reads only what its instance holds — and the header map at a given root) or a read
-//! loads it (`load`: over the node's current chain state, the `chain` import's root, read only — WP-O2;
-//! `loadOwn`: a read that reads no chain state). skein next: no messages to the instance
+//! state (state.zig: its own facts through `events` and `emit`) as a step reads it (`loadStep`: no
+//! node — WP-O1, a step reads only what its instance holds) or a read (`load`: with the node's chain
+//! reader over the `chain` import, for the three things a view reads of the node, plan 3.1;
+//! `loadOwn`: a read that reads nothing of the node). skein next: no messages to the instance
 //! itself, no answers to a submitter, no address book, no gossip out, no subscription, no in-VM call
 //! of a chain app. wasm32-wasi only.
 const std = @import("std");
@@ -65,55 +65,42 @@ pub fn network(in: Value) !c.chain.Network {
     return c.chain.Network.parse(name) orelse error.BadConfig;
 }
 
-/// The head the overlay's state lives under: `<app>/state`.
-pub fn stateHead(a: Allocator, in: Value) ![]const u8 {
-    return std.fmt.allocPrint(a, "{s}/state", .{calls.appOf(in)});
+/// A READ's overlay state with the node's chain reader (skein-sdk `chain.state.State` over
+/// `vm.nodeStore()`, the `chain` import: the install's node through the kernel's chain service), read
+/// only, for a BEEF's merkle paths, `/admitted`'s BUMPs and outside spends (plan 3.1). Never in a step
+/// (`loadStep`), where the import is refused, nor in the gate (WP-O3: `loadOwn`).
+pub fn load(a: Allocator, in: Value) !state.State {
+    var st = state.State.init(a, vm.store(), calls.appOf(in));
+    const ch = try a.create(state.Chain);
+    ch.* = state.Chain.init(a, vm.nodeStore(), try network(in), "chain");
+    st.ch = ch;
+    return st;
 }
 
-/// A READ's overlay state (`<app>/state`) over the node's chain state as it is NOW (WP-O2: the root the
-/// `chain` import answers, `vm.chainRoot` — the install's node through the kernel's chain service, the
-/// instance holding no chain state of its own), read only (`state.openRead`); `head` the overlay state's
-/// CID it loaded. Never in a step (`loadStep`), where the import is refused, nor in the gate (WP-O3:
-/// `loadOwn`).
-pub fn load(a: Allocator, in: Value) !struct { st: state.State, head: ?[]const u8 } {
-    const s = vm.store();
-    const h = try vm.head(a, try stateHead(a, in));
-    return .{ .st = try state.openRead(a, s, h, try vm.chainRoot(a), try network(in)), .head = h };
-}
-
-/// A READ that reads no chain state (WP-O2: `/anchors`, `submitted`, `synced`): the overlay's own
-/// state alone; the chain service is not asked (a chain read fails `NoChainInStep`).
+/// A READ that reads nothing of the node (WP-O2: `/totals`, `submitted`, `synced`, the gate): the
+/// overlay's own facts alone (a node read fails `NoChainInStep`).
 pub fn loadOwn(a: Allocator, in: Value) !state.State {
-    return state.State.load(a, vm.store(), try vm.head(a, try stateHead(a, in)), null);
+    return state.State.init(a, vm.store(), calls.appOf(in));
 }
 
-/// A STEP's overlay state (WP-O1): no chain state (a step reads only what its instance holds; a
-/// chain read refuses, `State.chainRead`), and the header map at `headers` (the root the node's
-/// event names; null: none) for the anchors.
-pub fn loadStep(a: Allocator, in: Value, headers: ?[]const u8) !struct { st: state.State, head: ?[]const u8 } {
-    const s = vm.store();
-    const h = try vm.head(a, try stateHead(a, in));
-    var st = try state.State.load(a, s, h, null);
-    try st.useHeaders(headers, try network(in));
-    return .{ .st = st, .head = h };
+/// A STEP's overlay state (WP-O1): its own facts, the step's included; no node (a step reads only
+/// what its instance holds; a node read refuses, `State.chainRead`).
+pub fn loadStep(a: Allocator, in: Value) !state.State {
+    return state.State.init(a, vm.store(), calls.appOf(in));
 }
 
-fn advanceImpl(_: *anyopaque, name: []const u8, cid: []const u8) anyerror!void {
-    return vm.advance(name, cid);
-}
 fn emitImpl(_: *anyopaque, a: Allocator, ev: Value) anyerror![]const u8 {
     return vm.emitEvent(a, ev);
 }
 fn keepImpl(_: *anyopaque, cid: []const u8) anyerror!void {
     return vm.keep(cid);
 }
-fn loadImpl(_: *anyopaque, a: Allocator, in: Value) anyerror!registry.Loaded {
-    const l = try loadStep(a, in, null);
-    return .{ .st = l.st, .head = l.head };
+fn loadImpl(_: *anyopaque, a: Allocator, in: Value) anyerror!state.State {
+    return loadStep(a, in);
 }
 
 /// A registration's effects (registry.zig), over the `skein` imports: the step's (or, by call, the
-/// calling step's) head moves, events and kept records.
+/// calling step's) facts and kept records.
 pub fn effects() registry.Fx {
-    return .{ .ctx = &dummy, .store = vm.store(), .heads = heads(), .caller = caller(), .advanceFn = advanceImpl, .emitFn = emitImpl, .keepFn = keepImpl, .loadFn = loadImpl };
+    return .{ .ctx = &dummy, .store = vm.store(), .heads = heads(), .caller = caller(), .emitFn = emitImpl, .keepFn = keepImpl, .loadFn = loadImpl };
 }

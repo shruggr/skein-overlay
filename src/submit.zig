@@ -8,34 +8,35 @@
 //! `chain`), handler fn `heard`. The event (skein-chain WP-C1, as built) names what changed and
 //! carries the transactions' blocks; the kernel lists them as the instance's own.
 //!
-//! - **The callback** (`heard`): every change is kept as the transaction's `heard` row (its status
-//!   as the node told it: pending, seen, mined with height, offset and block, rejected). Then, the
-//!   transactions in the event's order: one a served topic has not judged — by the overlay's own
-//!   record, PER TOPIC: that topic applied or declined it, or its `pending` context carries that
-//!   topic's judgement — is judged by THAT topic (`judge`, one walk over the
-//!   event's transactions, oldest first); the topics that judged it before only align. The topic
-//!   manager runs once per (topic, transaction), at the first event that names it. Each transaction
-//!   the walk judged gets its context (`pending`); then the overlay's records are brought in line
+//! - **The callback** (`heard`): every change, in the event's order, becomes the transaction's own
+//!   fact `<app>/heard/<txid>` (its status as the node told it: pending, seen, mined with height,
+//!   offset and block, rejected; state.zig) — after the topics that applied it folded the change
+//!   into their sync summaries from the fact's previous value (`State.refold`, plan 4.3 item 1).
+//!   Then, the transactions in the event's order: one a served topic has not judged — by the
+//!   overlay's own facts, PER TOPIC: that topic's `<app>/judged/<t>/<txid>`, or its context
+//!   (`<app>/context/<txid>`) carries that topic's judgement — is judged by THAT topic (`judge`, one
+//!   walk over the event's transactions, oldest first); the topics that judged it before only align.
+//!   The topic manager runs once per (topic, transaction), at the first event that names it. Each
+//!   transaction the walk judged gets its context; then the overlay's facts are brought in line
 //!   with what the node said (`alignWithChain`): every one a topic takes that the node holds and does
 //!   not reject is admitted, oldest first — each topic's judgement recorded (`applied`), the lookup
 //!   services' hooks called, the facts emitted.
 //! - **Later events** for a transaction judged before only align (`alignWithChain` over its
-//!   context): mined or held places it (mined, or back in the tail after a reorg), rejected unwinds
-//!   it (`State.unapply`, the lookup services' `rejected`, the verdict `reverted`); not admitted, a
+//!   context): a mined or reorged change was folded already (`refold`); rejected unwinds it
+//!   (`State.unapply`, the lookup services' `rejected`, the verdict `reverted`); not admitted, a
 //!   later word that it is held or mined admits it (a proof overrides a rejection).
 //! - **A first change that is `rejected`**: the verdict `rejected`, nothing judged and nothing
 //!   written, so a later proof (`mined`) is its first judgement.
 //! - **Unknown is a check, not a state** (WP-O4, David 2026-12-01: "So unknown becomes only a check,
 //!   not a state in the overlay"): a topic that cannot judge a transaction (its `MissingParents`)
-//!   at the callback writes NOTHING for it — no `declined` mark, no verdict; the transaction stays
-//!   `heard` (the node holds it) and is walked again by that topic at any later event naming it.
+//!   at the callback writes NOTHING for it — no `declined` judgement, no verdict; the transaction
+//!   stays heard (the node holds it) and is walked again by that topic at any later event naming it.
 //!   A source not heard here is named to the topic as unheld (`unheldOf`), as is one the same walk
 //!   could not judge. The overlay records no undecided state: no marker, no waiting list, no
 //!   re-judge. The check refuses what a served topic cannot judge (`gate`).
-//! - **A step reads only what its instance holds**: its own records, the blocks the node's events
-//!   carried, and — the 11-30 header exception — the header map and headers at the root the event
-//!   names (anchors). Nothing of the node's state: "held" is `heard`, "consumed by a judgement" is
-//!   `consumed`, "who waits on it" is `waiting`.
+//! - **A step reads only what its instance holds**: its own facts and records, the blocks the node's
+//!   events carried. Nothing of the node: "held" is the own heard fact, "consumed by a judgement" the
+//!   own `consumed` facts, where a transaction is mined the own heard fact (no header is read).
 //! - **The facts**: `<app>/topic/tx/<txid>` `{verdict: admitted | rejected | reverted}` (`rejected`
 //!   for a walked transaction only when every served topic judged it and none took it)
 //!   — `admitted` carries `topics: {<topic>: {outputsToAdmit, coinsToRetain}}`, what the host needs
@@ -52,7 +53,7 @@
 //!   BEEF carries it raw; "judged" is `judgedFor`. Nothing of the node is read; nothing written,
 //!   nothing kept.
 //!
-//! The context record (a walk's judgements, put in the store; a `pending` record names it):
+//! The context record (a walk's judgements, put in the store; the fact `<app>/context/<txid>` names it):
 //!
 //!   {kind: "submit", txid (hex: the walk's last transaction),
 //!    topics: [{topic, previousCoins, outputsToAdmit, coinsToRetain, ancillaryTxids?}] (that one's),
@@ -142,21 +143,21 @@ pub fn heardHolds(a: Allocator, st: *State, carried: ?state.Decoded) !Holds {
     return .{ .ctx = h, .heldFn = heardHeld, .judgedFn = heardJudged };
 }
 
-/// Whether topic `t` judged `txid` already, by the overlay's own record (WP-O1, per topic): it
-/// applied or declined it, or the transaction's `pending` context carries its judgement (taken, not
-/// yet admitted). A topic that could not judge it has not judged it (WP-O4).
+/// Whether topic `t` judged `txid` already, by the overlay's own facts (WP-O1, per topic): it
+/// applied or declined it (`<app>/judged/<t>/<txid>`), or the transaction's context carries its
+/// judgement (taken, not yet admitted). A topic that could not judge it has not judged it (WP-O4).
 pub fn judgedFor(st: *State, t: []const u8, txid: [32]u8) !bool {
     if (try st.isApplied(t, txid)) return true;
     if (try st.isDeclined(t, txid)) return true;
     return contextCarries(st, t, txid);
 }
 
-/// Whether `txid`'s `pending` context carries topic `t`'s judgement of it (taken, not yet admitted —
-/// or admitted and unwound: a later word that the node holds it admits it again, `alignWithChain`).
+/// Whether `txid`'s context (`<app>/context/<txid>`) carries topic `t`'s judgement of it (taken, not
+/// yet admitted — or admitted and unwound: a later word that the node holds it admits it again,
+/// `alignWithChain`).
 pub fn contextCarries(st: *State, t: []const u8, txid: [32]u8) !bool {
-    const rec = (try st.pendingRecord(txid)) orelse return false;
-    const ec = rec.getCid("event") orelse return false;
-    const ev = try st.store.getValue(st.arena, ec);
+    const cx = (try st.contextOf(txid)) orelse return false;
+    const ev = try st.store.getValue(st.arena, cx.event);
     for (try itemsOf(st.arena, ev)) |it| {
         if (!eql(u8, &it.txid, &txid)) continue;
         for (it.topics) |j| if (eql(u8, j.getText("topic") orelse return error.BadEvent, t)) return true;
@@ -626,12 +627,12 @@ fn admissionOf(cx: Ctx, txid: [32]u8) !Undone {
 /// An admitted transaction the node rejected: its judgements removed (`State.unapply`), the
 /// lookup services told; the facts — the transaction `reverted`, each output it admitted
 /// `reverted`, each coin it consumed `admitted` again where a topic still holds it. Plan B10 [P]:
-/// each topic that loses its judgement marks it `declined` — an unwound transaction stays judged,
-/// not judged again (a later proof admits it again from its context, `alignWithChain`).
+/// each topic that loses its judgement has it `declined` (`State.unapply`: one fact) — an unwound
+/// transaction stays judged, not judged again (a later proof admits it again from its context,
+/// `alignWithChain`).
 fn unwind(cx: Ctx, txid: [32]u8, out: *Stepped) !void {
     const un = try admissionOf(cx, txid);
     out.unapplied = try cx.st.unapply(try calls.servedTopics(cx.a, cx.in), txid);
-    for (out.unapplied) |u| try cx.st.putDeclined(u.topic, txid);
     try calls.hookRejected(cx.a, cx.caller, cx.in, out.unapplied, cx.st);
     if (out.unapplied.len == 0) return;
     try emitVerdict(cx, txid, .reverted, null);
@@ -654,16 +655,20 @@ fn heldByATopic(cx: Ctx, op: [36]u8) !bool {
 // ---------------------------------------------------------------- the callback (WP-O1)
 
 /// The callback (WP-O1; the event row `overlay/chain`, fn `heard`): the node's event `ev` (skein-chain
-/// WP-C1 as built: `{kind: "event", app: "chain", event, watcher, callback, node, headers, changes:
-/// [{txid, tx, status, height?, block?, offset?, reason?, by?}], blocks}`; its blocks are the
-/// instance's own). In order:
-///   1. every change kept as its transaction's `heard` row (the last for a transaction wins);
-///   2. each transaction judged before (a `pending` context) aligned with what the node said
+/// 0.15.0 `shape.watchEventOf`: `{kind: "event", app: "chain", event, watcher, callback, changes:
+/// [{name: tx/<txid>, txid, tx, status, height?, block?, offset?, reason?, by?}], blocks}` — no
+/// state root, no headers; a reorg's `seen` carries no height or block; its blocks are the instance's
+/// own). In order:
+///   1. every change, in the event's order: each served topic that applied its transaction folds it
+///      from the transaction's heard fact before (`was`) to the change (`State.refold`, plan 4.3
+///      item 1), then the change is the transaction's heard fact (a later change of it in the same
+///      event is a later fact of the same name);
+///   2. each transaction judged before (a context) aligned with what the node said
 ///      (`alignWithChain`, as a later event's work always is);
 ///   3. one walk (`judge`) over the transactions, in the event's order, that some served topic has
 ///      not judged (`judgedFor`) and that are not heard `rejected` — each judged only by the topics
 ///      that have not judged it; a transaction a topic took or declined in the walk gets its context
-///      (`pending`, unless it had one: its context stays); a topic that could not judge one writes
+///      (`<app>/context/<txid>`, unless it had one: its context stays); a topic that could not judge one writes
 ///      nothing for it (WP-O4: no mark, no verdict, no waiting list — the topic walks it again at a
 ///      later event naming it); the verdict `rejected` only for one every served topic judged and
 ///      none took; the walk's records brought in line with the node (`alignWithChain` at intake:
@@ -675,12 +680,15 @@ pub fn heard(cx: Ctx, ev: Value) !Stepped {
     const st = cx.st;
     const changes = ev.getArray("changes") orelse return error.BadEvent;
     if (changes.len == 0) return error.BadEvent;
+    const topics = try calls.servedTopics(a, cx.in);
     var order: std.ArrayList([32]u8) = .empty;
     var last_status: []const u8 = "";
     for (changes) |ch| {
         const txid = c.header.fromHex(ch.getText("txid") orelse return error.BadEvent) catch return error.BadEvent;
         const tc = ch.getCid("tx") orelse return error.BadEvent;
         if (!eql(u8, tc, &c.store.hashCid(.tx, txid))) return error.BadEvent;
+        // 4.3 item 1: folded from what the overlay was told before, then told.
+        try st.refold(topics, txid, try st.heardOf(txid), try State.heardOfChange(ch));
         try st.putHeard(txid, ch);
         last_status = ch.getText("status").?;
         if (!contains(order.items, txid)) try order.append(a, txid);
@@ -689,13 +697,11 @@ pub fn heard(cx: Ctx, ev: Value) !Stepped {
     // 2. Judged before: aligned.
     var had: std.ArrayList([32]u8) = .empty;
     for (order.items) |t| {
-        const rec = (try st.pendingRecord(t)) orelse continue;
+        const ctx = (try st.contextOf(t)) orelse continue;
         try had.append(a, t);
-        const ec = rec.getCid("event") orelse continue;
-        try merge(a, &out, try alignWithChain(cx, try st.store.getValue(a, ec), &.{t}, false));
+        try merge(a, &out, try alignWithChain(cx, try st.store.getValue(a, ctx.event), &.{t}, false));
     }
     // 3. The walk: what some served topic has not judged.
-    const topics = try calls.servedTopics(a, cx.in);
     var walk: std.ArrayList([32]u8) = .empty;
     var rejected_first: std.ArrayList([32]u8) = .empty;
     for (order.items) |t| {
@@ -718,7 +724,7 @@ pub fn heard(cx: Ctx, ev: Value) !Stepped {
         for (walk.items) |t| {
             if (!w.judgedHere(t)) continue;
             // Judged before by other topics: its context stays.
-            if ((try st.pendingRecord(t)) == null) try st.putPending(t, .{ .submission = last, .event = ctx_cid });
+            if ((try st.contextOf(t)) == null) try st.putContext(t, last, ctx_cid);
             try walked.append(a, t);
         }
         for (w.rejected) |t| if (!contains(had.items, t)) try emitVerdict(cx, t, .rejected, null);
@@ -774,9 +780,9 @@ fn itemApplied(st: *State, it: EventItem) !bool {
     return false;
 }
 
-/// What the node said of a transaction, as its callback last told this overlay (`heard`; 0.25.0,
+/// What the node said of a transaction, as its callback last told this overlay (the heard fact; 0.25.0,
 /// David 2026-11-09: "There is no deciding. There is reading the state" — WP-O1: the overlay's own
-/// record of it): mined (proven on the node's best chain), held (pending or seen: unproven and not
+/// copy of it): mined (proven on the node's best chain), held (pending or seen: unproven and not
 /// rejected — admitted), rejected, or absent (never heard here).
 const ChainNow = enum { mined, held, rejected, absent };
 
@@ -790,12 +796,12 @@ fn chainNow(st: *State, txid: [32]u8) !ChainNow {
 }
 
 
-/// doStuff (David 2026-11-30: `doStuff(); onChange(doStuff)`): the overlay's records for the
-/// transactions `txids` of the context `ev` (their `pending` record's `event`) brought in line with
-/// what the node said of them (`heard`, read by `chainNow`; WP-O1: never the node's state) — run by
+/// doStuff (David 2026-11-30: `doStuff(); onChange(doStuff)`): the overlay's facts for the
+/// transactions `txids` of the context `ev` (their context fact's `event`) brought in line with
+/// what the node said of them (the heard fact, read by `chainNow`; WP-O1: never the node) — run by
 /// the callback that judged them (`at_intake`) and by each later event naming them. An item admitted
-/// already (one of its topics applied it): held or mined places it (`settleMined`, idempotent: mined,
-/// or back in the tail after a reorg); rejected unwinds it (the facts `reverted`). Not admitted:
+/// already (one of its topics applied it): held or mined needs nothing more (the change was folded
+/// when it was heard, `State.refold`); rejected unwinds it (the facts `reverted`). Not admitted:
 /// rejected is the fact `rejected`. Then, oldest first, every item heard held or mined and not
 /// admitted is admitted (`admitHeard`: a proof overrides a rejection; a revived item), up to the
 /// first it does not. `heard`: the node's word for the last of `txids`.
@@ -814,13 +820,12 @@ pub fn alignWithChain(cx: Ctx, ev: Value, txids: []const [32]u8, at_intake: bool
             if (try itemApplied(st, it)) {
                 // Admitted already: what the node said of it last.
                 switch (now) {
-                    .mined, .held => _ = try st.settleMined(try calls.servedTopics(a, cx.in), it.txid),
+                    .mined, .held, .absent => {},
                     .rejected => {
                         var o = Stepped{ .txid = it.txid };
                         try unwind(cx, it.txid, &o);
                         try unapplied.appendSlice(a, o.unapplied);
                     },
-                    .absent => {},
                 }
             } else if (now == .rejected) {
                 // Not admitted: the verdict `rejected`; nothing deleted (a later proof admits it).

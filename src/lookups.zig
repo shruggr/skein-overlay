@@ -13,10 +13,9 @@
 //! the topics whose admissions it hears (else every topic the engine serves,
 //! as a configured service without `topics`).
 //!
-//! The set is the engine's own, the root record of the head `<app>/lookups`
-//! (beside `<app>/topics`):
-//!
-//!   {kind: "overlay-lookups", lookups: [{service, program, topics?}, …]}     sorted by service, each once
+//! The set is the engine's own FACTS (skein next, overlay on facts, plan 2.11: no head, no record):
+//! each service's latest `<app>/lookup/registered/<service>` {active, program, topics?}; the served
+//! set is the active ones, sorted by service (`registered`).
 //!
 //! config.zig reads it at every step and call and serves each as if
 //! `config.overlay.lookups` named it (a declared service keeps its own
@@ -33,8 +32,9 @@
 //! service is served ONLY when registered (a name in the configuration no longer serves it),
 //! and the host learns of it by facts, as of a topic (topics.zig):
 //!
-//!   <app>/lookup/registered/<service>   {active: true | false}   raised by registerLookup /
-//!                                                                  deregisterLookup when the set changes
+//!   <app>/lookup/registered/<service>   {active: true | false, program, topics?}   raised by
+//!                                                                  registerLookup / deregisterLookup when
+//!                                                                  the set changes: the set itself
 //!   <app>/lookup/state/<service>        {body: bytes}            the body its program supplies (fn "beat"
 //!                                                                  at the register; a hook's answer later),
 //!                                                                  raised only when there is one
@@ -45,23 +45,52 @@ const c = @import("chain");
 
 const cbor = c.cbor;
 const Value = cbor.Value;
+const Store = c.store.Store;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
-
-/// The head the set lives under, after the app's name: `<app>/lookups`.
-pub const head_suffix = "lookups";
-pub const record_kind = "overlay-lookups";
 
 /// One registered lookup service: its name, the role whose program answers it, the topics it
 /// hears (null: every topic served).
 pub const Entry = struct { service: []const u8, program: []const u8, topics: ?[]const []const u8 = null };
 
-/// The fact `<app>/lookup/registered/<service>` {active}.
-pub fn registeredFact(a: Allocator, app: []const u8, service: []const u8, active: bool) !Value {
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "event", .value = .{ .text = try std.fmt.allocPrint(a, "{s}/lookup/registered/{s}", .{ app, service }) } },
+/// `<app>/lookup/registered/`: every service's registration.
+pub fn registeredPrefix(a: Allocator, app: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/lookup/registered/", .{app});
+}
+
+/// The fact `<app>/lookup/registered/<service>` {active, program, topics?}: `e` the entry registered
+/// (or, `active` false, the one deregistered).
+pub fn registeredFact(a: Allocator, app: []const u8, e: Entry, active: bool) !Value {
+    var es: std.ArrayList(cbor.Entry) = .empty;
+    try es.appendSlice(a, &.{
+        .{ .key = "event", .value = .{ .text = try std.fmt.allocPrint(a, "{s}{s}", .{ try registeredPrefix(a, app), e.service }) } },
         .{ .key = "active", .value = .{ .boolean = active } },
-    }) };
+        .{ .key = "program", .value = .{ .text = e.program } },
+    });
+    if (e.topics) |ts| {
+        const xs = try a.alloc(Value, ts.len);
+        for (ts, xs) |t, *x| x.* = .{ .text = t };
+        try es.append(a, .{ .key = "topics", .value = .{ .array = xs } });
+    }
+    return .{ .map = es.items };
+}
+
+/// The registered set (plan 2.11): the services whose latest registration fact is active, with
+/// their program and topics, sorted by service.
+pub fn registered(a: Allocator, s: Store, app: []const u8) ![]const Entry {
+    const prefix = try registeredPrefix(a, app);
+    var out: std.ArrayList(Entry) = .empty;
+    for (try s.facts(a, .{ .name = prefix, .prefix = true, .latest = true })) |r| {
+        if (r.name.len <= prefix.len) continue;
+        if (!(r.record.getBool("active") orelse return error.BadLookupSet)) continue;
+        try out.append(a, .{
+            .service = r.name[prefix.len..],
+            .program = r.record.getText("program") orelse return error.BadLookupSet,
+            .topics = if (r.record.get("topics")) |t| (topicsOf(a, t) catch return error.BadLookupSet) else null,
+        });
+    }
+    std.mem.sort(Entry, out.items, {}, lessThan);
+    return out.items;
 }
 
 /// The fact `<app>/lookup/state/<service>` {body}: the body the service's program supplies.
@@ -77,57 +106,16 @@ pub fn stateFact(a: Allocator, app: []const u8, service: []const u8, body: []con
 pub fn stateEvents(a: Allocator, app: []const u8, services: []const []const u8, beats: []const @import("state.zig").LookupBeat) ![]const Value {
     var out: std.ArrayList(Value) = .empty;
     for (beats, 0..) |lb, i| {
-        const registered = for (services) |x| {
+        const is_registered = for (services) |x| {
             if (eql(u8, x, lb.service)) break true;
         } else false;
         const later = for (beats[i + 1 ..]) |y| {
             if (eql(u8, y.service, lb.service)) break true;
         } else false;
-        if (!registered or later) continue;
+        if (!is_registered or later) continue;
         try out.append(a, try stateFact(a, app, lb.service, lb.body));
     }
     return out.items;
-}
-
-/// The head of the set for app `app`.
-pub fn headName(a: Allocator, app: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "{s}/{s}", .{ app, head_suffix });
-}
-
-/// The entries a set record holds (null: no set yet, none).
-pub fn entriesOf(a: Allocator, rec: ?Value) ![]const Entry {
-    const r = rec orelse return &.{};
-    if (!eql(u8, r.getText("kind") orelse "", record_kind)) return error.BadLookupSet;
-    const ls = r.getArray("lookups") orelse return error.BadLookupSet;
-    const out = try a.alloc(Entry, ls.len);
-    for (ls, out) |l, *o| o.* = .{
-        .service = l.getText("service") orelse return error.BadLookupSet,
-        .program = l.getText("program") orelse return error.BadLookupSet,
-        .topics = if (l.get("topics")) |t| (topicsOf(a, t) catch return error.BadLookupSet) else null,
-    };
-    return out;
-}
-
-/// The set's record.
-pub fn recordOf(a: Allocator, list: []const Entry) !Value {
-    const ls = try a.alloc(Value, list.len);
-    for (list, ls) |e, *v| {
-        var es: std.ArrayList(cbor.Entry) = .empty;
-        try es.appendSlice(a, &.{
-            .{ .key = "service", .value = .{ .text = e.service } },
-            .{ .key = "program", .value = .{ .text = e.program } },
-        });
-        if (e.topics) |ts| {
-            const xs = try a.alloc(Value, ts.len);
-            for (ts, xs) |t, *x| x.* = .{ .text = t };
-            try es.append(a, .{ .key = "topics", .value = .{ .array = xs } });
-        }
-        v.* = .{ .map = es.items };
-    }
-    return .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "kind", .value = .{ .text = record_kind } },
-        .{ .key = "lookups", .value = .{ .array = ls } },
-    }) };
 }
 
 /// `topics`: a list of non-empty topic names, each once, in order. Anything else: error.BadTopics.
@@ -158,11 +146,11 @@ fn lessThan(_: void, x: Entry, y: Entry) bool {
     return std.mem.order(u8, x.service, y.service) == .lt;
 }
 
-/// What a registerLookup or deregisterLookup does: the set to write (null: unchanged), the
-/// answer `{service, active}`. Or why it is refused (nothing written).
+/// What a registerLookup or deregisterLookup does: the set it leaves (null: unchanged; `entry` the
+/// one registered or deregistered, for its fact), the answer `{service, active}`. Or why it is refused (nothing written).
 pub const Change = union(enum) {
     refused: []const u8,
-    done: struct { list: ?[]const Entry, answer: Value },
+    done: struct { list: ?[]const Entry, entry: ?Entry = null, answer: Value },
 };
 
 fn answerOf(a: Allocator, service: []const u8, active: bool) !Value {
@@ -193,16 +181,17 @@ pub fn register(a: Allocator, list: []const Entry, args: Value, programs: Value)
     }
     const out = try a.alloc(Entry, list.len + 1);
     @memcpy(out[0..list.len], list);
-    out[list.len] = .{ .service = service, .program = program, .topics = topics };
+    const entry: Entry = .{ .service = service, .program = program, .topics = topics };
+    out[list.len] = entry;
     std.mem.sort(Entry, out, {}, lessThan);
-    return .{ .done = .{ .list = out, .answer = try answerOf(a, service, true) } };
+    return .{ .done = .{ .list = out, .entry = entry, .answer = try answerOf(a, service, true) } };
 }
 
 /// `deregisterLookup {service}`. Not registered: nothing changes.
 pub fn deregister(a: Allocator, list: []const Entry, args: Value) !Change {
     const service = args.getText("service") orelse return refused(a, "deregisterLookup: want {{service}}", .{});
-    if (find(list, service) == null) return .{ .done = .{ .list = null, .answer = try answerOf(a, service, false) } };
+    const was = find(list, service) orelse return .{ .done = .{ .list = null, .answer = try answerOf(a, service, false) } };
     var out: std.ArrayList(Entry) = .empty;
     for (list) |e| if (!eql(u8, e.service, service)) try out.append(a, e);
-    return .{ .done = .{ .list = out.items, .answer = try answerOf(a, service, false) } };
+    return .{ .done = .{ .list = out.items, .entry = was, .answer = try answerOf(a, service, false) } };
 }
