@@ -233,16 +233,14 @@ const Taken = struct {
 };
 
 /// The install's chain node, standing in (skein-chain WP-C1 as built), natively: its own set (the
-/// node's chain state, through the SDK) over the host chain's set (`host/chain`: the header chain,
-/// the 11-30 holder). One watcher, this instance (`ov/overlay/chain`): the txids it watches, in the
+/// node's chain state, through the SDK; plan-facts-index step 3: its headers taken by
+/// `State.addHeaders`, as the chain app's `chain/headers` handler takes them — no host chain). One watcher, this instance (`ov/overlay/chain`): the txids it watches, in the
 /// order watched, and what it was last told of each (a change that restates nothing is not told).
 const Node = struct {
     a: Allocator,
     ms: *c.store.MemStore,
-    hc: *c.store.MemStore,
     lay: *Layered,
     root: ?[]const u8 = null,
-    host: ?[]const u8 = null,
     now: i64 = 1000,
     /// The store the node's chain state is loaded over (a counting one in a test; else `lay`).
     chain_store: ?Store = null,
@@ -252,11 +250,9 @@ const Node = struct {
     fn init(a: Allocator) !Node {
         const ms = try a.create(c.store.MemStore);
         ms.* = c.store.MemStore.init(a);
-        const hc = try a.create(c.store.MemStore);
-        hc.* = c.store.MemStore.init(a);
         const lay = try a.create(Layered);
-        lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{hc.store()}), .with_edges = true };
-        return .{ .a = a, .ms = ms, .hc = hc, .lay = lay };
+        lay.* = .{ .own = ms.store(), .under = &.{}, .with_edges = true };
+        return .{ .a = a, .ms = ms, .lay = lay };
     }
     fn store(self: *Node) Store {
         return self.lay.store();
@@ -271,13 +267,11 @@ const Node = struct {
         var ch = try self.chain();
         return ch.map("headers").root;
     }
-    /// Headers taken by the host chain, then the node points at them (A4 (g): the `chain` pointer event).
-    fn headers(self: *Node, raws: []const []const u8) !void {
-        var h = try c.host.Host.open(self.a, self.hc.store(), self.host, .regtest);
-        _ = try h.add(raws);
-        self.host = (try h.save()).?;
+    /// A run of headers the node takes (step 3: the `chain/headers` event's handler, `State.addHeaders`):
+    /// `from` its first header's height (null: it follows the tip).
+    fn headers(self: *Node, from: ?u32, raws: []const []const u8) !void {
         var ch = try self.chain();
-        _ = try ch.pointAt(self.host.?);
+        _ = try ch.addHeaders(raws, from);
         self.root = try ch.save();
     }
     /// What the node says of `txid` now, as a change of its event (C1's `changeOf`), `was` the last
@@ -296,7 +290,7 @@ const Node = struct {
                 const block = c.store.bitcoinHash(r.block).?;
                 try es.appendSlice(a, &.{
                     .{ .key = "status", .value = .{ .text = "mined" } },
-                    .{ .key = "height", .value = .{ .uint = (try ch.chain().heightOf(block)).? } },
+                    .{ .key = "height", .value = .{ .uint = (try ch.proofHeight(txid)).? } }, // proven: its linkage's height is ours
                     .{ .key = "block", .value = .{ .text = try a.dupe(u8, &hdr.toHex(block)) } },
                     .{ .key = "offset", .value = .{ .uint = r.pos.offset } },
                 });
@@ -436,17 +430,18 @@ const Instance = struct {
         wire_.* = .{ .a = a };
         const node = try Node.init(a);
         const step_lay = try a.create(Layered);
-        step_lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{node.hc.store()}), .with_edges = false };
+        // Step 3: the header map a step reads (the node's event's `headers`, bridge B-1) is the node's own.
+        step_lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{node.ms.store()}), .with_edges = false };
         const read_lay = try a.create(Layered);
-        read_lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{ node.ms.store(), node.hc.store() }), .with_edges = false };
+        read_lay.* = .{ .own = ms.store(), .under = try a.dupe(Store, &.{node.ms.store()}), .with_edges = false };
         return .{ .a = a, .ms = ms, .current = ms.store(), .node = node, .step_lay = step_lay, .read_lay = read_lay, .in = in, .topic_prog = tp, .lookup_prog = lp, .wire_ = wire_ };
     }
 
-    /// A step's store (WP-O1): the instance's own blocks, then the host chain's; no edges.
+    /// A step's store (WP-O1): the instance's own blocks, then the node's (its header map, bridge B-1); no edges.
     fn stepStore(self: *Instance) Store {
         return self.step_lay.store();
     }
-    /// A read's (or a check's) store: own, then the node's, then the host chain's.
+    /// A read's (or a check's) store: own, then the node's.
     fn readStore(self: *Instance) Store {
         return self.read_lay.store();
     }
@@ -517,7 +512,11 @@ const Instance = struct {
         return self.node.chain();
     }
     fn headers(self: *Instance, raws: []const []const u8) !void {
-        try self.node.headers(raws);
+        try self.node.headers(null, raws);
+    }
+    /// A run from a height (a heavier branch from a fork).
+    fn headersFrom(self: *Instance, from: u32, raws: []const []const u8) !void {
+        try self.node.headers(from, raws);
     }
     /// The node takes a BEEF from elsewhere (another instance's registration, or what this one never
     /// watches): → the subject's status. A proof it saves is settled by the chain app's `proof` step
@@ -868,7 +867,7 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         var headers_only = c.store.MemStore.init(std.testing.allocator);
         defer headers_only.deinit();
         var hc = try Chain.load(a, headers_only.store(), null, .regtest);
-        _ = try hc.addHeaders(&.{&f.h1});
+        _ = try hc.addHeaders(&.{&f.h1}, null);
         var sctx = Chain.SpvCtx{ .st = &hc };
         _ = try c.spv.verify(a, try beef.parse(a, by_topic[0].getBytes("beef").?), .{ .ptr = &sctx, .rootAtFn = Chain.SpvCtx.rootAt, .knownRawFn = Chain.SpvCtx.knownRaw });
         const by_script = try inst.look(&.{.{ .key = "scriptHash", .value = .{ .text = &std.fmt.bytesToHex(k.token_hash, .lower) } }});
@@ -1086,7 +1085,7 @@ test "every proof places it (0.25.0: none published, no -proof gossip): a reorg'
     // height 3 in it, the chain app takes the new proof — published.
     const h2x = mine(hdr.hash(&f.h1), .{0x5a} ** 32, 1_700_001_250);
     const h3x = mine(hdr.hash(&h2x), ta.txid, 1_700_001_850);
-    try inst.headers(&.{ &h2x, &h3x });
+    try inst.headersFrom(2, &.{ &h2x, &h3x });
     _ = try inst.watched(ta.txid);
     {
         var st = try inst.load();
@@ -4094,7 +4093,7 @@ test "WP-O1 judged per topic (Q8): a topic served after a transaction was judged
     // Both judged it now: a later event (a reorg's) runs no topic.
     const h2b = mine(hdr.hash(&f.h1), f.txid, 1_700_001_300);
     const h3b = mine(hdr.hash(&h2b), f.txid, 1_700_001_900);
-    try inst.headers(&.{ &h2b, &h3b });
+    try inst.headersFrom(2, &.{ &h2b, &h3b });
     _ = try inst.hear();
     try std.testing.expectEqual(n0 + 1, inst.count("identify"));
 }

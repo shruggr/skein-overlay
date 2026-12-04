@@ -373,15 +373,12 @@ pub const State = struct {
         return st;
     }
 
-    /// A step's header chain at `root` (the node event's `headers`): only its `headers` map is read
-    /// (`Chain.at`); its `heights` map is an empty one, never read.
+    /// A step's header chain at `root` (the node event's `headers`): its `headers` map (`Chain.at`).
     pub fn useHeaders(self: *State, root: ?[]const u8, network: Network) !void {
         const r = root orelse return;
         const hm = try self.arena.create(Map);
         hm.* = self.maps.map(r);
-        const hs = try self.arena.create(Map);
-        hs.* = self.maps.map(null);
-        self.headers = .{ .arena = self.arena, .store = self.store, .headers = hm, .heights = hs, .network = network };
+        self.headers = .{ .arena = self.arena, .store = self.store, .headers = hm, .network = network };
     }
 
     /// The node's chain state, for a read. A step has none: a step reads only what its instance holds.
