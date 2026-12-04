@@ -19,6 +19,11 @@
 >   `/overlay/totals` (`?topic=&heights=` → `{topic, genesisHeight?, tipHeight?, totals: [{height,
 >   count, total (hex)}]}`); the sync `locator` frame carries `[{height, count, total: bytes(32)}]` and
 >   the answer's `agreedHeight` is the highest height whose (count, total) equals ours.
+> - **The lookup contract on facts (OV-2).** A lookup program keeps no maps and no head (`Spec.maps`,
+>   `Spec.index`, `Service.map`/`save`, `headName`, `indexOf`, the `<app>/ls_<index>` head are gone): it
+>   emits its own facts and reads them with `Service.latest` / `latestUnder`. `ls_demo`'s facts:
+>   `<app>/demo/<t>/<txid>.<v10>` `{state: admitted | spent | reverted, script, spentBy?}` and
+>   `<app>/demo/script/<sh>/<t>/<txid>.<v10>` `{state}`. Lookups built on the maps must be rewritten.
 
 > **0.29.0 (skein next, the host's network side N2, David 2026-12-03): facts, not declarations.**
 > This note supersedes what follows where they differ ("Beats", "Register a topic", the configured

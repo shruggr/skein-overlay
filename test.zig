@@ -16,7 +16,7 @@
 //! runs once per (topic, transaction), at the first event naming it; later events align (placed,
 //! unwound, admitted again); a topic that cannot judge a transaction records nothing for it (WP-O4:
 //! no undecided state); the view digest, the block values and the totals from the overlay's own
-//! facts; ls_demo answers from its own map (until OV-2) with BEEF that verifies; the configuration
+//! facts; ls_demo answers from its own facts with BEEF that verifies; the configuration
 //! (the app record at `<app>/app`, the registered facts).
 const std = @import("std");
 const c = @import("chain");
@@ -511,8 +511,8 @@ const Node = struct {
 };
 
 /// An instance, natively: the overlay's own store (the instance's set and its facts: what the
-/// node's events carried, what its steps put and emitted), its head `overlay/ls_demo` (ls_demo's
-/// maps, until skein next OV-2), the config, the programs behind the `call`s, and the install's
+/// node's events carried, what its steps put and emitted; ls_demo's facts among them, OV-2), the
+/// config, the programs behind the `call`s, and the install's
 /// chain node (`Node`). A step's store reads its own blocks and facts only — no edges, nothing of the
 /// node; a read's state also has the node's chain reader (`load`: plan 3.1's three reads).
 const Instance = struct {
@@ -522,7 +522,6 @@ const Instance = struct {
     node: Node,
     step_lay: *Layered,
     read_lay: *Layered,
-    ls_state: ?[]const u8 = null,
     in: Value,
     now: i64 = 1000,
     topic_prog: []const u8,
@@ -605,10 +604,9 @@ const Instance = struct {
             if (std.mem.eql(u8, func, "rejected")) try self.rejected_args.append(self.a, arg);
             // A lookup (a read) reads the node through the `chain` import; a hook (a step) does not.
             const node: ?Store = if (std.mem.eql(u8, func, "lookup")) self.node.store() else null;
-            const h = try lookup.handleWith(a, self.ls_spec, self.current, .regtest, self.ls_state, node, func, arg, self.kernelOf());
-            if (h.state) |sc| self.ls_state = sc;
-            if (self.old_contract and !std.mem.eql(u8, func, "lookup") and !std.mem.eql(u8, func, "beat")) return .{ .map = try std.mem.concat(a, cbor.Entry, &.{ h.answer.map, &.{.{ .key = "events", .value = .{ .array = &.{} } }} }) };
-            return h.answer;
+            const h = try lookup.handleWith(a, self.ls_spec, self.current, .regtest, node, func, arg, self.kernelOf());
+            if (self.old_contract and !std.mem.eql(u8, func, "lookup") and !std.mem.eql(u8, func, "beat")) return .{ .map = try std.mem.concat(a, cbor.Entry, &.{ h.map, &.{.{ .key = "events", .value = .{ .array = &.{} } }} }) };
+            return h;
         }
         return error.UnknownProgram;
     }
@@ -940,7 +938,7 @@ fn keys(seed: u8) !Keys {
     return .{ .priv = priv, .p2pkh = p2pkhOf(pub_key), .token = token, .token_hash = th };
 }
 
-test "the submission flow: parse once, persist only on admission, a lookup service's own map through its hooks" {
+test "the submission flow: parse once, persist only on admission, a lookup service's own facts through its hooks (OV-2: <app>/demo/<t>/<txid>.<v10> and <app>/demo/script/<sh>/<t>/<txid>.<v10>)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1017,8 +1015,23 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         try std.testing.expectEqual(calls_before, inst.count("identify"));
     }
 
-    // ------------------------------------------------ ls_demo answers from its own map
+    // ------------------------------------------------ ls_demo answers from its own facts
     {
+        // Its two facts of T1's token (one per lookup): by topic {state, script, spentBy?}, by script {state}.
+        const sh = std.fmt.bytesToHex(k.token_hash, .lower);
+        const by_t = try std.fmt.allocPrint(a, "overlay/demo/tm_demo/{s}.0000000000", .{&hdr.toHex(t1.txid)});
+        const by_s = try std.fmt.allocPrint(a, "overlay/demo/script/{s}/tm_demo/{s}.0000000000", .{ &sh, &hdr.toHex(t1.txid) });
+        const ft = inst.wire_.factsNamed(by_t);
+        try std.testing.expectEqual(@as(usize, 1), ft.len);
+        try std.testing.expectEqualStrings("admitted", ft[0].getText("state").?);
+        try std.testing.expectEqualStrings(&sh, ft[0].getText("script").?);
+        try std.testing.expect(ft[0].get("spentBy") == null);
+        const fs = inst.wire_.factsNamed(by_s);
+        try std.testing.expectEqual(@as(usize, 1), fs.len);
+        try std.testing.expectEqualStrings("admitted", fs[0].getText("state").?);
+        try std.testing.expectEqual(@as(usize, 2), fs[0].map.len); // {event, state}
+        // No head: nothing under `overlay/ls_…`.
+        try std.testing.expectEqual(@as(usize, 0), (try ms.store().facts(a, .{ .name = "overlay/ls_", .prefix = true })).len);
         const by_topic = try inst.look(&.{.{ .key = "topic", .value = .{ .text = "tm_demo" } }});
         try std.testing.expectEqual(@as(usize, 1), by_topic.len);
         try std.testing.expectEqualSlices(u8, &t1.txid, &(try subjectOf(a, by_topic[0])));
@@ -1056,6 +1069,23 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         try std.testing.expectEqual(@as(usize, 1), try inst.lookTopic());
         const all = try inst.look(&.{ .{ .key = "topic", .value = .{ .text = "tm_demo" } }, .{ .key = "includeSpent", .value = .{ .boolean = true } } });
         try std.testing.expectEqual(@as(usize, 2), all.len);
+        // The unspent first (T2's), then the spent (T1's).
+        try std.testing.expectEqualSlices(u8, &t2.txid, &(try subjectOf(a, all[0])));
+        try std.testing.expectEqualSlices(u8, &t1.txid, &(try subjectOf(a, all[1])));
+        // T1's token's facts now say spent, by T2; by script: one unspent, two with includeSpent.
+        const sh = std.fmt.bytesToHex(k.token_hash, .lower);
+        const ft = inst.wire_.factsNamed(try std.fmt.allocPrint(a, "overlay/demo/tm_demo/{s}.0000000000", .{&hdr.toHex(t1.txid)}));
+        try std.testing.expectEqualStrings("spent", ft[ft.len - 1].getText("state").?);
+        try std.testing.expectEqualStrings(&hdr.toHex(t2.txid), ft[ft.len - 1].getText("spentBy").?);
+        try std.testing.expectEqualStrings(&sh, ft[ft.len - 1].getText("script").?);
+        const fs = inst.wire_.factsNamed(try std.fmt.allocPrint(a, "overlay/demo/script/{s}/tm_demo/{s}.0000000000", .{ &sh, &hdr.toHex(t1.txid) }));
+        try std.testing.expectEqualStrings("spent", fs[fs.len - 1].getText("state").?);
+        try std.testing.expectEqual(@as(usize, 1), (try inst.look(&.{.{ .key = "scriptHash", .value = .{ .text = &sh } }})).len);
+        try std.testing.expectEqual(@as(usize, 2), (try inst.look(&.{ .{ .key = "scriptHash", .value = .{ .text = &sh } }, .{ .key = "topic", .value = .{ .text = "tm_demo" } }, .{ .key = "includeSpent", .value = .{ .boolean = true } } })).len);
+        // By outpoint: T1:0 spent, listed only with includeSpent.
+        const t1_0 = [_]cbor.Entry{ .{ .key = "topic", .value = .{ .text = "tm_demo" } }, .{ .key = "txid", .value = .{ .text = &hdr.toHex(t1.txid) } }, .{ .key = "outputIndex", .value = .{ .uint = 0 } } };
+        try std.testing.expectEqual(@as(usize, 0), (try inst.look(&t1_0)).len);
+        try std.testing.expectEqual(@as(usize, 1), (try inst.look(&(t1_0 ++ [_]cbor.Entry{.{ .key = "includeSpent", .value = .{ .boolean = true } }}))).len);
         var st = try inst.load();
         const sp = (try st.spender("tm_demo", t1.txid, 0)).?;
         try std.testing.expectEqualSlices(u8, &t2.txid, &sp.txid);
@@ -1079,6 +1109,16 @@ test "the submission flow: parse once, persist only on admission, a lookup servi
         const live = try inst.look(&.{ .{ .key = "topic", .value = .{ .text = "tm_demo" } }, .{ .key = "includeSpent", .value = .{ .boolean = true } } });
         try std.testing.expectEqual(@as(usize, 1), live.len);
         try std.testing.expectEqualSlices(u8, &t1.txid, &(try subjectOf(a, live[0])));
+        // T2's token reverted (by topic and by script); T1's admitted again, no spender.
+        const sh = std.fmt.bytesToHex(k.token_hash, .lower);
+        const f2 = inst.wire_.factsNamed(try std.fmt.allocPrint(a, "overlay/demo/tm_demo/{s}.0000000000", .{&hdr.toHex(t2.txid)}));
+        try std.testing.expectEqualStrings("reverted", f2[f2.len - 1].getText("state").?);
+        const s2 = inst.wire_.factsNamed(try std.fmt.allocPrint(a, "overlay/demo/script/{s}/tm_demo/{s}.0000000000", .{ &sh, &hdr.toHex(t2.txid) }));
+        try std.testing.expectEqualStrings("reverted", s2[s2.len - 1].getText("state").?);
+        const f1 = inst.wire_.factsNamed(try std.fmt.allocPrint(a, "overlay/demo/tm_demo/{s}.0000000000", .{&hdr.toHex(t1.txid)}));
+        try std.testing.expectEqualStrings("admitted", f1[f1.len - 1].getText("state").?);
+        try std.testing.expect(f1[f1.len - 1].get("spentBy") == null);
+        try std.testing.expectEqual(@as(usize, 1), (try inst.look(&.{ .{ .key = "scriptHash", .value = .{ .text = &sh } }, .{ .key = "includeSpent", .value = .{ .boolean = true } } })).len);
         var st = try inst.load();
         try std.testing.expect((try st.spender("tm_demo", t1.txid, 0)) == null);
         // The view digest: T2's token out, T1's back in — the same view as before T2.
@@ -1587,13 +1627,11 @@ test "the configuration (skein #72, #79; 0.29.0): an installed engine's roles fr
     try std.testing.expectEqualStrings("ls_demo", ls_[0].service);
     try std.testing.expectEqual(@as(usize, 0), (try calls.listeners(a, step, "tm_two")).len);
     try std.testing.expectEqualSlices(u8, engine, step.getCid("engine").?);
-    try std.testing.expectEqualStrings("overlay/ls_demo", try lookup.headName(a, calls.appOf(step), "ls_demo"));
 
-    // The other app's engine: its own config, its own name — its heads `amm/…`.
+    // The other app's engine: its own config, its own name — its facts `amm/…` (its lookups' too).
     const amm = try config.resolve(a, s, hm.heads(), try withThread(a, s, genesis_in, amm_engine), null);
     try std.testing.expectEqualStrings("amm", calls.appOf(amm));
     try std.testing.expectEqual(@as(usize, 1), (try calls.configObject(a, amm, "overlayTopics")).count());
-    try std.testing.expectEqualStrings("amm/ls_demo", try lookup.headName(a, calls.appOf(amm), "ls_demo"));
 
     // A route's call (no thread; the matched dispatch row names the engine): the same.
     const arg = try mapOf(a, &.{.{ .key = "match", .value = try mapOf(a, &.{
@@ -1892,19 +1930,19 @@ test "lookup state (0.12.0; 0.29.0 facts): the body the program's own — fn bea
             try svc.beat("ls_y", "price 3");
         }
     };
-    const spec: lookup.Spec = .{ .maps = &.{"m"}, .answer = P.answer, .beat = P.beat, .rejected = P.rejected };
+    const spec: lookup.Spec = .{ .answer = P.answer, .beat = P.beat, .rejected = P.rejected };
     const beat_arg = try mapOf(a, &.{
         .{ .key = "kind", .value = .{ .text = "lookup-beat" } },
         .{ .key = "app", .value = .{ .text = "amm" } },
         .{ .key = "service", .value = .{ .text = "ls_x" } },
         .{ .key = "program", .value = .{ .text = "x-lookup" } },
     });
-    const h = try lookup.handle(a, spec, s, .regtest, null, null, "beat", beat_arg);
-    try std.testing.expectEqualStrings("lookup-beat", h.answer.getText("kind").?);
-    try std.testing.expectEqualStrings("price 1", h.answer.getBytes("body").?);
+    const h = try lookup.handle(a, spec, s, .regtest, null, "beat", beat_arg);
+    try std.testing.expectEqualStrings("lookup-beat", h.getText("kind").?);
+    try std.testing.expectEqualStrings("price 1", h.getBytes("body").?);
     // A program with no beat: the empty body.
-    const plain: lookup.Spec = .{ .maps = &.{"m"}, .answer = P.answer };
-    try std.testing.expectEqualStrings("", (try lookup.handle(a, plain, s, .regtest, null, null, "beat", beat_arg)).answer.getBytes("body").?);
+    const plain: lookup.Spec = .{ .answer = P.answer };
+    try std.testing.expectEqualStrings("", (try lookup.handle(a, plain, s, .regtest, null, "beat", beat_arg)).getBytes("body").?);
 
     // A hook's answer carries the new bodies by service; calls.zig reads them in order.
     var raw_tx: [10]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // version 1, no inputs, no outputs, locktime 0
@@ -1914,7 +1952,7 @@ test "lookup state (0.12.0; 0.29.0 facts): the body the program's own — fn bea
     std.crypto.hash.sha2.Sha256.hash(&h1, &h2, .{});
     const tc = try a.dupe(u8, &c.store.hashCid(.tx, h2));
     try s.putBlock(tc, &raw_tx);
-    const hooked = try lookup.handle(a, spec, s, .regtest, null, null, "rejected", try mapOf(a, &.{
+    const hooked = try lookup.handle(a, spec, s, .regtest, null, "rejected", try mapOf(a, &.{
         .{ .key = "kind", .value = .{ .text = "lookup-hook" } },
         .{ .key = "app", .value = .{ .text = "amm" } },
         .{ .key = "service", .value = .{ .text = "ls_x" } },
@@ -1923,7 +1961,7 @@ test "lookup state (0.12.0; 0.29.0 facts): the body the program's own — fn bea
         .{ .key = "tx", .value = .{ .cid = tc } },
     }));
     var got: std.ArrayList(state.LookupBeat) = .empty;
-    try calls.beatsOf(a, hooked.answer, &got);
+    try calls.beatsOf(a, hooked, &got);
     try std.testing.expectEqual(@as(usize, 2), got.items.len);
     try std.testing.expectEqualStrings("ls_x", got.items[0].service);
     try std.testing.expectEqualStrings("price 2", got.items[0].body);
@@ -2005,7 +2043,7 @@ test "a lookup raises its own events (0.27.0, David 2026-11-10: \"The Lookup is 
     try std.testing.expectEqualStrings("admitted", inst.wire_.factsNamed(own)[2].getText("state").?);
 
     // Nothing comes back in the answer: no `events` field.
-    const hooked = try lookup.handleWith(a, ls.spec, ms.store(), .regtest, null, null, "admitted", try mapOf(a, &.{
+    const hooked = try lookup.handleWith(a, ls.spec, ms.store(), .regtest, null, "admitted", try mapOf(a, &.{
         .{ .key = "kind", .value = .{ .text = "lookup-hook" } },
         .{ .key = "app", .value = .{ .text = "overlay" } },
         .{ .key = "service", .value = .{ .text = "ls_demo" } },
@@ -2015,11 +2053,11 @@ test "a lookup raises its own events (0.27.0, David 2026-11-10: \"The Lookup is 
         .{ .key = "outputsToAdmit", .value = .{ .array = &.{} } },
         .{ .key = "coinsRetained", .value = .{ .array = &.{} } },
     }), inst.kernelOf());
-    try std.testing.expect(hooked.answer.get("events") == null);
+    try std.testing.expect(hooked.get("events") == null);
     // With no kernel (`handle`), a hook that emits is refused.
     const t3 = try spend(a, &f.tx, 1, &.{ .{ 1, &k.token }, .{ 9_000, &k.p2pkh } }, k.priv);
     try ms.store().putBlock(try a.dupe(u8, &c.store.hashCid(.tx, t3.txid)), t3.raw);
-    try std.testing.expectError(error.NoKernel, lookup.handle(a, ls.spec, ms.store(), .regtest, null, null, "admitted", try mapOf(a, &.{
+    try std.testing.expectError(error.NoKernel, lookup.handle(a, ls.spec, ms.store(), .regtest, null, "admitted", try mapOf(a, &.{
         .{ .key = "kind", .value = .{ .text = "lookup-hook" } },
         .{ .key = "app", .value = .{ .text = "overlay" } },
         .{ .key = "service", .value = .{ .text = "ls_demo" } },
@@ -2464,7 +2502,7 @@ test "a registered lookup is served (0.11.0; 0.29.0: only a registered one): /lo
     try std.testing.expect(found);
 }
 
-test "admitted-output hooks reach a lookup program once, not once per name (0.11.0): one index shared by its names, each call naming the name it was called as" {
+test "admitted-output hooks reach a lookup program once, not once per name (0.11.0): one program's facts shared by its names, each call naming the name it was called as" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -2494,40 +2532,62 @@ test "admitted-output hooks reach a lookup program once, not once per name (0.11
     try std.testing.expect((try inst.admitted(t2_beef, t2.txid)).admitted);
     try std.testing.expectEqual(@as(usize, 2), inst.count("admitted"));
     try std.testing.expectEqual(@as(usize, 1), inst.count("spent"));
-    // One index (ls_demo's: `Spec.index`), so the outputs are there whichever name.
+    // One program's facts (OV-2: no index), so the outputs are there whichever name.
     try std.testing.expectEqual(@as(usize, 1), try inst.lookTopic());
 }
 
-/// A lookup program serving any name: its index counts admissions; it answers the name it was
-/// called as and the count (the shared index, 0.11.0).
+/// A lookup program serving any name: its facts count admissions (`<app>/shared/seen/<txid>`); it
+/// answers the name it was called as and the count (one program, one set of facts: OV-2).
 const Shared = struct {
-    fn admitted(_: Allocator, svc: *lookup.Service, _: []const u8, tx: lookup.Tx, _: []const u32, _: []const u32) anyerror!void {
-        try svc.map("seen").add(&tx.txid);
+    fn admitted(a: Allocator, svc: *lookup.Service, _: []const u8, tx: lookup.Tx, _: []const u32, _: []const u32) anyerror!void {
+        try svc.emit(try mapOf(a, &.{.{ .key = "event", .value = .{ .text = try std.fmt.allocPrint(a, "{s}/shared/seen/{s}", .{ svc.app, &hdr.toHex(tx.txid) }) } }}));
     }
     fn answer(a: Allocator, svc: *lookup.Service, _: *lookup.Chain, _: Value) anyerror!lookup.Answer {
         return .{ .freeform = .{ .map = try a.dupe(cbor.Entry, &.{
             .{ .key = "called", .value = .{ .text = svc.name } },
-            .{ .key = "index", .value = .{ .text = svc.index } },
-            .{ .key = "seen", .value = .{ .uint = (try svc.map("seen").prefixed(&.{})).len } },
+            .{ .key = "seen", .value = .{ .uint = (try svc.latestUnder(try std.fmt.allocPrint(a, "{s}/shared/seen/", .{svc.app}))).len } },
         }) } };
     }
-    const spec: lookup.Spec = .{ .maps = &.{"seen"}, .answer = answer, .admitted = admitted };
+    const spec: lookup.Spec = .{ .answer = answer, .admitted = admitted };
 };
 
-test "a lookup program's index (0.11.0): Spec.index, else ls_<role> after the role it is called as; every name it serves reads the one index and knows its own name" {
+/// A lookup's kernel natively over a MemStore's facts: `emit` and `events` ({name | prefix, latest?}).
+const MemKernel = struct {
+    fn of(ms: *c.store.MemStore) lookup.Kernel {
+        return .{ .ctx = ms, .emitFn = emit, .eventsFn = events };
+    }
+    fn emit(ctx: *anyopaque, a: Allocator, ev: Value) anyerror!void {
+        const ms: *c.store.MemStore = @ptrCast(@alignCast(ctx));
+        try ms.store().emit(a, ev);
+    }
+    fn events(ctx: *anyopaque, a: Allocator, q: Value) anyerror!Value {
+        const ms: *c.store.MemStore = @ptrCast(@alignCast(ctx));
+        const prefix = q.getText("prefix");
+        const name = prefix orelse q.getText("name") orelse return error.BadQuery;
+        const rows = try ms.store().facts(a, .{ .name = name, .prefix = prefix != null, .latest = q.getBool("latest") orelse false });
+        const out = try a.alloc(Value, rows.len);
+        for (rows, out) |r, *o| o.* = try mapOf(a, &.{
+            .{ .key = "name", .value = .{ .text = r.name } },
+            .{ .key = "record", .value = r.record },
+        });
+        return .{ .array = out };
+    }
+};
+
+test "a lookup program's storage (0.11.0 one index per program; skein next OV-2: its own facts, no index, no head): every name it serves reads the same facts of its app and knows its own name; another app's facts are not its" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
     var ms = c.store.MemStore.init(std.testing.allocator);
     defer ms.deinit();
     const s = ms.store();
-    // The index: the spec's, else the role's, else (an engine naming no role) the called name.
+    const kernel = MemKernel.of(&ms);
     const call = struct {
-        fn of(al: Allocator, kind: []const u8, service: []const u8, program: ?[]const u8, rest: []const cbor.Entry) !Value {
+        fn of(al: Allocator, kind: []const u8, app: []const u8, service: []const u8, program: ?[]const u8, rest: []const cbor.Entry) !Value {
             var es: std.ArrayList(cbor.Entry) = .empty;
             try es.appendSlice(al, &.{
                 .{ .key = "kind", .value = .{ .text = kind } },
-                .{ .key = "app", .value = .{ .text = "mandala" } },
+                .{ .key = "app", .value = .{ .text = app } },
                 .{ .key = "service", .value = .{ .text = service } },
             });
             if (program) |p| try es.append(al, .{ .key = "program", .value = .{ .text = p } });
@@ -2535,31 +2595,28 @@ test "a lookup program's index (0.11.0): Spec.index, else ls_<role> after the ro
             return .{ .map = es.items };
         }
     }.of;
-    try std.testing.expectEqualStrings("ls_demo", try lookup.indexOf(a, ls.spec, try call(a, "lookup-call", "ls_other", "lookup-demo", &.{})));
-    try std.testing.expectEqualStrings("ls_mandala-lookup", try lookup.indexOf(a, Shared.spec, try call(a, "lookup-call", "ls_mandala_x", "mandala-lookup", &.{})));
-    try std.testing.expectEqualStrings("ls_x", try lookup.indexOf(a, Shared.spec, try call(a, "lookup-call", "ls_y", "ls_x", &.{})));
-    try std.testing.expectEqualStrings("ls_y", try lookup.indexOf(a, Shared.spec, try call(a, "lookup-call", "ls_y", null, &.{})));
-    try std.testing.expectEqualStrings("mandala/ls_mandala-lookup", try lookup.headName(a, "mandala", "ls_mandala-lookup"));
 
-    // A hook under one name, a lookup under another: the same index, each answer naming its own call.
+    // A hook under one name, a lookup under another: the same facts, each answer naming its own call.
     const k = try keys(0x21);
     const f = try fund(a, 0x22, 1, &k.p2pkh);
     try s.putBlock(&c.store.hashCid(.tx, f.txid), f.raw);
-    const hooked = try lookup.handle(a, Shared.spec, s, .regtest, null, null, "admitted", try call(a, "lookup-hook", "ls_mandala_a", "mandala-lookup", &.{
+    const hooked = try lookup.handleWith(a, Shared.spec, s, .regtest, null, "admitted", try call(a, "lookup-hook", "mandala", "ls_mandala_a", "mandala-lookup", &.{
         .{ .key = "topic", .value = .{ .text = "tm_mandala_a" } },
         .{ .key = "tx", .value = .{ .cid = try a.dupe(u8, &c.store.hashCid(.tx, f.txid)) } },
         .{ .key = "outputsToAdmit", .value = .{ .array = try a.dupe(Value, &.{.{ .uint = 0 }}) } },
-    }));
-    const st = hooked.state.?;
-    try std.testing.expectEqualStrings("ls_mandala-lookup", (try s.getValue(a, st)).getText("service").?);
+    }), kernel);
+    try std.testing.expectEqualStrings("lookup-hooked", hooked.getText("kind").?);
+    // Its write is a fact under its app's name; nothing else is written (no state record, no head).
+    try std.testing.expectEqual(@as(usize, 1), ms.factCount());
+    try std.testing.expect((try s.latest(a, try std.fmt.allocPrint(a, "mandala/shared/seen/{s}", .{&hdr.toHex(f.txid)}))) != null);
     for ([_][]const u8{ "ls_mandala_a", "ls_mandala_b" }) |name| {
-        const got = (try lookup.handle(a, Shared.spec, s, .regtest, st, s, "lookup", try call(a, "lookup-call", name, "mandala-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }}))).answer.get("result").?;
+        const got = (try lookup.handleWith(a, Shared.spec, s, .regtest, s, "lookup", try call(a, "lookup-call", "mandala", name, "mandala-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }}), kernel)).get("result").?;
         try std.testing.expectEqualStrings(name, got.getText("called").?);
-        try std.testing.expectEqualStrings("ls_mandala-lookup", got.getText("index").?);
         try std.testing.expectEqual(@as(u64, 1), got.getUint("seen").?);
     }
-    // Another index's record is not this one's.
-    try std.testing.expectError(error.BadState, lookup.handle(a, Shared.spec, s, .regtest, st, s, "lookup", try call(a, "lookup-call", "ls_q", "other-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }})));
+    // Another app's facts are not this one's.
+    const other = (try lookup.handleWith(a, Shared.spec, s, .regtest, s, "lookup", try call(a, "lookup-call", "amm", "ls_mandala_a", "mandala-lookup", &.{.{ .key = "query", .value = try mapOf(a, &.{}) }}), kernel)).get("result").?;
+    try std.testing.expectEqual(@as(u64, 0), other.getUint("seen").?);
 }
 
 
@@ -4549,8 +4606,8 @@ test "WP-O2 (skein next, plan 3.1) the unlogged reads read the node's facts thro
     try std.testing.expectEqual(@as(usize, 1), outs.len);
     const want_beef = (try (try at_node.chainRead()).beefOf(tok.txid)).?;
     try std.testing.expectEqualSlices(u8, want_beef, outs[0].getBytes("beef").?);
-    try std.testing.expectError(error.UnknownTransaction, lookup.handle(a, ls.spec, inst.readStore(), .regtest, inst.ls_state, empty_node.store(), "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query)));
-    try std.testing.expectError(error.NoChainRead, lookup.handle(a, ls.spec, inst.readStore(), .regtest, inst.ls_state, null, "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query)));
+    try std.testing.expectError(error.UnknownTransaction, lookup.handleWith(a, ls.spec, inst.readStore(), .regtest, empty_node.store(), "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query), inst.kernelOf()));
+    try std.testing.expectError(error.NoChainRead, lookup.handleWith(a, ls.spec, inst.readStore(), .regtest, null, "lookup", try calls.lookupArg(a, inst.in, "ls_demo", query), inst.kernelOf()));
     // The compact form's one BEEF of them all.
     const many = try state.beefOfMany(try at_node.chainRead(), &.{tok.txid});
     try std.testing.expectEqual(tok.txid, (try beef.parse(a, many)).subject().?);

@@ -5,7 +5,8 @@
 > the lookup step). Every write is a FACT the step emits under the app's name; every read is the
 > kernel's `events` (one name, or every name a prefix starts; the latest of each), which in a step sees
 > the step's own facts too. A later fact of a name replaces the earlier one; nothing is taken away.
-> Heights and vouts in names are 10 digits; txids hex, display order. The facts (`src/state.zig`):
+> Heights and vouts in names are 10 digits; txids hex, display order. The lookup contract is on facts
+> too (OV-2: no `Spec.maps`, no index head; "The lookup contract", below). The facts (`src/state.zig`):
 >
 > | fact | record | what |
 > |---|---|---|
@@ -1403,20 +1404,23 @@ Nothing is collected or handed back. An answer that still carries `events`
 `LookupHandsBackEvents`, the program named on the error line — the engine
 neither emits those events nor drops them. Natively (tests),
 `lookup.handleWith(…, kernel)` passes the kernel; `lookup.handle` passes
-none (an emit is then `NoKernel`). **Own storage:** a program keeps named maps (the
-SDK chain library's `store.zig`) under one head, its **index**
-`<app>/<index>`, whatever names it serves (0.11.0; before, one head per
-called name, `<app>/ls_<service>`, while the hooks wrote under the
-configured name): the program's `Spec.index` when it names one (`ls_demo`
-→ `<app>/ls_demo`; Mandala's `ls_mandala`), else `ls_<role>` after the role
-it is called as (`lookup.indexOf`). Every name reads the one index and
-knows the name it was called as (`Service.name`; the index is
-`Service.index`). The record is `{kind: "lookup-state", service: <index>,
-maps: {name: root | null}}`. A head under its app's name: the kernel lets
-the service's program write it (its program record names the same app). The
-maps are written only through the hooks: a hook that changes them puts the
-new nodes and state record and advances the head. `lookup` reads them (and
-the chain state, read only, for the BEEF), and writes nothing.
+none (an emit is then `NoKernel`). **Own storage** (skein next OV-2, 0.30.0:
+no maps, no head, no index): a program's storage is its own FACTS, emitted
+under its app's name with `Service.emit` and read back with
+`Service.events` / `Service.latest` (one name) / `Service.latestUnder` (every
+name a prefix starts, the latest of each, in place order); a hook sees the
+facts its own step raised. A later fact of a name replaces the earlier one;
+nothing is taken away; a second lookup is a second fact. Every name a
+program serves reads the same facts and knows the name it was called as
+(`Service.name`). Only the hooks write; `lookup` reads its facts (and the
+node's facts, read only, for the BEEF: the node store the `chain` import
+reads; none given → `NoChainRead`) and writes nothing. Gone: `Spec.maps`,
+`Spec.index`, `Service.map` / `dirty` / `save` / `load` / `loadIndex`,
+`lookup.headName`, `lookup.indexOf`, `lookup.chain_head`, the
+`lookup-state` record and the head `<app>/ls_<index>`; `lookup.handle` /
+`handleWith` take no state and answer the call's answer. Every lookup program
+built on the maps (skein-opns' `ls_opns`, 1Color's, the AMM's) must be
+rewritten on facts.
 
 The `lookup` answer (dag-cbor on stdout) is one of:
 
@@ -1445,8 +1449,6 @@ With the module `lookup`, a service is a `Spec`:
 ```zig
 const lookup = @import("lookup");
 pub const spec: lookup.Spec = .{
-    .maps = &.{ "outputs", "byTopic", "byScript" },
-    .index = "ls_demo",     // optional: the index's name (else ls_<role>)
     .answer = answer,       // (arena, *Service, *lookup.Chain, query) !Answer
     .admitted = admitted,   // (arena, *Service, topic, Tx, outputs_to_admit, coins_retained) !void
     .spent = spent,         // (arena, *Service, topic, Outpoint, spending: Tx) !void
@@ -1455,8 +1457,8 @@ pub const spec: lookup.Spec = .{
 pub fn main() u8 { return lookup.main(spec); }
 ```
 
-`Service.map(name)` is one of its maps; `lookup.handle` runs one call over a
-given store and heads (the tests call it directly).
+`lookup.handle` / `handleWith(…, kernel)` run one call over a given store (and
+node store, for `lookup`); the tests call them directly.
 
 **Metadata and documentation** are the service's own, as for a topic
 manager (the LookupService's `getMetaData` and `getDocumentation`): fn
@@ -1466,20 +1468,26 @@ service}`, answered from `pub fn metadata(a, service) !lookup.Metadata` and
 else the default (`name` the configured service name, the rest empty). The
 same answers as a topic's; no state is loaded for them.
 
-**`ls_demo`** keeps its own index through the hooks:
+**`ls_demo`** keeps its own index through the hooks, as two facts per output
+(0.30.0; txid hex display order, vout 10 digits, the script hash the sha256 of
+the locking script, hex as written):
 
-| map | key → value |
+| fact | record |
 |---|---|
-| `outputs` | tp ‖ outpoint → sha256(locking script) [‖ spending txid] |
-| `byTopic` | tp ‖ 0 (unspent) \| 1 (spent) ‖ outpoint → null |
-| `byScript` | sha256(locking script) ‖ tp ‖ 0 \| 1 ‖ outpoint → null |
+| `<app>/demo/<t>/<txid>.<v10>` | `{state: admitted \| spent \| reverted, script: <sha256 hex>, spentBy?: <txid hex>}` |
+| `<app>/demo/script/<sha256 hex>/<t>/<txid>.<v10>` | `{state}` |
 
-`admitted` adds the admitted outputs (unspent); `spent` moves an output to
-spent and names its spender; `rejected` drops the rejected transaction's
-outputs and gives back the ones it had spent. It answers from these maps
-alone: `{topic}`, `{scriptHash (hex sha256 of the locking script),
-topic?}`, `{txid, outputIndex, topic}`, each with `includeSpent` for spent
-outputs too. It answers its metadata and documentation with literals.
+`admitted` says the admitted outputs are admitted (unspent); `spent` says an
+output is spent and names its spender (only one it was told of and not
+reverted); `rejected` says the rejected transaction's outputs are reverted
+and gives back the ones it had spent (the coins in `givenBack` whose fact
+names it as spender: admitted again). It answers from these facts alone:
+`{topic}` (the latest under `<app>/demo/<t>/`), `{scriptHash, topic?}` (under
+`<app>/demo/script/<sh>/[<t>/]`), `{txid, outputIndex, topic}` (that name),
+each with `includeSpent` for spent outputs too; the unspent first, then the
+spent, each in the order their facts were raised. Its test fact
+`<app>/demo/output/<txid>.<vout>` (`{state}`, `spentBy`, `sawAdmitted`) is
+kept as it was. It answers its metadata and documentation with literals.
 
 ## The wire: the instance's own front door (#40)
 

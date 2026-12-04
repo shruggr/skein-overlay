@@ -1,14 +1,13 @@
 //! The lookup contract (BRC-24 LookupService, issues #36, #50): a lookup
 //! service is a program, pluggable in the submission flow as topic managers
-//! are. It keeps its own storage — named maps (the shared MST module,
-//! the SDK chain library's store.zig) under its own head `<app>/ls_<service>`
-//! (the app it is part of: the engine names it, `app`, in every call), a record
-//!
-//!   {kind: "lookup-state", service, maps: {name: root | null}}
-//!
-//! — written only through its hooks, which the overlay engine calls (in-VM
-//! calls, in the step that admits a submission or applies a rejection) with
-//! CIDs, never bytes; the service reads the transactions through `get`:
+//! are. It keeps its own storage as FACTS (skein next, the overlay on facts, OV-2: no maps, no
+//! head): it emits them under the app it is part of (the engine names it, `app`, in every call;
+//! `Service.emit`) and reads them back with the kernel's `events` (`Service.events`, `latest`,
+//! `latestUnder`: one name, or every name a prefix starts; the latest of each — a hook sees the
+//! facts its own step raised). A later fact of a name replaces the earlier one; nothing is taken
+//! away. It writes only through its hooks, which the overlay engine calls (in-VM calls, in the
+//! step that admits a submission or applies a rejection) with CIDs, never bytes; the service reads
+//! the transactions through `get`:
 //!
 //!   fn "admitted"  {kind: "lookup-hook", app, service, topic, tx: <bitcoin-tx CID>, outputsToAdmit: [vout], coinsRetained: [input index]}
 //!   fn "spent"     {kind: "lookup-hook", app, service, topic, outpoint: {tx: <CID>, vout}, spendingTx: <CID>}
@@ -34,7 +33,7 @@
 //!
 //! (`Spec.beat`; none: an empty body). What the body says is the service's
 //! own (David, 2026-10-09: "A lookup's beat body is the lookup program's
-//! own"). The service answers queries from its maps — a read (#40): the
+//! own"). The service answers queries from its facts — a read (#40): the
 //! `/lookup` route calls fn "lookup" with
 //!
 //!   {kind: "lookup-call", app, service, query}          (query: the client's JSON as dag-cbor)
@@ -45,8 +44,8 @@
 //!   {kind: "lookup-answer", type: "freeform", result}
 //!
 //! Each output's `beef` is the Atomic BEEF of its transaction, built from the
-//! chain app's records (its head `chain/state`, read only: ancestry back to
-//! proven transactions, with their BUMPs).
+//! node's facts (skein-sdk `chain.state.State` over the node store the `chain` import reads, plan
+//! 3.1: ancestry back to proven transactions, with their BUMPs). Only fn "lookup" reads the node.
 //!
 //! A lookup service answers its own metadata and documentation (the
 //! LookupService's getMetaData and getDocumentation): the engine's listing
@@ -60,7 +59,7 @@
 //!   {kind: "documentation", documentation: <markdown>}
 //!
 //! A service is `pub fn main() u8 { return lookup.main(spec); }` with a
-//! `Spec`: its map names, `answer`, and the hooks it implements. It may
+//! `Spec`: `answer`, and the hooks it implements. It may
 //! define, beside `main`,
 //!
 //!   pub fn metadata(a, service: []const u8) !lookup.Metadata
@@ -79,13 +78,8 @@ const Value = cbor.Value;
 /// The chain app's state (shruggr/skein-chain), read only.
 pub const Chain = c.state.State;
 const Store = c.store.Store;
-const Map = c.store.Map;
 const Transaction = c.bsvz.transaction.Transaction;
 const Allocator = std.mem.Allocator;
-
-/// The head the chain state lives under in an instance with its own chain app. WP-O2: no lookup reads
-/// it any more (`main` asks the `chain` import); kept for the apps whose sources name it.
-pub const chain_head = "chain/state";
 
 pub const Output = struct { txid: [32]u8, vout: u32, context: ?[]const u8 = null };
 
@@ -99,38 +93,17 @@ pub const Tx = struct { cid: []const u8, txid: [32]u8, tx: Transaction };
 
 pub const Outpoint = struct { txid: [32]u8, vout: u32 };
 
-/// The head an index lives under: `<app>/ls_<name>` — a head under its app's name (a name
-/// `ls_x` is `<app>/ls_x`).
-pub fn headName(a: Allocator, app: []const u8, service: []const u8) ![]u8 {
-    if (std.mem.startsWith(u8, service, "ls_")) return std.mem.concat(a, u8, &.{ app, "/", service });
-    return std.mem.concat(a, u8, &.{ app, "/ls_", service });
-}
-
 /// The app a call names (`app`; none: "overlay").
 pub fn appOf(arg: Value) []const u8 {
     return arg.getText("app") orelse "overlay";
 }
 
-/// The program's index (skein-overlay 0.11.0): one for every service name it serves — the
-/// program's own `Spec.index`, else `ls_<role>` after the role the engine calls it as (the
-/// call's `program`), else (an engine before 0.11.0, which names no role) the called name.
-pub fn indexOf(a: Allocator, spec: Spec, arg: Value) ![]const u8 {
-    if (spec.index) |x| return x;
-    if (arg.getText("program")) |role| return if (std.mem.startsWith(u8, role, "ls_")) role else std.mem.concat(a, u8, &.{ "ls_", role });
-    return arg.getText("service") orelse error.BadArgs;
-}
-
-/// A lookup service's own storage: its named maps, loaded from its index's state record (null:
-/// new). `name` is the service name it was called as; `index` the index every name of the
-/// program shares (`indexOf`), what the state record names.
+/// A lookup service in one call: `name` the service name it was called as; its storage its own
+/// facts, through the kernel (`emit`, `events`); `store` the instance's blocks (`tx`).
 pub const Service = struct {
     arena: Allocator,
     store: Store,
     name: []const u8,
-    index: []const u8,
-    names: []const []const u8,
-    maps: *c.store.Maps,
-    m: []Map,
     /// The beat bodies a hook set (`beat`), in order: the hook's answer carries them (0.12.0).
     beats: std.ArrayList(Beat) = .empty,
 
@@ -173,54 +146,30 @@ pub const Service = struct {
         return got.array[got.array.len - 1].get("record");
     }
 
+    /// A fact read back: its name and its record.
+    pub const Row = struct { name: []const u8, record: Value };
+
+    /// The latest record of every name `prefix` starts (the kernel's `events` {prefix, latest}), in
+    /// place order.
+    pub fn latestUnder(self: *Service, prefix: []const u8) ![]const Row {
+        const got = try self.events(.{ .map = try self.arena.dupe(cbor.Entry, &.{
+            .{ .key = "prefix", .value = .{ .text = prefix } },
+            .{ .key = "latest", .value = .{ .boolean = true } },
+        }) });
+        if (got != .array) return error.BadEvents;
+        const out = try self.arena.alloc(Row, got.array.len);
+        for (got.array, out) |r, *o| o.* = .{
+            .name = r.getText("name") orelse return error.BadEvents,
+            .record = r.get("record") orelse return error.BadEvents,
+        };
+        return out;
+    }
+
     /// A hook's word that `service` (a name this program serves) now beats `body` on
     /// `<service>-live` (0.12.0): the engine re-declares its beacon (a later one for the same name
     /// replaces it).
     pub fn beat(self: *Service, service: []const u8, body: []const u8) !void {
         try self.beats.append(self.arena, .{ .service = try self.arena.dupe(u8, service), .body = try self.arena.dupe(u8, body) });
-    }
-
-    /// `name` both the called name and the index (one name, one index).
-    pub fn load(a: Allocator, s: Store, name: []const u8, names: []const []const u8, state: ?[]const u8) !Service {
-        return loadIndex(a, s, name, name, names, state);
-    }
-
-    pub fn loadIndex(a: Allocator, s: Store, name: []const u8, index: []const u8, names: []const []const u8, state: ?[]const u8) !Service {
-        const maps = try c.store.Maps.create(a, s);
-        var roots: ?Value = null;
-        if (state) |sc| {
-            const v = try s.getValue(a, sc);
-            if (!std.mem.eql(u8, v.getText("kind") orelse "", "lookup-state")) return error.BadState;
-            if (!std.mem.eql(u8, v.getText("service") orelse "", index)) return error.BadState;
-            roots = v.get("maps") orelse return error.BadState;
-        }
-        const m = try a.alloc(Map, names.len);
-        for (names, m) |n, *x| x.* = maps.map(if (roots) |r| r.getCid(n) else null);
-        return .{ .arena = a, .store = s, .name = name, .index = index, .names = names, .maps = maps, .m = m };
-    }
-
-    pub fn map(self: *Service, name: []const u8) *Map {
-        for (self.names, self.m) |n, *x| if (std.mem.eql(u8, n, name)) return x;
-        std.debug.panic("lookup service {s}: no map {s}", .{ self.name, name });
-    }
-
-    pub fn dirty(self: *const Service) bool {
-        for (self.m) |x| if (x.dirty) return true;
-        return false;
-    }
-
-    /// Flush the maps' new nodes and put the state record naming their roots; → its CID.
-    pub fn save(self: *Service) ![]const u8 {
-        const es = try self.arena.alloc(cbor.Entry, self.names.len);
-        for (self.names, self.m, es) |n, *x, *e| {
-            try x.flush();
-            e.* = .{ .key = n, .value = if (x.root) |r| .{ .cid = r } else .null };
-        }
-        return self.store.putValue(self.arena, .{ .map = try self.arena.dupe(cbor.Entry, &.{
-            .{ .key = "kind", .value = .{ .text = "lookup-state" } },
-            .{ .key = "service", .value = .{ .text = self.index } },
-            .{ .key = "maps", .value = .{ .map = es } },
-        }) });
     }
 
     /// A transaction by CID, read through `get` and decoded.
@@ -276,12 +225,7 @@ pub const Kernel = struct {
 };
 
 pub const Spec = struct {
-    /// The names of the service's maps (its state record's `maps`).
-    maps: []const []const u8,
-    /// The index every service name of the program shares, its head `<app>/<index>` (`indexOf`);
-    /// null: `ls_<role>` after the role the engine calls it as.
-    index: ?[]const u8 = null,
-    /// `ch`: the chain state, read only (an output's spender, its BEEF).
+    /// `ch`: the node's chain state, read only (an output's spender, its BEEF).
     answer: *const fn (a: Allocator, svc: *Service, ch: *Chain, query: Value) anyerror!Answer,
     admitted: ?*const fn (a: Allocator, svc: *Service, topic: []const u8, tx: Tx, outputs_to_admit: []const u32, coins_retained: []const u32) anyerror!void = null,
     spent: ?*const fn (a: Allocator, svc: *Service, topic: []const u8, outpoint: Outpoint, spending: Tx) anyerror!void = null,
@@ -298,7 +242,7 @@ fn uintList(a: Allocator, v: ?Value) ![]u32 {
     return out;
 }
 
-/// Run one hook (fn "admitted" / "spent" / "rejected") on the service's storage.
+/// Run one hook (fn "admitted" / "spent" / "rejected"): what it writes are its own facts.
 pub fn hook(a: Allocator, spec: Spec, svc: *Service, func: []const u8, arg: Value) !void {
     if (!std.mem.eql(u8, arg.getText("kind") orelse "", "lookup-hook")) return error.BadArgs;
     const topic = arg.getText("topic") orelse return error.BadArgs;
@@ -352,34 +296,29 @@ pub fn answerRecord(a: Allocator, spec: Spec, svc: *Service, ch: *Chain, args: V
     }
 }
 
-/// What a call of the service comes to: its answer, and its state record if a hook changed it.
-pub const Handled = struct { answer: Value, state: ?[]const u8 = null };
-
-/// One call of the service (fn "lookup" or a hook) over its storage (`state`:
-/// its head's record) and, for a lookup, the node (`node`: the node's store — in `main` the `chain`
-/// import's facts, vm.zig `nodeStore`, WP-O2 — read by skein-sdk `chain.state.State` on `network`).
-/// What `main` runs; the tests call it directly.
-pub fn handle(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, state: ?[]const u8, node: ?Store, func: []const u8, arg: Value) !Handled {
-    return handleWith(a, spec, s, network, state, node, func, arg, null);
+/// One call of the service (fn "lookup" or a hook) over the instance's blocks (`s`) and, for a
+/// lookup, the node (`node`: the node's store — in `main` the `chain` import's facts, vm.zig
+/// `nodeStore`, WP-O2 — read by skein-sdk `chain.state.State` on `network`; none: `NoChainRead`).
+/// → the call's answer. What `main` runs; the tests call it directly.
+pub fn handle(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, node: ?Store, func: []const u8, arg: Value) !Value {
+    return handleWith(a, spec, s, network, node, func, arg, null);
 }
 
-/// `handle` with the kernel the service raises and reads events with (0.27.0; null: none).
-pub fn handleWith(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, state: ?[]const u8, node: ?Store, func: []const u8, arg: Value, kernel: ?Kernel) !Handled {
+/// `handle` with the kernel the service raises and reads its facts with (0.27.0; null: none).
+pub fn handleWith(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, node: ?Store, func: []const u8, arg: Value, kernel: ?Kernel) !Value {
     const service = arg.getText("service") orelse return error.BadArgs;
-    var svc = try Service.loadIndex(a, s, service, try indexOf(a, spec, arg), spec.maps, state);
-    svc.kernel = kernel;
-    svc.app = appOf(arg);
+    var svc: Service = .{ .arena = a, .store = s, .name = service, .kernel = kernel, .app = appOf(arg) };
     if (std.mem.eql(u8, func, "lookup")) {
         var ch = Chain.init(a, node orelse return error.NoChainRead, network, "chain");
-        return .{ .answer = try answerRecord(a, spec, &svc, &ch, arg) };
+        return answerRecord(a, spec, &svc, &ch, arg);
     }
     if (std.mem.eql(u8, func, "beat")) {
         if (!std.mem.eql(u8, arg.getText("kind") orelse "", "lookup-beat")) return error.BadArgs;
         const body: []const u8 = if (spec.beat) |f| try f(a, &svc) else "";
-        return .{ .answer = .{ .map = try a.dupe(cbor.Entry, &.{
+        return .{ .map = try a.dupe(cbor.Entry, &.{
             .{ .key = "kind", .value = .{ .text = "lookup-beat" } },
             .{ .key = "body", .value = .{ .bytes = body } },
-        }) } };
+        }) };
     }
     try hook(a, spec, &svc, func, arg);
     var es: std.ArrayList(cbor.Entry) = .empty;
@@ -392,13 +331,12 @@ pub fn handleWith(a: Allocator, spec: Spec, s: Store, network: c.chain.Network, 
         for (svc.beats.items, bs) |b, *o| o.* = .{ .key = b.service, .value = .{ .bytes = b.body } };
         try es.append(a, .{ .key = "beats", .value = .{ .map = bs } });
     }
-    return .{ .answer = .{ .map = es.items }, .state = if (svc.dirty()) try svc.save() else null };
+    return .{ .map = es.items };
 }
 
 /// The program's main: a call — fn "lookup" (a read), fn "metadata" or
 /// "documentation" (the service's own, else the default), fn "beat" (its beat body), or a hook (in a
-/// step: the program's index `<app>/<index>` advances when its maps changed
-/// — a head under its own app's name, so the kernel lets it).
+/// step: what it writes are its own facts, raised with the kernel as it runs; no head).
 pub fn main(comptime spec: Spec) u8 {
     const vm = @import("sk");
     const K = struct {
@@ -419,15 +357,12 @@ pub fn main(comptime spec: Spec) u8 {
             const arg = try vm.callArg(a, in);
             if (std.mem.eql(u8, func, "metadata") or std.mem.eql(u8, func, "documentation"))
                 return vm.answer(a, try describe(a, @import("root"), func, arg));
-            const head = try headName(a, appOf(arg), try indexOf(a, spec, arg));
             // WP-O2: a lookup reads the node (its facts through the `chain` import; the instance
             // holds none of its own); nothing else here reads the node (a hook runs in a step).
             const node: ?c.store.Store = if (std.mem.eql(u8, func, "lookup")) vm.nodeStore() else null;
             const net_name = if (in.get("defaults")) |d| d.getText("walletNetwork") orelse "main" else "main";
             const network = c.chain.Network.parse(net_name) orelse return error.BadConfig;
-            const h = try handleWith(a, spec, vm.store(), network, try vm.head(a, head), node, func, arg, vm_kernel);
-            if (h.state) |sc| try vm.advance(head, sc);
-            try vm.answer(a, h.answer);
+            try vm.answer(a, try handleWith(a, spec, vm.store(), network, node, func, arg, vm_kernel));
         }
     };
     return vm.main("lookup", S.run);
