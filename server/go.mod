@@ -152,4 +152,4 @@ require (
 )
 
 // skein next is not published: the sibling worktree of skein's local `next` (as Open Exchange does).
-replace github.com/shruggr/skein/gohost => ../../wt-skein-hc/gohost
+replace github.com/shruggr/skein/gohost => ../../wt-skein-next/gohost
