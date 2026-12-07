@@ -190,8 +190,9 @@ func (s *Service) Notices(handle string, ns []pool.Notice) {
 	}
 }
 
-// Start: the service over the started host h (whose nodes Config.Peers makes, started first): every
-// instance's registrations read, the loops (the wake-ups, the announce clock).
+// Start: the service over the started host h (whose nodes Config.Peers makes, started first): the
+// registrations of every instance the host runs read (one started later: its NoticeStarted), the loops
+// (the wake-ups, the announce clock).
 func (s *Service) Start(h *host.Host) error {
 	if h == nil {
 		return errors.New("peers: no host")
@@ -203,11 +204,7 @@ func (s *Service) Start(h *host.Host) error {
 	}
 	s.h = h
 	s.mu.Unlock()
-	ins, err := h.Maker().List()
-	if err != nil {
-		return err
-	}
-	for _, in := range ins {
+	for _, in := range h.Instances() {
 		s.registrations(in.Handle)
 		s.announceAdmitted(in.Handle)
 	}

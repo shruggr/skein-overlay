@@ -71,18 +71,11 @@ func (s *Service) events(handle string, q map[string]any) ([]row, error) {
 }
 
 // registrations: handle's served names read from its facts now (the latest `registered` fact per name,
-// each app's), and the network made to match: a new one joined, one no longer active left.
+// each app's), and the network made to match: a new one joined, one no longer active left. An instance
+// the host does not run serves nothing (its names left; read again at its start).
 func (s *Service) registrations(handle string) {
-	in, ok, err := s.h.Maker().Get(handle)
-	if err != nil || !ok {
-		return
-	}
 	now := map[string]served{}
-	// H5: a stopped instance serves nothing (its names left; read again at its start).
-	for _, app := range in.Apps {
-		if s.h.Stopped(handle) {
-			break
-		}
+	for _, app := range s.appsOf(handle) {
 		for _, kind := range []string{topicRegistered, lookupRegistered} {
 			prefix := app + kind
 			rows, err := s.events(handle, map[string]any{"prefix": prefix, "latest": true})
@@ -122,6 +115,16 @@ func (s *Service) registrations(handle string) {
 			s.log.Warn("peers: joining", "handle", x.handle, "name", x.name, "error", err)
 		}
 	}
+}
+
+// appsOf: the apps of handle when the host runs it (host.Host.Instances); none when it does not.
+func (s *Service) appsOf(handle string) []string {
+	for _, in := range s.h.Instances() {
+		if in.Handle == handle {
+			return in.Apps
+		}
+	}
+	return nil
 }
 
 // serve: x on the network — the node of its peer key (p2p.Service.NodeFor), its channels — and its state

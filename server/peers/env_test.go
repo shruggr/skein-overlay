@@ -76,6 +76,7 @@ type env struct {
 	c       *chaintest.Chain
 	ovImage string
 	root    *wallet.CompletedProtoWallet
+	handles []string // the instances this env made: its program starts them at each start
 }
 
 // prepare: the env with its Config, image and chain builder, the host not started.
@@ -90,6 +91,8 @@ func prepare(t testing.TB, b enginetest.Backend) *env {
 	return e
 }
 
+// start: the host started, then the instances this env made started (a product's program decides what
+// runs: after a restart nothing runs until it starts it).
 func (e *env) start() {
 	e.t.Helper()
 	h, err := host.Start(context.Background(), e.cfg)
@@ -98,6 +101,11 @@ func (e *env) start() {
 	}
 	e.h = h
 	e.cfg.Network = "" // the home has its chain now
+	for _, hd := range e.handles {
+		if err := h.StartInstance(context.Background(), hd); err != nil {
+			e.t.Fatal(err)
+		}
+	}
 }
 
 func (e *env) stop() {
@@ -120,6 +128,7 @@ func (e *env) overlays(handles ...string) {
 		if _, err := e.h.Maker().Create(context.Background(), hd, e.ovImage); err != nil {
 			e.t.Fatalf("%s: %v", hd, err)
 		}
+		e.handles = append(e.handles, hd)
 		if err := apptest.SetUpDemo(context.Background(), e.root, e.identity(hd), serveTo(e.h, hd)); err != nil {
 			e.t.Fatal(err)
 		}
