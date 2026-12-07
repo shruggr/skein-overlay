@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/shruggr/skein/gohost/dagcbor"
 	"github.com/shruggr/skein/gohost/engine/enginetest"
@@ -24,14 +25,14 @@ import (
 // their libp2p nodes on loopback dialled directly (no DHT), the overlay engine's demo app (skein-overlay
 // 0.29.0: its topics registered by root's signed requests).
 
-// netHost: one host of a test network: its env, its libp2p nodes, its overlay service.
+// netHost: one host of a test network: its env, its libp2p service (the host's node), its overlay service.
 type netHost struct {
 	*env
 	p  *p2p.Service
 	ov *Service
 }
 
-// peers: the host's nodes and the overlay service for the env, its Notices given to the env's Config
+// peers: the host's libp2p service and the overlay service for the env, its Notices given to the env's Config
 // (start the host, then startPeers); closed at the test's end, before the host stops.
 func (e *env) peers() (*p2p.Service, *Service) {
 	e.t.Helper()
@@ -63,15 +64,15 @@ func (e *env) startPeers(p *p2p.Service, ov *Service) {
 	}
 }
 
-// closePeers: x's overlay service and nodes closed.
+// closePeers: x's overlay service and node closed.
 func (x *netHost) closePeers() {
 	x.ov.Close()
 	x.p.Close()
 }
 
-// joined: the GossipSub topics of the node carrying handle.
-func (x *netHost) joined(handle string) []string {
-	n := x.p.NodeOf(handle)
+// joined: the GossipSub topics of the host's node.
+func (x *netHost) joined() []string {
+	n := x.p.Node()
 	if n == nil {
 		return nil
 	}
@@ -116,17 +117,14 @@ func fundAll(t *testing.T, hs []*netHost, n int) *transaction.Transaction {
 // link: x's node dialled to y's, and both see each other on every topic of the demo.
 func link(t *testing.T, x, y *netHost) {
 	t.Helper()
-	ai, ok := y.p.AddrInfo("ov")
-	if !ok {
-		t.Fatal("no node at the peer")
-	}
-	if err := x.p.Connect(context.Background(), "ov", ai); err != nil {
+	xn, yn := x.p.Node(), y.p.Node()
+	ai := peer.AddrInfo{ID: yn.ID(), Addrs: yn.Addrs()}
+	if err := xn.Connect(context.Background(), ai); err != nil {
 		t.Fatal(err)
 	}
-	xi, _ := x.p.PeerID("ov")
 	for _, topic := range []string{"tm_demo", "tm_chain_demo", "tm_demo-live"} {
 		eventually(t, time.Minute, "both on "+topic, func() bool {
-			return slices.Contains(x.p.NodeOf("ov").TopicPeers(topic), ai.ID) && slices.Contains(y.p.NodeOf("ov").TopicPeers(topic), xi)
+			return slices.Contains(xn.TopicPeers(topic), yn.ID()) && slices.Contains(yn.TopicPeers(topic), xn.ID())
 		})
 	}
 	// GossipSub grafts its mesh at its heartbeat (1 s): a message published before that may reach no
@@ -162,7 +160,7 @@ func TestPeersRegisteredAndLive(t *testing.T) {
 		a, bb := hs[0], hs[1]
 		for _, x := range hs {
 			eventually(t, time.Minute, "joined", func() bool {
-				j := x.joined("ov")
+				j := x.joined()
 				for _, want := range []string{"tm_demo", "tm_demo-live", "tm_chain_demo", "tm_chain_demo-live", "ls_demo-live"} {
 					if !slices.Contains(j, want) {
 						return false
@@ -172,11 +170,11 @@ func TestPeersRegisteredAndLive(t *testing.T) {
 			})
 		}
 		link(t, bb, a)
-		aPeer, _ := a.p.PeerID("ov")
+		aPeer := a.p.Node().ID()
 		aID := a.identity("ov")
 		var seen Live
 		eventually(t, time.Minute, "a's state in b's table", func() bool {
-			for _, l := range bb.ov.LiveOn("ov", "tm_demo") {
+			for _, l := range bb.ov.LiveOn("tm_demo") {
 				if string(l.Sender) == string(aID) {
 					seen = l
 					return true
@@ -203,7 +201,7 @@ func TestPeersRegisteredAndLive(t *testing.T) {
 		// a stops announcing: its beat leaves b's table after the window.
 		a.closePeers()
 		eventually(t, time.Minute, "a's beat gone", func() bool {
-			for _, l := range bb.ov.LiveOn("ov", "tm_demo") {
+			for _, l := range bb.ov.LiveOn("tm_demo") {
 				if string(l.Sender) == string(aID) {
 					return false
 				}
@@ -276,7 +274,7 @@ func TestPeersRestartAndLeave(t *testing.T) {
 		bb.start()
 		bb.startPeers(bb.p, bb.ov)
 		eventually(t, time.Minute, "b rejoined from its facts", func() bool {
-			j := bb.joined("ov")
+			j := bb.joined()
 			return slices.Contains(j, "tm_demo") && slices.Contains(j, "tm_demo-live") && slices.Contains(j, "tm_chain_demo")
 		})
 		link(t, bb, a)
@@ -288,14 +286,14 @@ func TestPeersRestartAndLeave(t *testing.T) {
 			t.Fatalf("the registration fact: %v", r)
 		}
 		eventually(t, time.Minute, "b left tm_demo", func() bool {
-			j := bb.joined("ov")
+			j := bb.joined()
 			return !slices.Contains(j, "tm_demo") && !slices.Contains(j, "tm_demo-live") && slices.Contains(j, "tm_chain_demo")
 		})
 		if r := bb.signedTo("ov", "/overlay/deregister", map[string]any{"topic": "tm_chain_demo"}); r.status != 200 {
 			t.Fatalf("deregister: %s", r)
 		}
 		eventually(t, time.Minute, "b left tm_chain_demo", func() bool {
-			j := bb.joined("ov")
+			j := bb.joined()
 			return !slices.Contains(j, "tm_chain_demo") && !slices.Contains(j, "tm_chain_demo-live")
 		})
 		t2 := a.token(f, 1)

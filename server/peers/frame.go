@@ -185,4 +185,4 @@ func validateAdmit(topic string) pubsub.ValidatorEx {
 	}
 }
 
-var errNoServer = errors.New("peers: no instance on this node serves the topic")
+var errNoServer = errors.New("peers: no instance on this host serves the topic")

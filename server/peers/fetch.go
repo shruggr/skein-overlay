@@ -27,14 +27,14 @@ type fetching struct {
 	peers []peer.ID
 }
 
-// onAdmit: a peer's `admit` on topic, for each instance on node n that serves it.
+// onAdmit: a peer's `admit` on topic, for each instance of this host that serves it.
 func (s *Service) onAdmit(n *p2p.Node, topic string, m *pubsub.Message) {
 	a, err := readAdmit(topic, m.Data)
 	if err != nil {
 		return
 	}
 	s.log.Debug("peers: an admission heard", "topic", topic, "txid", a.txid, "from", m.ReceivedFrom)
-	for _, x := range s.servedOn(n, topic) {
+	for _, x := range s.servedOn(topic) {
 		s.admission(n, x, a, m.ReceivedFrom)
 	}
 }
@@ -174,11 +174,11 @@ func (s *Service) parents(x served, a admit, beef []byte) {
 	}
 }
 
-// answer: a peer's sync frame on node n (libp2phttp, SyncProtocol): the instance on this node serving the
+// answer: a peer's sync frame on node n (libp2phttp, SyncProtocol): the instance of this host serving the
 // topic X-Topics names answers it through its read row `/<app>/syncFrame` (a read of its state).
 func (s *Service) answer(n *p2p.Node, w http.ResponseWriter, r *http.Request) {
 	topic := r.Header.Get("X-Topics")
-	xs := s.servedOn(n, topic)
+	xs := s.servedOn(topic)
 	if len(xs) == 0 {
 		http.Error(w, errNoServer.Error(), http.StatusNotFound)
 		return
@@ -188,7 +188,7 @@ func (s *Service) answer(n *p2p.Node, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	x := xs[0] // two instances on one node (one shared key) serving one topic: the first found
+	x := xs[0] // two instances of this host serving one topic: the first found
 	st, ct, ans := s.serveRecord(r.Context(), x.handle, front.Record{Method: http.MethodPost, Path: "/" + x.app + "/syncFrame",
 		Headers: map[string]string{"content-type": "application/cbor"}, Body: body})
 	if ct != "" {

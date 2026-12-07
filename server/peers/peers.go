@@ -1,20 +1,22 @@
 // Package peers is the overlay's communication between hosts (moved out of the stock host's gohost/p2p,
 // plans/skein-next/plan-host-cleanups.md stage 1; the design: plan-host-network.md, "ADDENDUM 2026-12-03: N2
 // as settled" and "ADDENDUM 2026-12-04: N3 as settled"): what an overlay instance serves, it says by FACTS;
-// this package follows them and makes it happen on the network over the host's libp2p nodes (gohost/p2p,
-// which stays general: one node per peer key, requests between hosts over libp2phttp). It decides nothing
-// about a transaction: the instance's check and the node's do.
+// this package follows them and makes it happen on the network over the host's libp2p node (gohost/p2p,
+// which stays general: one node per host, requests between hosts over libp2phttp; plan-host-cleanups.md
+// stage 4). It decides nothing about a transaction: the instance's check and the node's do.
 //
 //   - It follows each instance's registrations, `<app>/topic/registered/<topic>` and
 //     `<app>/lookup/registered/<service>` {active} (skein-overlay 0.29.0), read back from the instance's
 //     event index at start (`latest`), then woken by the notices.
-//   - A served name puts the instance on the network through the node of its peer key (p2p.Service.NodeFor):
-//     instances that share a key share a node. A topic joins two GossipSub topics, `<topic>` (admissions)
-//     and `<topic>-live` (its state); a lookup service `<service>-live`.
+//   - A served name puts the instance on the network through the host's node (p2p.Service.Node), which
+//     every instance of the host shares: two serving one name share its subscriptions, and do not hear
+//     each other over gossip (a node skips its own messages; they read each other's facts directly). A
+//     topic joins two GossipSub topics, `<topic>` (admissions) and `<topic>-live` (its state); a lookup
+//     service `<service>-live`.
 //   - Every Announce it publishes each served name's state — the latest `<app>/topic/state/<topic>` (or
 //     `<app>/lookup/state/<service>`) fact — on `<name>-live` as a beat signed by the instance's key, and
-//     keeps every peer's latest beat per sender within Window in its liveness table (LiveOn: Open Exchange
-//     lists a token's validators from it).
+//     keeps every peer's latest beat per sender within Window in its liveness table, one per host (LiveOn:
+//     Open Exchange lists a token's validators from it).
 //   - It follows each instance's admission verdicts `<app>/topic/tx/<txid>` from a marker kept per
 //     (instance, app) and publishes each `admitted` one on its `<topic>` as `{kind: "admit", txid,
 //     topics}`.
@@ -29,7 +31,7 @@
 //     transaction we lack fetched with `tx` and handed in at `/<app>/sync`.
 //   - A STOPPED instance (the host's notices `stopped` and `started`) serves nothing: its topics and
 //     lookups are left; its start reads its registrations again.
-//   - A peer's fetch is answered on the node: X-Topics names the topic, the instance on this node that
+//   - A peer's fetch is answered on the node: X-Topics names the topic, the instance of this host that
 //     serves it answers the frame through its read row `/<app>/syncFrame` (a read of its state).
 //
 // Stored (host records): 'a' ‖ handle ‖ 0x00 ‖ app → the announcer's marker (dag-cbor {s, i, thread}).
@@ -59,7 +61,7 @@ const (
 	DefaultPage     = 500
 )
 
-// Config of a Service. Peers is required: the host's libp2p nodes.
+// Config of a Service. Peers is required: the host's libp2p service (its node).
 type Config struct {
 	Peers    *p2p.Service
 	Announce time.Duration // the state's interval; 0 → DefaultAnnounce
@@ -110,16 +112,16 @@ type Service struct {
 
 	wakes chan wakeUp
 
-	mu       sync.Mutex
-	h        *host.Host
-	closed   bool
-	nodes    map[string]*p2p.Node                         // handle → the node this service serves it on
-	answered map[*p2p.Node]bool                           // the nodes SyncProtocol is answered on
-	live     map[*p2p.Node]map[string]map[string]liveBeat // node → channel → sender hex → its latest beat
-	served   map[string]served
-	pending  map[string]*fetching // handle ‖ txid → an announced transaction being fetched
-	syncing  map[string]bool      // handle ‖ topic → a sync with a peer under way
-	tried    map[string]string    // handle ‖ topic ‖ peer → the last attempt's key (its beat, our state, our header tip)
+	mu        sync.Mutex
+	h         *host.Host
+	closed    bool
+	on        map[string]bool                // the handles this service put on the network
+	answering bool                           // SyncProtocol answered on the host's node
+	live      map[string]map[string]liveBeat // channel → sender hex → its latest beat
+	served    map[string]served
+	pending   map[string]*fetching // handle ‖ txid → an announced transaction being fetched
+	syncing   map[string]bool      // handle ‖ topic → a sync with a peer under way
+	tried     map[string]string    // handle ‖ topic ‖ peer → the last attempt's key (its beat, our state, our header tip)
 }
 
 type wakeUp struct {
@@ -151,7 +153,7 @@ func New(c Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Service{c: c, log: log, ctx: ctx, cancel: cancel, wakes: make(chan wakeUp, 1024),
-		nodes: map[string]*p2p.Node{}, answered: map[*p2p.Node]bool{}, live: map[*p2p.Node]map[string]map[string]liveBeat{},
+		on: map[string]bool{}, live: map[string]map[string]liveBeat{},
 		served: map[string]served{}, pending: map[string]*fetching{}, syncing: map[string]bool{}, tried: map[string]string{}}, nil
 }
 
@@ -190,7 +192,7 @@ func (s *Service) Notices(handle string, ns []pool.Notice) {
 	}
 }
 
-// Start: the service over the started host h (whose nodes Config.Peers makes, started first): the
+// Start: the service over the started host h (whose node Config.Peers makes, started first): the
 // registrations of every instance the host runs read (one started later: its NoticeStarted), the loops
 // (the wake-ups, the announce clock).
 func (s *Service) Start(h *host.Host) error {
@@ -215,8 +217,8 @@ func (s *Service) Start(h *host.Host) error {
 	return nil
 }
 
-// Close: every loop stopped; every name served left. The nodes are the host's (Config.Peers): closed
-// there, after this.
+// Close: every loop stopped; every name served left. The node is the host's (Config.Peers): closed there,
+// after this.
 func (s *Service) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -256,7 +258,7 @@ func (s *Service) wakeLoop() {
 }
 
 // clock: every Announce, every served name's state announced; every tick also reads the
-// registrations and verdicts of every instance this service gave a node again (a lost wake-up).
+// registrations and verdicts of every instance this service put on the network again (a lost wake-up).
 func (s *Service) clock() {
 	defer s.wg.Done()
 	t := time.NewTicker(s.c.Announce)
@@ -268,8 +270,8 @@ func (s *Service) clock() {
 		case <-t.C:
 		}
 		s.mu.Lock()
-		handles := make([]string, 0, len(s.nodes))
-		for h := range s.nodes {
+		handles := make([]string, 0, len(s.on))
+		for h := range s.on {
 			handles = append(handles, h)
 		}
 		s.mu.Unlock()
@@ -283,19 +285,14 @@ func (s *Service) clock() {
 
 // ------------------------------------------------------------------ the liveness table
 
-// keep: a beat in node n's liveness table (the latest per sender).
-func (s *Service) keep(n *p2p.Node, channel string, b Beat, from peer.ID) {
+// keep: a beat in the liveness table (the latest per sender).
+func (s *Service) keep(channel string, b Beat, from peer.ID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	byChannel := s.live[n]
-	if byChannel == nil {
-		byChannel = map[string]map[string]liveBeat{}
-		s.live[n] = byChannel
-	}
-	m := byChannel[channel]
+	m := s.live[channel]
 	if m == nil {
 		m = map[string]liveBeat{}
-		byChannel[channel] = m
+		s.live[channel] = m
 	}
 	key := fmt.Sprintf("%x", b.Sender)
 	if old, ok := m[key]; ok && old.At > b.At {
@@ -304,27 +301,23 @@ func (s *Service) keep(n *p2p.Node, channel string, b Beat, from peer.ID) {
 	m[key] = liveBeat{Beat: b, From: from, Seen: time.Now()}
 }
 
-// forget: node n's table of channel dropped (the channel left).
-func (s *Service) forget(n *p2p.Node, channel string) {
+// forget: the table of channel dropped (the channel left).
+func (s *Service) forget(channel string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.live[n], channel)
+	delete(s.live, channel)
 }
 
-// LiveOn: the liveness table of handle's node for name's `-live` channel (the beats within Window, the
-// stale ones dropped).
-func (s *Service) LiveOn(handle, name string) []Live {
-	n := s.c.Peers.NodeOf(handle)
-	if n == nil {
-		return nil
-	}
+// LiveOn: the liveness table of name's `-live` channel (the beats within Window, the stale ones
+// dropped).
+func (s *Service) LiveOn(name string) []Live {
 	channel := name + LiveSuffix
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Live
-	for k, b := range s.live[n][channel] {
+	for k, b := range s.live[channel] {
 		if time.Since(b.Seen) > s.c.Window {
-			delete(s.live[n][channel], k)
+			delete(s.live[channel], k)
 			continue
 		}
 		out = append(out, Live{Sender: b.Sender, Peer: b.From, Body: b.Body, At: time.UnixMilli(b.At), Seen: b.Seen})

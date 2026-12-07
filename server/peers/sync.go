@@ -53,7 +53,7 @@ func readState(m map[string]any) stateOf {
 	return s
 }
 
-// compare: a peer's beat on `<topic>-live`, kept: for each instance on node n serving topic, our state
+// compare: a peer's beat on `<topic>-live`, kept: for each instance of this host serving topic, our state
 // compared with it and, when different and not tried as it stands, one sync started.
 func (s *Service) compare(n *p2p.Node, topic string, b Beat, from peer.ID) {
 	if from == n.ID() {
@@ -64,7 +64,7 @@ func (s *Service) compare(n *p2p.Node, topic string, b Beat, from peer.ID) {
 		return
 	}
 	theirs := readState(peerMap)
-	for _, x := range s.servedOn(n, topic) {
+	for _, x := range s.servedOn(topic) {
 		rows, err := s.events(x.handle, map[string]any{"name": x.app + topicState + topic, "latest": true})
 		if err != nil || len(rows) == 0 {
 			continue

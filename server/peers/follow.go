@@ -127,18 +127,18 @@ func (s *Service) appsOf(handle string) []string {
 	return nil
 }
 
-// serve: x on the network — the node of its peer key (p2p.Service.NodeFor), its channels — and its state
-// announced at once.
+// serve: x on the network — the host's node (p2p.Service.Node), its channels — and its state announced at
+// once.
 func (s *Service) serve(x served) error {
-	n, err := s.c.Peers.NodeFor(x.handle)
-	if err != nil {
-		return err
+	n := s.c.Peers.Node()
+	if n == nil {
+		return errors.New("peers: the host's node is not up")
 	}
 	s.answerOn(n)
 	live := x.name + LiveSuffix
 	if err := n.Join(live, validateBeat(live), func(m *pubsub.Message) {
 		if b, err := readBeat(s.ctx, live, m.Data); err == nil {
-			s.keep(n, live, b, m.ReceivedFrom)
+			s.keep(live, b, m.ReceivedFrom)
 			if !x.lookup {
 				s.compare(n, x.name, b, m.ReceivedFrom) // N3: behind this peer?
 			}
@@ -154,21 +154,21 @@ func (s *Service) serve(x served) error {
 	}
 	s.mu.Lock()
 	s.served[x.key()] = x
-	s.nodes[x.handle] = n
+	s.on[x.handle] = true
 	s.mu.Unlock()
 	s.log.Info("peers: on the network", "handle", x.handle, "app", x.app, "name", x.name, "lookup", x.lookup, "peer", n.ID())
 	go s.announce(x)
 	return nil
 }
 
-// answerOn: SyncProtocol answered on node n (once per node).
+// answerOn: SyncProtocol answered on the host's node n (once).
 func (s *Service) answerOn(n *p2p.Node) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.answered[n] {
+	if s.answering {
 		return
 	}
-	s.answered[n] = true
+	s.answering = true
 	n.Handle(SyncProtocol, SyncPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.answer(n, w, r) }))
 }
 
@@ -177,7 +177,7 @@ func (s *Service) answerOn(n *p2p.Node) {
 func (s *Service) leave(n *p2p.Node, name string) {
 	n.Leave(name)
 	if !slices.Contains(n.Topics(), name) {
-		s.forget(n, name)
+		s.forget(name)
 	}
 }
 
@@ -185,9 +185,10 @@ func (s *Service) leave(n *p2p.Node, name string) {
 func (s *Service) unserve(x served) {
 	s.mu.Lock()
 	delete(s.served, x.key())
-	n := s.nodes[x.handle]
+	on := s.on[x.handle]
 	s.mu.Unlock()
-	if n == nil {
+	n := s.c.Peers.Node()
+	if !on || n == nil {
 		return
 	}
 	s.leave(n, x.name+LiveSuffix)
@@ -197,13 +198,13 @@ func (s *Service) unserve(x served) {
 	s.log.Info("peers: off the network", "handle", x.handle, "app", x.app, "name", x.name)
 }
 
-// servedOn: the served names (not lookups) of node n's instances called topic.
-func (s *Service) servedOn(n *p2p.Node, topic string) []served {
+// servedOn: the served names (not lookups) of the host's instances called topic.
+func (s *Service) servedOn(topic string) []served {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []served
 	for _, x := range s.served {
-		if !x.lookup && x.name == topic && s.nodes[x.handle] == n {
+		if !x.lookup && x.name == topic {
 			out = append(out, x)
 		}
 	}
@@ -271,13 +272,14 @@ func (s *Service) announce(x served) {
 		return
 	}
 	s.mu.Lock()
-	n := s.nodes[x.handle]
+	on := s.on[x.handle]
 	s.mu.Unlock()
-	if n == nil {
+	n := s.c.Peers.Node()
+	if !on || n == nil {
 		return
 	}
 	if b, err := readBeat(s.ctx, live, frame); err == nil {
-		s.keep(n, live, b, n.ID())
+		s.keep(live, b, n.ID())
 	}
 	if err := n.Publish(s.ctx, live, frame); err != nil && s.ctx.Err() == nil {
 		s.log.Info("peers: a beat not published", "handle", x.handle, "name", x.name, "error", err)
@@ -292,7 +294,7 @@ func markerKey(handle, app string) []byte { return []byte("a" + handle + "\x00" 
 // it. An instance serving nothing is not read (its marker stays).
 func (s *Service) announceAdmitted(handle string) {
 	s.mu.Lock()
-	n := s.nodes[handle]
+	on := s.on[handle]
 	apps := map[string]bool{}
 	for _, x := range s.served {
 		if x.handle == handle && !x.lookup {
@@ -300,7 +302,8 @@ func (s *Service) announceAdmitted(handle string) {
 		}
 	}
 	s.mu.Unlock()
-	if n == nil {
+	n := s.c.Peers.Node()
+	if !on || n == nil {
 		return
 	}
 	for app := range apps {
