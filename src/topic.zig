@@ -1,137 +1,102 @@
-//! The topic contract (BRC-22 TopicManager, issues #36, #50): a topic
-//! manager is a program the overlay calls — an in-VM call of fn "identify",
-//! in the front door's `/submit` call (writing nothing: if no topic takes the
-//! transaction, nothing persists) and, only if its previous coins moved
-//! before the entry was processed, again in that step (submit.zig) — with
+//! The topic contract (BRC-22 TopicManager): a topic manager is a program of the overlay app, named
+//! by root's registration (`/overlay/register {topic, program}`), whose call functions the engine
+//! calls (`overlay.<program>.<fn>`):
 //!
-//!   {kind: "topic-call", topic, tx: <bitcoin-tx CID>, previousCoins: [input index], offChainValues?: bytes, unheld?: [txid hex]}
+//!   identify       {topic, beef: <the BEEF object>, previousCoins: [input index]}
+//!                  → {outputsToAdmit: [output index], coinsToRetain: [input index]}
+//!   metadata       {topic} → {name, shortDescription, iconURL?, version?, informationURL?}
+//!   documentation  {topic} → {documentation: <markdown>}
 //!
-//! where previousCoins are the inputs spending outputs live in the topic
-//! (BRC-22 step 4), and `unheld` (0.19.0) the input sources the instance does
-//! not have — neither carried raw in the submitted BEEF nor heard by the
-//! overlay, or one a topic could not judge earlier in the same walk — which
-//! `Call.transaction` / `sourceOutput` / `lacking` treat as unreadable whatever
-//! the store holds (a replay's store holds what came later). No BEEF crosses into the topic: it reads the transaction
-//! and its inputs' source outputs as records, through `get` (in the submit's
-//! call, through the call's in-memory overlay, where the BEEF was decoded).
-//! The call's answer (dag-cbor on stdout):
+//! `identify` judges ONE transaction, the BEEF's subject; the rest of the BEEF is there for the
+//! proofs and the sources. `previousCoins` are the subject's inputs whose source outputs the topic
+//! admitted (its admit facts); spent or not is the chain's, not the topic's. The engine calls it in
+//! its check `admits` (where nothing is written) and again in its handler only when the previous
+//! coins moved since the check.
 //!
-//!   {kind: "admittance", topic, txid, outputsToAdmit: [output index], coinsToRetain: [input index], ancillaryTxids?: [txid hex]}
+//! **Missing parents**: a topic manager that cannot decide because it cannot read an input's source
+//! fails with `missingParents(needs)` (every source it lacks); the call's error is the line
+//! `MissingParents: <txid hex>[,<txid hex>…]`, which the engine reads back (`needsOf`) and refuses
+//! the submission with (422 `Unknown: <topic>: MissingParents: …`): nothing enters the state; the
+//! sender sends the parents first, then the transaction again.
 //!
-//! identify(tx: cid, previousCoins, offChain?) → {outputsToAdmit, coinsToRetain, ancillaryTxids}.
+//! A program is `pub fn main() u8 { return topic.program(@This()); }` with
 //!
-//! **Missing parents** (0.19.0; David 2026-10-30: "we don't mark items which are undecided as
-//! invalid"): a topic manager that cannot decide because it cannot read an input's source (not in
-//! the submitted BEEF, not held) FAILS, as any refusal fails (an error: the program exits 1, its
-//! last stderr line the caller's error), with the error `MissingParents` naming every source it
-//! lacks: the line `topic: MissingParents: <txid hex>[,<txid hex>…]`. `identify` returns
-//! `missingParents(call.lacking())` (or its own list). It is no verdict (WP-O4, David 2026-12-01:
-//! "unknown becomes only a check, not a state in the overlay"): the engine's check refuses the
-//! transaction (422 `Unknown: <topic>: MissingParents: <hex>,…`, nothing recorded; the sender
-//! supplies the parents and sends it again); at the node's callback, which cannot refuse, the topic
-//! records nothing for it — no decline, no verdict, no undecided mark, no re-judge. (The contract
-//! itself is unchanged.) `needsOf` reads the list back out of
-//! the caller's error text.
-//! `ancillaryTxids` (skein-overlay#4; go-overlay-services' AdmittanceInstructions.AncillaryTxids)
-//! names transactions the topic read and relied on that it does not admit — for a 1Sat ordinal
-//! transfer, the funding parents that fix the satoshi's offset. Each must be one the topic could
-//! read (in the submitted BEEF, or held); the engine keeps them on the admittance. Empty: omitted.
-//! A topic program is `pub fn main() u8 { return topic.main(identify); }`
-//! with `identify(arena, Call) !Instructions` — the TopicManager's
-//! identifyAdmissibleOutputs. `judge` is the same over any store (tests).
+//!   pub fn identify(a, call: topic.Call) !topic.Instructions
 //!
-//! A topic manager answers its own metadata and documentation (the
-//! TopicManager's getMetaData and getDocumentation): the engine's listing and
-//! documentation routes call fn "metadata" or fn "documentation" with
+//! and, when it has its own, `metadata(a, topic) !topic.Metadata` and `documentation(a, topic)
+//! ![]const u8` (else the defaults: name the topic, empty text). `handle` is the same dispatch over
+//! any context (the tests call it natively).
 //!
-//!   {kind: "topic-describe", topic}
-//!
-//! and the answer is
-//!
-//!   {kind: "metadata", name, shortDescription, iconURL?, version?, informationURL?}
-//!   {kind: "documentation", documentation: <markdown>}
-//!
-//! A program may define, beside `main`,
-//!
-//!   pub fn metadata(a, topic: []const u8) !topic.Metadata
-//!   pub fn documentation(a, topic: []const u8) ![]const u8
-//!
-//! and `main` finds them. One it does not define answers the default: name
-//! the configured topic name, shortDescription "", documentation "". How a
-//! program answers is its own: a literal, or a file it reads from its tree.
-//!
-//! This file is the module `topic` of the skein-overlay package: an overlay
-//! app's own topic manager depends on skein-overlay by URL+hash and does
-//! `const topic = @import("topic");`.
+//! This file is the module `topic` of the skein-overlay package (`@import("topic")`).
 const std = @import("std");
+const cbor = @import("cbor");
+const sk = @import("sk");
 const c = @import("chain");
 
-const cbor = c.cbor;
 const Value = cbor.Value;
-const Store = c.store.Store;
-const Transaction = c.bsvz.transaction.Transaction;
+const Allocator = std.mem.Allocator;
+const eql = std.mem.eql;
+const hdr = c.header;
+pub const Transaction = c.bsvz.transaction.Transaction;
+pub const Output = c.bsvz.transaction.Output;
+pub const Beef = c.beef.Beef;
 
-/// A topic's decision on one transaction (BRC-22 AdmittanceInstructions):
-/// output indices to admit, input indices whose admitted predecessors stay
-/// queryable for history, and the transactions it relied on that are not
-/// admitted (skein-overlay#4).
+/// A topic's decision on one transaction (BRC-22 AdmittanceInstructions): the output indices it
+/// admits, and the input indices of its previous coins it retains.
 pub const Instructions = struct {
     outputs_to_admit: []const u32 = &.{},
     coins_to_retain: []const u32 = &.{},
-    ancillary_txids: []const [32]u8 = &.{},
 };
 
-/// What a topic judges.
+/// A transaction this instance follows, read by txid (the chain app's `chain/tx/<txid>`): what
+/// `Call.transaction` falls back on when the BEEF does not carry one.
+pub const Reader = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, a: Allocator, txid: [32]u8) anyerror!?Transaction,
+};
+
+/// What a topic judges: the BEEF's subject, the BEEF itself, the previous coins.
 pub const Call = struct {
-    arena: std.mem.Allocator,
-    store: Store,
+    arena: Allocator,
     topic: []const u8,
-    /// The transaction's CID (bitcoin-tx: the txid) and the transaction its block decodes to.
-    tx_cid: []const u8,
     txid: [32]u8,
     tx: Transaction,
-    /// Inputs spending outputs live in the topic.
+    beef: Beef,
     previous_coins: []const u32,
-    off_chain_values: ?[]const u8 = null,
-    /// The input sources the engine knows the instance does not have (0.19.0, the topic-call's
-    /// `unheld`): neither carried raw in the submitted BEEF nor heard by the overlay, or one a topic
-    /// could not judge earlier in the same walk. Never read, though a
-    /// block of one may be in the store (reads are global by CID, and a replay's store holds what
-    /// came later): what the topic reads must be what the instance has, the same in a replay.
-    unheld: []const [32]u8 = &.{},
+    reader: ?Reader = null,
 
-    /// A transaction by txid, read through `get` (in the submit's call, its overlay), or null —
-    /// null for one the engine names `unheld`.
-    pub fn transaction(self: Call, txid: [32]u8) ?Transaction {
-        for (self.unheld) |u| if (std.mem.eql(u8, &u, &txid)) return null;
-        const raw = self.store.tryGet(self.arena, &c.store.hashCid(.tx, txid)) orelse return null;
-        return Transaction.parse(self.arena, raw) catch null;
+    /// A transaction by txid: carried raw in the BEEF, else one this instance follows (its
+    /// `chain/tx/<txid>` holds a BEEF carrying it), else null.
+    pub fn transaction(self: Call, txid: [32]u8) !?Transaction {
+        if (self.beef.find(txid)) |e| if (e.tx) |t| return t;
+        const r = self.reader orelse return null;
+        return r.read(r.ctx, self.arena, txid);
     }
 
-    /// The input sources this call cannot read (not in the BEEF, not held), each once, in input
-    /// order: what a topic manager that cannot decide without them names (`missingParents`).
+    /// The input sources this call cannot read (`transaction` null), each once, in input order:
+    /// what a topic manager that cannot decide without them names (`missingParents`).
     pub fn lacking(self: Call) ![][32]u8 {
         var out: std.ArrayList([32]u8) = .empty;
         outer: for (self.tx.inputs) |in| {
             const t = in.previous_outpoint.txid.bytes;
-            for (out.items) |x| if (std.mem.eql(u8, &x, &t)) continue :outer;
-            if (self.transaction(t) != null) continue;
+            for (out.items) |x| if (eql(u8, &x, &t)) continue :outer;
+            if ((try self.transaction(t)) != null) continue;
             try out.append(self.arena, t);
         }
         return out.items;
     }
 
     /// The output an input spends, when its source transaction is readable.
-    pub fn sourceOutput(self: Call, input_index: usize) ?c.bsvz.transaction.Output {
+    pub fn sourceOutput(self: Call, input_index: usize) !?Output {
         if (input_index >= self.tx.inputs.len) return null;
         const in = self.tx.inputs[input_index];
-        const src = self.transaction(in.previous_outpoint.txid.bytes) orelse return null;
+        const src = (try self.transaction(in.previous_outpoint.txid.bytes)) orelse return null;
         if (in.previous_outpoint.index >= src.outputs.len) return null;
         return src.outputs[in.previous_outpoint.index];
     }
 };
 
-/// A topic manager's metadata (BRC-22/24's listing entry). `name` null: the configured topic name.
+/// A topic manager's metadata (BRC-22/24's listing entry). `name` null: the topic's name.
 pub const Metadata = struct {
     name: ?[]const u8 = null,
     short_description: []const u8 = "",
@@ -140,43 +105,33 @@ pub const Metadata = struct {
     information_url: ?[]const u8 = null,
 };
 
-pub const Identify = fn (a: std.mem.Allocator, call: Call) anyerror!Instructions;
-
-/// The error name a topic manager that cannot decide fails with (0.19.0).
+/// The error a topic manager that cannot decide fails with.
 pub const missing_parents = "MissingParents";
 
 var needs_buf: std.ArrayList([32]u8) = .empty;
 
-/// Fail the call as unable to judge: `needs` are the input sources it could not read (all of them; it
-/// need not classify them). → `error.MissingParents`; `main` writes the line
-/// `topic: MissingParents: <hex>,<hex>…`, and a native caller reads them with `lastNeeds`.
+/// Fail the call as unable to judge: `needs` the input sources it could not read (all of them).
 pub fn missingParents(needs: []const [32]u8) error{MissingParents} {
     needs_buf.clearRetainingCapacity();
     needs_buf.appendSlice(std.heap.page_allocator, needs) catch {};
     return error.MissingParents;
 }
 
-/// The transactions the last `missingParents` named (a native caller's read; the VM's is the
-/// error line).
-pub fn lastNeeds() []const [32]u8 {
-    return needs_buf.items;
-}
-
 /// The error text of a call that failed with `MissingParents`: `MissingParents: <hex>,<hex>…`.
-pub fn missingText(a: std.mem.Allocator, needs: []const [32]u8) ![]u8 {
+pub fn missingText(a: Allocator, needs: []const [32]u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, missing_parents ++ ": ");
     for (needs, 0..) |n, i| {
         if (i > 0) try out.append(a, ',');
-        try out.appendSlice(a, &c.header.toHex(n));
+        try out.appendSlice(a, &hdr.toHex(n));
     }
     return out.items;
 }
 
 /// The transactions a failed call's error text names as missing parents (`MissingParents: <hex>,…`
-/// anywhere in it, as the kernel prefixes it: `call <program>.identify: topic: MissingParents: …`),
-/// or null when the error is another (a refusal).
-pub fn needsOf(a: std.mem.Allocator, text: []const u8) !?[][32]u8 {
+/// anywhere in it, as the kernel prefixes it: `call overlay.<program>.identify: MissingParents: …`),
+/// or null when the error is another.
+pub fn needsOf(a: Allocator, text: []const u8) !?[][32]u8 {
     const tag = missing_parents ++ ": ";
     const at = std.mem.indexOf(u8, text, tag) orelse return null;
     var rest = std.mem.trim(u8, text[at + tag.len ..], " \r\n");
@@ -184,139 +139,139 @@ pub fn needsOf(a: std.mem.Allocator, text: []const u8) !?[][32]u8 {
     while (rest.len > 0) {
         const end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
         const h = std.mem.trim(u8, rest[0..end], " ");
-        try out.append(a, c.header.fromHex(h) catch return null);
+        try out.append(a, hdr.fromHex(h) catch return null);
         rest = if (end < rest.len) rest[end + 1 ..] else "";
     }
     if (out.items.len == 0) return null;
     return out.items;
 }
 
-fn uintList(a: std.mem.Allocator, v: ?Value) ![]u32 {
-    const items = if (v) |x| (if (x == .array) x.array else return error.BadArgs) else return &.{};
-    const out = try a.alloc(u32, items.len);
-    for (items, out) |it, *o| o.* = if (it == .uint and it.uint <= std.math.maxInt(u32)) @intCast(it.uint) else return error.BadArgs;
+// ---------------------------------------------------------------- values
+
+/// The SDK's dag-cbor value as the chain package's (by its bytes).
+pub fn toChain(a: Allocator, v: Value) !c.cbor.Value {
+    return c.cbor.decode(a, try cbor.encode(a, v));
+}
+
+/// A BEEF object parsed. error.NotAnObject: not one.
+pub fn parsedObject(a: Allocator, object: Value) !Beef {
+    return c.record.parseObject(a, toChain(a, object) catch return error.NotAnObject);
+}
+
+/// A list of unsigned 32-bit integers (absent: empty). error.BadArgs: anything else.
+pub fn uintList(a: Allocator, v: ?Value) ![]u32 {
+    const x = v orelse return &.{};
+    if (x == .null) return &.{};
+    if (x != .array) return error.BadArgs;
+    const out = try a.alloc(u32, x.array.len);
+    for (x.array, out) |it, *o| o.* = std.math.cast(u32, Value.intOf(it) orelse return error.BadArgs) orelse return error.BadArgs;
     return out;
 }
 
-fn txidList(a: std.mem.Allocator, v: ?Value) ![][32]u8 {
-    const items = if (v) |x| (if (x == .array) x.array else return error.BadArgs) else return &.{};
-    const out = try a.alloc([32]u8, items.len);
-    for (items, out) |it, *o| o.* = c.header.fromHex(if (it == .text) it.text else return error.BadArgs) catch return error.BadArgs;
-    return out;
-}
-
-fn hexes(a: std.mem.Allocator, xs: []const [32]u8) ![]Value {
+pub fn uintValues(a: Allocator, xs: []const u32) !Value {
     const out = try a.alloc(Value, xs.len);
-    for (xs, out) |x, *o| o.* = .{ .text = try a.dupe(u8, &c.header.toHex(x)) };
-    return out;
+    for (xs, out) |x, *o| o.* = cbor.int(x);
+    return .{ .array = out };
 }
 
-fn uints(a: std.mem.Allocator, xs: []const u32) ![]Value {
-    const out = try a.alloc(Value, xs.len);
-    for (xs, out) |x, *o| o.* = .{ .uint = x };
-    return out;
+/// The `chain/tx/<txid>` statements' transaction, newest first: the first that carries it raw.
+pub fn followed(cx: anytype, a: Allocator, txid: [32]u8) !?Transaction {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hdr.toHex(txid)})));
+    const rows = try cx.facts(q.value());
+    if (rows != .array) return null;
+    var i = rows.array.len;
+    while (i > 0) {
+        i -= 1;
+        const r = rows.array[i].get("record") orelse continue;
+        if (r == .null) continue;
+        const b = parsedObject(a, r) catch |e| if (e == error.OutOfMemory) return e else continue;
+        if (b.find(txid)) |e| if (e.tx) |t| return t;
+    }
+    return null;
 }
 
-/// The call a topic-call args record describes: its transaction read from the store.
-pub fn callOf(a: std.mem.Allocator, s: Store, args: Value) !Call {
-    if (!std.mem.eql(u8, args.getText("kind") orelse "", "topic-call")) return error.BadArgs;
-    const tx_cid = args.getCid("tx") orelse return error.BadArgs;
-    const txid = c.store.bitcoinHash(tx_cid) orelse return error.BadArgs;
-    const raw = s.get(a, tx_cid) catch return error.UnknownTransaction;
+fn readerOf(cx: anytype) Reader {
+    const C = @TypeOf(cx);
+    const R = struct {
+        fn read(p: *anyopaque, a: Allocator, txid: [32]u8) anyerror!?Transaction {
+            const k: C = @ptrCast(@alignCast(p));
+            return followed(k, a, txid);
+        }
+    };
+    return .{ .ctx = @ptrCast(@constCast(cx)), .read = R.read };
+}
+
+/// The call `identify`'s argument as a Call. error.BadArgs: not {topic, beef, previousCoins}.
+pub fn callOf(cx: anytype, a: Allocator, arg: Value) !Call {
+    const topic = Value.str(arg.get("topic")) orelse return error.BadArgs;
+    const b = parsedObject(a, arg.get("beef") orelse return error.BadArgs) catch |e| return if (e == error.OutOfMemory) e else error.BadArgs;
+    const txid = b.subject() orelse return error.BadArgs;
+    const e = b.find(txid) orelse return error.BadArgs;
     return .{
         .arena = a,
-        .store = s,
-        .topic = args.getText("topic") orelse return error.BadArgs,
-        .tx_cid = tx_cid,
+        .topic = topic,
         .txid = txid,
-        .tx = Transaction.parse(a, raw) catch return error.BadTransaction,
-        .previous_coins = try uintList(a, args.get("previousCoins")),
-        .off_chain_values = args.getBytes("offChainValues"),
-        .unheld = try txidList(a, args.get("unheld")),
+        .tx = e.tx orelse return error.BadArgs,
+        .beef = b,
+        .previous_coins = try uintList(a, arg.get("previousCoins")),
+        .reader = readerOf(cx),
     };
 }
 
-/// Judge a topic-call: the admittance record's value.
-pub fn judge(a: std.mem.Allocator, s: Store, identify: Identify, args: Value) !Value {
-    const call = try callOf(a, s, args);
-    const ins = try identify(a, call);
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "kind", .value = .{ .text = "admittance" } },
-        .{ .key = "topic", .value = .{ .text = call.topic } },
-        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(call.txid)) } },
-        .{ .key = "outputsToAdmit", .value = .{ .array = try uints(a, ins.outputs_to_admit) } },
-        .{ .key = "coinsToRetain", .value = .{ .array = try uints(a, ins.coins_to_retain) } },
-    });
-    if (ins.ancillary_txids.len > 0) try es.append(a, .{ .key = "ancillaryTxids", .value = .{ .array = try hexes(a, ins.ancillary_txids) } });
-    return .{ .map = es.items };
-}
-
-/// An admittance record's instructions (the engine reads them back).
-pub fn instructionsOf(a: std.mem.Allocator, rec: Value) !Instructions {
-    if (!std.mem.eql(u8, rec.getText("kind") orelse "", "admittance")) return error.BadAdmittance;
-    return .{
-        .outputs_to_admit = try uintList(a, rec.get("outputsToAdmit")),
-        .coins_to_retain = try uintList(a, rec.get("coinsToRetain")),
-        .ancillary_txids = try txidList(a, rec.get("ancillaryTxids")),
-    };
-}
-
-/// A metadata record (`{kind: "metadata", …}`): `name` the configured name unless `m` names one.
-pub fn metadataRecord(a: std.mem.Allocator, name: []const u8, m: Metadata) !Value {
-    var es: std.ArrayList(cbor.Entry) = .empty;
-    try es.appendSlice(a, &.{
-        .{ .key = "kind", .value = .{ .text = "metadata" } },
-        .{ .key = "name", .value = .{ .text = m.name orelse name } },
-        .{ .key = "shortDescription", .value = .{ .text = m.short_description } },
-    });
-    if (m.icon_url) |x| try es.append(a, .{ .key = "iconURL", .value = .{ .text = x } });
-    if (m.version) |x| try es.append(a, .{ .key = "version", .value = .{ .text = x } });
-    if (m.information_url) |x| try es.append(a, .{ .key = "informationURL", .value = .{ .text = x } });
-    return .{ .map = es.items };
-}
-
-/// Answer fn "metadata" or fn "documentation" from `Program`'s own (a namespace: the program's
-/// root; `main` passes it), else the default.
-pub fn describe(a: std.mem.Allocator, comptime Program: type, func: []const u8, args: Value) !Value {
-    if (!std.mem.eql(u8, args.getText("kind") orelse "", "topic-describe")) return error.BadArgs;
-    const name = args.getText("topic") orelse return error.BadArgs;
-    if (std.mem.eql(u8, func, "metadata")) {
-        const m: Metadata = if (@hasDecl(Program, "metadata")) try Program.metadata(a, name) else .{};
-        return metadataRecord(a, name, m);
+/// One call of the topic program `Program` (its `identify`, its own `metadata` / `documentation`
+/// or the defaults), over the context `cx` (an `*sk.Call`, or a test's). A `MissingParents` failure
+/// is the error text `MissingParents: <hex>,…` (sk.report).
+pub fn handle(cx: anytype, comptime Program: type, func: []const u8, arg: Value) !Value {
+    const a = cx.a;
+    if (eql(u8, func, "identify")) {
+        const call = try callOf(cx, a, arg);
+        const ins = Program.identify(a, call) catch |e| {
+            if (e == error.MissingParents) return sk.report(try missingText(a, needs_buf.items));
+            return e;
+        };
+        var m = cbor.MapBuilder.init(a);
+        try m.put("outputsToAdmit", try uintValues(a, ins.outputs_to_admit));
+        try m.put("coinsToRetain", try uintValues(a, ins.coins_to_retain));
+        return m.value();
     }
-    if (std.mem.eql(u8, func, "documentation")) {
-        const d: []const u8 = if (@hasDecl(Program, "documentation")) try Program.documentation(a, name) else "";
-        return .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "kind", .value = .{ .text = "documentation" } },
-            .{ .key = "documentation", .value = .{ .text = d } },
-        }) };
+    const topic = Value.str(arg.get("topic")) orelse return error.BadArgs;
+    if (eql(u8, func, "metadata")) {
+        const md: Metadata = if (@hasDecl(Program, "metadata")) try Program.metadata(a, topic) else .{};
+        return metadataValue(a, topic, md);
+    }
+    if (eql(u8, func, "documentation")) {
+        const d: []const u8 = if (@hasDecl(Program, "documentation")) try Program.documentation(a, topic) else "";
+        var m = cbor.MapBuilder.init(a);
+        try m.put("documentation", cbor.string(d));
+        return m.value();
     }
     return error.UnknownFunction;
 }
 
-/// The program's main: a call of fn "identify" (its answer the admittance record), or of fn
-/// "metadata" / "documentation" (the program's own, else the default). A `MissingParents` failure
-/// ends the call with exit 1 and the line `topic: MissingParents: <hex>,…` (0.19.0).
-pub fn main(comptime identify: Identify) u8 {
-    const vm = @import("sk");
+/// A listing entry {name, shortDescription, iconURL?, version?, informationURL?}.
+pub fn metadataValue(a: Allocator, name: []const u8, md: anytype) !Value {
+    var m = cbor.MapBuilder.init(a);
+    try m.put("name", cbor.string(md.name orelse name));
+    try m.put("shortDescription", cbor.string(md.short_description));
+    try m.put("iconURL", cbor.optStr(md.icon_url));
+    try m.put("version", cbor.optStr(md.version));
+    try m.put("informationURL", cbor.optStr(md.information_url));
+    return m.value();
+}
+
+/// The program's entry: the call functions `identify`, `metadata`, `documentation` (sk.program).
+pub fn program(comptime Program: type) u8 {
     const S = struct {
-        fn run(a: std.mem.Allocator) anyerror!void {
-            const in = try vm.input(a);
-            if (!std.mem.eql(u8, in.getText("kind") orelse "", "call")) return error.CalledOnly;
-            const func = in.getText("fn") orelse "";
-            const arg = try vm.callArg(a, in);
-            if (std.mem.eql(u8, func, "identify")) return vm.answer(a, try judge(a, vm.store(), identify, arg));
-            try vm.answer(a, try describe(a, @import("root"), func, arg));
+        fn identify(cx: *sk.Call, arg: Value) anyerror!Value {
+            return handle(cx, Program, "identify", arg);
         }
-        fn guarded(a: std.mem.Allocator) anyerror!void {
-            run(a) catch |e| {
-                if (e != error.MissingParents) return e;
-                const line = try std.mem.concat(a, u8, &.{ "topic: ", try missingText(a, lastNeeds()), "\n" });
-                std.Io.File.stderr().writeStreamingAll(vm.io(), line) catch {};
-                return error.Undecided;
-            };
+        fn metadata(cx: *sk.Call, arg: Value) anyerror!Value {
+            return handle(cx, Program, "metadata", arg);
+        }
+        fn documentation(cx: *sk.Call, arg: Value) anyerror!Value {
+            return handle(cx, Program, "documentation", arg);
         }
     };
-    return vm.mainQuiet("topic", S.guarded, error.Undecided);
+    return sk.program(.{ .calls = .{ .identify = S.identify, .metadata = S.metadata, .documentation = S.documentation } });
 }

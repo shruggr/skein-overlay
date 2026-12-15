@@ -1,13 +1,16 @@
 {
   "kind": "app",
   "name": "overlay",
-  "version": "0.30.0",
+  "version": "0.31.0",
   "programs": {
     "overlay": "bin/overlay.wasm",
     "topic-demo": "bin/topic-demo.wasm",
     "topic-chain-demo": "bin/topic-chain-demo.wasm",
     "lookup-demo": "bin/lookup-demo.wasm"
   },
+  "types": [
+    "beef"
+  ],
   "config": {},
   "roles": {},
   "routes": [
@@ -15,64 +18,40 @@
       "kind": "request",
       "path": "/overlay/submit",
       "role": "anyone",
+      "door": "overlay.overlay.submission",
+      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
       "checks": [
         "overlay.overlay.admits",
         "chain.beef"
       ],
-      "callback": "overlay/chain",
-      "answer": "/overlay/submitted"
-    },
-    {
-      "kind": "request",
-      "path": "/overlay/sync",
-      "role": "anyone",
-      "checks": [
-        "overlay.overlay.admits",
-        "chain.beef"
-      ],
-      "callback": "overlay/chain",
-      "answer": "/overlay/synced"
-    },
-    {
-      "kind": "event",
-      "name": "overlay/chain",
-      "service": "chain",
-      "handler": "overlay.overlay.heard"
-    },
-    {
-      "kind": "read",
-      "path": "/overlay/submitted",
-      "role": "anyone",
-      "handler": "overlay.overlay.submitted"
-    },
-    {
-      "kind": "read",
-      "path": "/overlay/synced",
-      "role": "anyone",
-      "handler": "overlay.overlay.synced"
+      "handler": "overlay.overlay.submit"
     },
     {
       "kind": "request",
       "path": "/overlay/register",
       "role": "root",
+      "door": "kernel.brc104",
       "handler": "overlay.overlay.register"
     },
     {
       "kind": "request",
       "path": "/overlay/deregister",
       "role": "root",
+      "door": "kernel.brc104",
       "handler": "overlay.overlay.deregister"
     },
     {
       "kind": "request",
       "path": "/overlay/registerLookup",
       "role": "root",
+      "door": "kernel.brc104",
       "handler": "overlay.overlay.registerLookup"
     },
     {
       "kind": "request",
       "path": "/overlay/deregisterLookup",
       "role": "root",
+      "door": "kernel.brc104",
       "handler": "overlay.overlay.deregisterLookup"
     },
     {
@@ -104,34 +83,7 @@
       "path": "/overlay/getDocumentationForLookupServiceProvider",
       "role": "anyone",
       "handler": "overlay.overlay.lookupDocumentation"
-    },
-    {
-      "kind": "read",
-      "path": "/overlay/holds",
-      "role": "anyone",
-      "handler": "overlay.overlay.holds"
-    },
-    {
-      "kind": "read",
-      "path": "/overlay/totals",
-      "role": "anyone",
-      "handler": "overlay.overlay.totals"
-    },
-    {
-      "kind": "read",
-      "path": "/overlay/admitted",
-      "role": "anyone",
-      "handler": "overlay.overlay.admitted"
-    },
-    {
-      "kind": "read",
-      "path": "/overlay/syncFrame",
-      "role": "anyone",
-      "handler": "overlay.overlay.sync"
     }
   ],
-  "services": [
-    "chain"
-  ],
-  "description": "Overlay services (BRC-22 submit, BRC-24 lookup; docs/OVERLAY.md). skein next, step 1 (WP-O1, WP-O2, WP-O4): the instance holds no chain app; it asks the kernel's chain service (services: [\"chain\"]), which the host wires to the install's chain node. Two request rows with NO handler, both content-proven (role anyone), the body just the BEEF, no topics handed in: /overlay/submit (public) and /overlay/sync (what the host fetched from a peer), each with the same two checks: overlay.overlay.admits, the overlay's check — refused when the body is not a BEEF, no topic is served, a served topic cannot judge the subject yet (422 Unknown: <topic>: MissingParents: <txid hex>,…, what that topic reports lacking; nothing recorded: send the parents first, then send it again), or every served topic has judged the subject and took nothing; anything else passes; it writes nothing and its judgement is not kept — then chain.beef, the node's check: the node proves the BEEF, claims its inputs, records and broadcasts it, and watches it for this instance. Both name the callback overlay/chain and the read row the host answers the submitter from after the callback's commit: /overlay/submitted (BRC-22's STEAK from the overlay's own records: {<topic>: {outputsToAdmit, coinsToRetain, coinsRemoved}}, an empty entry for a topic that admitted nothing; 400 with the node's reason for a transaction the node rejected; 404 for one not heard here yet) and /overlay/synced ({txid, verdict?: admitted | rejected, reason?}; no verdict when a served topic recorded nothing for it). The event row overlay/chain (service chain; handler overlay.overlay.heard) takes the node's events for the transactions this instance registered, in the node's order, their blocks the instance's own: the topic manager judges a transaction once per topic, at the first event naming it (the only verdict written); later events only align (mined places it, rejected unwinds it, a proof overrides a rejection). Unknown is a check, not a state: a topic that cannot judge a transaction at the callback records nothing for it (no decline, no verdict); the overlay keeps no undecided state and judges nothing again on a parent's admission. A step reads only what its instance holds (its own facts and records, the events' blocks); it reads nothing of the node. Its verdicts are facts: <app>/topic/tx/<txid> {verdict: admitted | rejected | reverted; admitted carries topics: {<topic>: {outputsToAdmit, coinsToRetain}}} and <app>/topic/output/<txid>.<vout> {state: admitted | spent | reverted, spentBy?}. Commands as request rows with role root: /overlay/register {topic, program} (a register subscribes rebeat to the app's fact <app>/terms), /overlay/deregister {topic}, /overlay/registerLookup {service, program, topics?}, /overlay/deregisterLookup {service}; also by in-VM call from a program of the instance in its step. Read rows (role anyone, nothing written or logged; those that read the node — a BEEF's merkle paths, /admitted's BUMP, an outside spend — read the node's facts through the chain service): /overlay/lookup, /overlay/listTopicManagers, /overlay/listLookupServiceProviders, /overlay/getDocumentationForTopicManager, /overlay/getDocumentationForLookupServiceProvider, /overlay/holds, /overlay/totals (?topic=, ?heights= a comma list, none: the locator's heights → {topic, genesisHeight?, tipHeight?, totals: [{height, count, total}]}: count the topic's transactions mined at heights up to it, total the XOR of their txids, hex), /overlay/admitted, /overlay/syncFrame (one sync-protocol frame in the body, one answered). 0.29.0 (skein next N2, David 2026-12-03): a topic or lookup service is served ONLY when root registered it (the configuration serves nothing); a change raises the facts the host follows — <app>/topic/registered/<topic> {active, program}, <app>/topic/state/<topic> {view: {count, digest}, mined: {count, total}, tailDigest, tailCount} (raised at the register and whenever it changes), <app>/lookup/registered/<service> {active, program, topics?}, <app>/lookup/state/<service> {body} (when its program supplies one); no intention (subscribe, liveness, beacon) is emitted and no rebeat: joining the network, announcing and syncing are the host's. The example programs: topic-demo (judges tm_demo), topic-chain-demo (tm_chain_demo: a topic with a parent dependency), lookup-demo (ls_demo); register them with root's /overlay/register {topic: tm_demo, program: topic-demo} etc. tm_chain_demo: a root (its first output tm_demo's marker) and every transaction spending what it admitted are admitted, a child whose parent cannot be read here cannot be judged yet (MissingParents). 0.30.0 (skein next, the overlay on facts): the overlay keeps no maps and no heads; its state is its own facts, read back with the kernel's events (the registered facts are the sets; <app>/heard/<txid> its own copy of the node's word; <app>/mined/<topic>/<height>/<txid>; per topic and height <app>/sync/<topic>/block/<height> {height, block, count, xor}; heights and vouts in names 10 digits; docs/OVERLAY.md)."
+  "description": "Overlay services (BRC-22 submit, BRC-24 lookup; docs/OVERLAY.md). /overlay/submit takes a BEEF and the topics named in x-topics; the topics this node hosts (registered by root) judge its subject; what they take is stated as facts (overlay/admit/<topic>/<txid>, overlay/spent/<topic>/<txid>.<vout>), every registered lookup service is called, and the answer is the STEAK. The chain's news on a taken transaction (a proof, a rejection, a proven spend) rolls it back, restores it, or adds it to its block's fact overlay/block/<topic>/<merkle root>. Needs the chain app installed in the same instance (the check chain.beef)."
 }

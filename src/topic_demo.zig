@@ -34,7 +34,7 @@ pub fn identifyStrict(a: std.mem.Allocator, call: topic.Call) anyerror!topic.Ins
     const lacking = try call.lacking();
     if (lacking.len > 0) return topic.missingParents(lacking);
     for (call.tx.inputs, 0..) |_, i| {
-        const src = call.sourceOutput(i) orelse return error.NotAdmitted;
+        const src = (try call.sourceOutput(i)) orelse return error.NotAdmitted;
         if (isToken(src.locking_script.bytes, src.satoshis)) return error.SpendsNoCoin;
     }
     return .{ .outputs_to_admit = admit.items };
@@ -57,5 +57,5 @@ pub fn documentation(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
 }
 
 pub fn main() u8 {
-    return topic.main(identify);
+    return topic.program(@This());
 }

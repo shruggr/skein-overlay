@@ -1,198 +1,138 @@
-//! overlay: the overlay engine (issues #36, #50, #57; re-split by skein #79; skein next, SPEC.md
-//! section 7; step 1, WP-O1, WP-O2, WP-O4). Called, it is the overlay's checks and reads (routes.zig:
-//! `admits` — the check on the submit and sync rows —, the answer reads `submitted` and `synced`, the listings and
-//! documentation, `holds`, `totals`, `admitted`, the sync read, `lookup`) and the registrations by
-//! call; stepped, it is:
+//! The overlay engine (BRC-22 / BRC-24), a skein app, its program `overlay` (etc/app.json):
 //!
-//!   event overlay/chain       handler `heard` (the node's callback, service `chain`; WP-O1): the
-//!                             install's chain node's event for the transactions this instance
-//!                             registered — what changed, and their blocks (the instance's own now).
-//!                             The topic manager runs once per (topic, transaction), at the first
-//!                             event naming it; later events only align (submit.zig `heard`)
-//!   request /<app>/register,  handlers `register`, `deregister`, `registerLookup`, `deregisterLookup`
-//!   …                         (role root): body dag-cbor {topic, program} / {topic} / {service,
-//!                             program, topics?} / {service} (registry.zig; CF1: no BEEF, no seed);
-//!                             answered {fn, result} | {fn, error}; a change raises the facts the
-//!                             host follows (`<app>/topic/registered/<topic>`, `<app>/topic/state/…`,
-//!                             `<app>/lookup/registered/<service>`, `<app>/lookup/state/…`;
-//!                             topics.zig, lookups.zig)
+//!   door     submission        `/overlay/submit`'s: the request as it arrived, headers only x-topics
+//!   check    admits            `/overlay/submit`'s, before `chain.beef` (submit.zig)
+//!   classes  submit            `/overlay/submit`'s handler: the admit and spent facts, the lookup
+//!                              calls, the STEAK
+//!            register, deregister, registerLookup, deregisterLookup   the registration rows' handlers
+//!   reads    lookup, listTopicManagers, listLookupServiceProviders, topicDocumentation,
+//!            lookupDocumentation (routes.zig)
 //!
-//! Every step that changes a served topic's state raises `<app>/topic/state/<topic>` (`emitStates`);
-//! a hook answering a registered lookup service's new body raises `<app>/lookup/state/<service>`.
-//! 0.29.0 (skein next N2, David 2026-12-03): no intention is emitted (no `subscribe`, `liveness`,
-//! `beacon` or their ends), no `rebeat`, no configured declarations: what is served is what root
-//! registered; announcing it is the host's.
-//!
-//! The state is the overlay's own facts, under its app's name (state.zig; skein next, overlay on
-//! facts: no head, no map). A step reads nothing of the node (WP-O1: `loadStep`); a read may, for
-//! the three things of plan 3.1 (`load`). The topics and lookup services are the ones whose
-//! `<app>/topic/registered/…` and `<app>/lookup/registered/…` facts are active (config.zig), read at
-//! every step and call; `config.overlay` names none (0.29.0).
-//!
-//! Every step keeps its result record; a request handler prints its answer, the others the record's CID:
-//!
-//!   {kind: "overlay-result", op: "heard", event, txid, heard, admitted?, steak?,
-//!    admissions?, unapplied?, states?, refs}
-//!   {kind: "overlay-result", op: "register" | "deregister", topic, active, changed}
-//!   {kind: "overlay-result", op: "registerLookup" | "deregisterLookup", service, active, changed}
-//!   {kind: "overlay-result", op, error}                         refused
+//! Every decision is a plain function over a context (`cx`: the kernel's, or a test's): the facts it
+//! reads, the calls it makes, the facts it states.
 const std = @import("std");
-const c = @import("chain");
-const vm = @import("sk");
-const ev_ = @import("engine_vm.zig");
-const routes = @import("routes.zig");
+const cbor = @import("cbor");
+const sk = @import("sk");
 const submit = @import("submit.zig");
-const calls = @import("calls.zig");
-const config = @import("config.zig");
-const topics = @import("topics.zig");
-const lookups = @import("lookups.zig");
+const routes = @import("routes.zig");
 const registry = @import("registry.zig");
 
-const cbor = c.cbor;
 const Value = cbor.Value;
 const Allocator = std.mem.Allocator;
-const eql = std.mem.eql;
 
 pub fn main() u8 {
-    return vm.main("overlay", runNamed);
+    return sk.program(spec);
 }
 
-/// `run`, the lookup the engine refused named on the step's error line (0.27.0: a hook answer that
-/// still hands back `events`).
-fn runNamed(a: Allocator) anyerror!void {
-    run(a) catch |e| {
-        if (e == error.LookupHandsBackEvents) vm.noteError(std.fmt.allocPrint(a, "lookup program {s} handed back `events` (built for the 0.20.4 contract): rebuild it against skein-overlay 0.27.0, where a lookup raises its own events", .{calls.refused_by}) catch "a lookup handed back `events`");
-        return e;
+pub const None = struct {};
+
+pub const spec = .{
+    .classes = .{
+        .submit = sk.Class(None, .{ .start = submitStart }),
+        .register = sk.Class(None, .{ .start = registerStart }),
+        .deregister = sk.Class(None, .{ .start = deregisterStart }),
+        .registerLookup = sk.Class(None, .{ .start = registerLookupStart }),
+        .deregisterLookup = sk.Class(None, .{ .start = deregisterLookupStart }),
+    },
+    .checks = .{ .admits = admitsCheck },
+    .doors = .{ .submission = submissionDoor },
+    .reads = .{
+        .lookup = lookupRead,
+        .listTopicManagers = listTopicManagersRead,
+        .listLookupServiceProviders = listLookupServiceProvidersRead,
+        .topicDocumentation = topicDocumentationRead,
+        .lookupDocumentation = lookupDocumentationRead,
+    },
+};
+
+/// A step's context as the engine's functions take it: the kernel's step, and `on`.
+pub const StepCx = struct {
+    a: Allocator,
+    s: *sk.Step,
+
+    pub fn facts(x: StepCx, q: Value) !Value {
+        return x.s.facts(q);
+    }
+    pub fn call(x: StepCx, ref: []const u8, arg: Value) !Value {
+        return x.s.call(ref, arg);
+    }
+    pub fn state(x: StepCx, fact: Value) !sk.Id {
+        return x.s.state(fact);
+    }
+    pub fn stateId(x: StepCx, name: []const u8, id: sk.Id) !void {
+        return x.s.stateId(name, id);
+    }
+    pub fn read(x: StepCx, path: []const u8) !?[]u8 {
+        return x.s.read(path);
+    }
+    pub fn on(_: StepCx, name: []const u8, class: []const u8) !void {
+        return sk.on(name, class);
+    }
+};
+
+fn cxOf(s: *sk.Step) *const StepCx {
+    const p = s.a.create(StepCx) catch @panic("out of memory");
+    p.* = .{ .a = s.a, .s = s };
+    return p;
+}
+
+// ---------------------------------------------------------------- the submission
+
+fn submissionDoor(d: *sk.Door, in: sk.DoorInput) anyerror!sk.DoorAnswer {
+    return submit.door(d.a, in);
+}
+
+fn admitsCheck(c: *sk.Check, in: sk.CheckInputOf(Value)) anyerror!sk.Verdict {
+    return submit.admits(c, in.headers, in.body);
+}
+
+fn submitStart(_: *None, in: sk.ArrivalOf(Value), s: *sk.Step) anyerror!sk.Next {
+    const r = switch (in.kind) {
+        .request => |r| r,
+        else => return sk.report("overlay.submit: this handler starts on a request"),
     };
+    if (r.passed.len == 0) return sk.report("overlay.submit: the check admits passed nothing");
+    const done = try submit.submit(cxOf(s), r.passed[0] orelse return sk.report("overlay.submit: the check admits passed nothing"), r.body, r.ids);
+    return s.done(done.answer);
 }
 
-const resultRecord = registry.resultRecord;
-const cids = registry.cids;
-const hexes = registry.hexes;
-const steakOf = registry.steakOf;
+// ---------------------------------------------------------------- the registrations
 
-/// The state facts a step raises (0.29.0; plan 4.2): `<app>/topic/state/<topic>` for each topic whose
-/// state it changed (state.zig `emitStates`: a served topic is a registered one), and
-/// `<app>/lookup/state/<service>` for each registered lookup service a hook gave a new body (the last
-/// per service). → how many.
-pub fn emitStates(a: Allocator, step: Value, st: *@import("state.zig").State) !usize {
-    var n = try st.emitStates();
-    if (st.lookup_beats.items.len == 0) return n;
-    const app = calls.appOf(step);
-    for (try lookups.stateEvents(a, app, try lookupNames(a, step), st.lookup_beats.items)) |e| {
-        _ = try vm.emitEvent(a, e);
-        n += 1;
-    }
-    return n;
-}
-
-/// The registered lookup services' names (their facts).
-fn lookupNames(a: Allocator, step: Value) ![]const []const u8 {
-    return registry.lookupNames(a, ev_.effects(), step);
-}
-
-fn run(a: Allocator) anyerror!void {
-    const in = try vm.input(a);
-    if (eql(u8, in.getText("kind") orelse "", "call")) return routes.call(a, in);
-    // The topics, lookup services, programs and the app's name: the app record's (config.zig), else the genesis's.
-    const step = try ev_.configured(a, in, null);
-    const args = step.get("args") orelse return error.BadInput;
-    const func = args.getText("fn") orelse "";
-    // WP-O1: the node's callback (the event row `overlay/chain`, args {fn, event, box}).
-    if (eql(u8, func, submit.heard_fn)) return heardStep(a, step, args);
-    if (registry.isRegistration(func)) return registrationStep(a, step, args, func);
-    return error.BadInput;
-}
-
-/// The node's callback (WP-O1): the event row `overlay/chain`'s handler, args `{fn: "heard", event:
-/// <the event record's CID>, box}` (skein-chain 0.15.0 `shape.watchEventOf`; its blocks the
-/// instance's). The overlay's state read from its own facts (no node), the event heard (submit.zig
-/// `heard`), the state facts emitted, the result kept.
-fn heardStep(a: Allocator, step: Value, args: Value) !void {
-    const ec = args.getCid("event") orelse return error.BadInput;
-    const ev = try vm.store().getValue(a, ec);
-    var st = try ev_.loadStep(a, step);
-    st.now = @intCast(step.getUint("at") orelse return error.BadInput);
-    const cx = submit.Ctx{ .a = a, .caller = ev_.caller(), .wire = try ev_.wire(), .st = &st, .in = step };
-    const done = try submit.heard(cx, ev);
-    var fields: std.ArrayList(cbor.Entry) = .empty;
-    try fields.append(a, .{ .key = "event", .value = .{ .cid = ec } });
-    return steppedTail(a, step, &st, "heard", done, &fields);
-}
-
-/// A registration's request (role root): body dag-cbor `{topic, program}`, `{topic}`, `{service,
-/// program, topics?}`,
-/// `{service}` (registry.zig). Answered `{fn, result}` (200) or `{fn, error: {code: "bad-args",
-/// message}}` (400). A refusal writes and emits nothing.
-fn registrationStep(a: Allocator, step: Value, args: Value, func: []const u8) !void {
-    const body: Value = switch (args.get("body") orelse Value.null) {
-        .map => |m| .{ .map = m },
-        .bytes => |b| cbor.decode(a, b) catch .null,
-        else => .null,
+fn registration(s: *sk.Step, in: sk.Arrival, func: registry.Func) !sk.Next {
+    const r = switch (in.kind) {
+        .request => |r| r,
+        else => return sk.report("overlay: a registration starts on a request"),
     };
-    const fargs: Value = if (body == .map) body else .{ .map = &.{} };
-    const done = if (eql(u8, func, "register") or eql(u8, func, "deregister"))
-        try registry.topic(a, ev_.effects(), step, fargs, func, null)
-    else
-        try registry.lookup(a, ev_.effects(), step, fargs, func, null);
-    const ans: Value = if (done.refused) |why| .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "fn", .value = .{ .text = func } },
-        .{ .key = "error", .value = .{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "code", .value = .{ .text = "bad-args" } },
-            .{ .key = "message", .value = .{ .text = why } },
-        }) } },
-    }) } else .{ .map = try a.dupe(cbor.Entry, &.{
-        .{ .key = "fn", .value = .{ .text = func } },
-        .{ .key = "result", .value = done.result.? },
-    }) };
-    try vm.keep(try vm.store().putValue(a, try resultRecord(a, func, done.fields)));
-    return vm.answer(a, try routes.cborAnswer(a, if (done.refused != null) 400 else 200, ans));
+    return s.done(try registry.handle(cxOf(s), func, r.body));
 }
 
-/// A step that admitted (or acted on a fact) ended: the records kept, the result record, the state facts.
-fn steppedTail(a: Allocator, step: Value, st: *@import("state.zig").State, op: []const u8, done: submit.Stepped, fields: *std.ArrayList(cbor.Entry)) !void {
-    try steppedFields(a, done, fields);
-    return savedTail(a, step, st, op, fields);
+fn registerStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    return registration(s, in, .register);
+}
+fn deregisterStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    return registration(s, in, .deregister);
+}
+fn registerLookupStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    return registration(s, in, .registerLookup);
+}
+fn deregisterLookupStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    return registration(s, in, .deregisterLookup);
 }
 
-/// What a step admitted, for its result record — the records it wrote kept.
-pub fn steppedFields(a: Allocator, done: submit.Stepped, fields: *std.ArrayList(cbor.Entry)) !void {
-    for (done.records) |r| try vm.keep(r);
-    const tx_cid = try a.dupe(u8, &c.store.hashCid(.tx, done.txid));
-    try fields.appendSlice(a, &.{
-        .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(done.txid)) } },
-        .{ .key = "refs", .value = .{ .array = try a.dupe(Value, &.{.{ .map = try a.dupe(cbor.Entry, &.{
-            .{ .key = "to", .value = .{ .cid = tx_cid } },
-            .{ .key = "rel", .value = .{ .text = "mentions" } },
-        }) }}) } },
-    });
-    if (done.heard.len > 0) try fields.append(a, .{ .key = "heard", .value = .{ .text = done.heard } });
-    if (done.admitted) {
-        try fields.appendSlice(a, &.{
-            .{ .key = "admitted", .value = .{ .boolean = true } },
-            .{ .key = "steak", .value = try steakOf(a, done.topics, done.applied) },
-        });
-        // skein-overlay#1: every transaction this step admitted, oldest first.
-        if (done.admissions.len > 1) {
-            const xs = try a.alloc(Value, done.admissions.len);
-            for (done.admissions, xs) |adm, *x| x.* = .{ .map = try a.dupe(cbor.Entry, &.{
-                .{ .key = "txid", .value = .{ .text = try a.dupe(u8, &c.header.toHex(adm.txid)) } },
-                .{ .key = "steak", .value = try steakOf(a, adm.topics, adm.applied) },
-            }) };
-            try fields.append(a, .{ .key = "admissions", .value = .{ .array = xs } });
-        }
-    }
-    if (done.unapplied.len > 0) {
-        const gone = try a.alloc(Value, done.unapplied.len);
-        for (done.unapplied, gone) |u, *g| g.* = .{ .text = u.topic };
-        try fields.append(a, .{ .key = "unapplied", .value = .{ .array = gone } });
-    }
-}
+// ---------------------------------------------------------------- the reads
 
-/// The step's state facts emitted, the result kept.
-fn savedTail(a: Allocator, step: Value, st: *@import("state.zig").State, op: []const u8, fields: *std.ArrayList(cbor.Entry)) !void {
-    const states = try emitStates(a, step, st);
-    if (states > 0) try fields.append(a, .{ .key = "states", .value = .{ .uint = states } });
-    _ = try vm.finish(a, vm.store(), try resultRecord(a, op, fields.items));
+fn lookupRead(r: *sk.Read, req: sk.Request) anyerror!Value {
+    return routes.lookup(r, req);
 }
-
+fn listTopicManagersRead(r: *sk.Read, _: sk.Request) anyerror!Value {
+    return routes.listing(r, .topic);
+}
+fn listLookupServiceProvidersRead(r: *sk.Read, _: sk.Request) anyerror!Value {
+    return routes.listing(r, .lookup);
+}
+fn topicDocumentationRead(r: *sk.Read, req: sk.Request) anyerror!Value {
+    return routes.documentation(r, .topic, req);
+}
+fn lookupDocumentationRead(r: *sk.Read, req: sk.Request) anyerror!Value {
+    return routes.documentation(r, .lookup, req);
+}

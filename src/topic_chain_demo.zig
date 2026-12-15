@@ -1,6 +1,6 @@
 //! tm_chain_demo (skein next, build C, CF4): an example topic manager with the dependency a token
 //! has, and no token logic — so a topic that cannot judge a child before its parent is here (the
-//! overlay's check refuses it, naming the parent; WP-O4) can be shown with what ships beside the engine.
+//! overlay's check refuses it, naming the parent) can be shown with what ships beside the engine.
 //!
 //! The rule, on one transaction:
 //!   - it spends at least one output this topic admitted (its previous coins are not empty):
@@ -8,9 +8,8 @@
 //!   - else it is a ROOT — its first output's locking script carries tm_demo's marker (the push
 //!     "tm_demo" then OP_DROP, at least 1 satoshi: topic_demo.zig `isToken` on output 0): every
 //!     output admitted;
-//!   - else, when an input's source cannot be read here (the contract's `lacking()`: not held, not
-//!     in the BEEF, or named unheld by the engine), it fails MissingParents
-//!     naming them (the shape skein-mandala's color topic uses, src/color_topic.zig:55-66);
+//!   - else, when an input's source cannot be read here (the contract's `lacking()`: not in the BEEF,
+//!     not followed by this instance), it fails MissingParents naming them;
 //!   - else nothing is admitted.
 const std = @import("std");
 const topic = @import("topic");
@@ -53,5 +52,5 @@ pub fn documentation(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
 }
 
 pub fn main() u8 {
-    return topic.main(identify);
+    return topic.program(@This());
 }
