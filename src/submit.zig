@@ -5,12 +5,15 @@
 //!   the check `admits`      the named topics this node hosts judge the BEEF's SUBJECT (one
 //!                           transaction; the rest of the BEEF is there for the proofs): a topic that
 //!                           fails (MissingParents, any error, instructions that do not fit) refuses
-//!                           the whole submission (422 ERR_NOT_ADMITTED, nothing enters the state); no
+//!                           the whole submission (422 ERR_NOT_ADMITTED, nothing enters the state); an
+//!                           unproven subject spending a coin the topic's live spender holds refuses
+//!                           it too (409 ERR_SPENT, the chain module's shape); no
 //!                           hosted topic newly takes it: the STEAK answered by the check itself,
 //!                           nothing committed; else pass
 //!   the check `chain.beef`  the chain app's: the BEEF handed to the chain; on its pass the admitting
 //!                           step follows the transaction (`chain/tx/<txid>`)
-//!   the class `submit`      the handler: per topic that takes it, `overlay/admit/<t>/<txid>` and
+//!   the class `submit`      the handler: per topic that takes it, a proven subject's rivals there
+//!                           rolled back, then `overlay/admit/<t>/<txid>` and
 //!                           `overlay/spent/<t>/<coin>` per previous coin; every registered lookup
 //!                           service called; the chain's news subscribed (`chain/tx/<txid>`,
 //!                           `chain/spend/<txid>.<vout>`) and the chain as it stands applied; its
@@ -36,6 +39,9 @@ const Admit = state.Admit;
 const Transaction = state.Transaction;
 
 pub const NOT_ADMITTED = "ERR_NOT_ADMITTED";
+/// The refusal of an unproven subject spending a coin the topic's live spender holds (the chain
+/// module's shape for a spent input).
+pub const SPENT = "ERR_SPENT";
 /// The start of the refusal of a subject a topic cannot judge yet.
 pub const unknown_prefix = "Unknown: ";
 
@@ -97,7 +103,7 @@ pub fn judgesOf(cx: anytype, named: []const []const u8) ![]const Judge {
 // ---------------------------------------------------------------- previous coins, instructions
 
 /// The subject's inputs whose source outputs the topic admitted (its latest admit fact of the
-/// source, not zeros, lists the output): spent or not is the chain's.
+/// source, not zeros, lists the output).
 pub fn previousCoins(cx: anytype, topic: []const u8, tx: Transaction) ![]u32 {
     const a = cx.a;
     var out: std.ArrayList(u32) = .empty;
@@ -195,6 +201,27 @@ pub fn subjectOf(a: Allocator, beef: Value) !Subject {
     return .{ .txid = txid, .tx = e.tx orelse return error.NoSubject };
 }
 
+/// The subject carries its own proof: the BEEF's BUMP for it gives a root.
+pub fn provenSubject(a: Allocator, beef: Value, txid: [32]u8) !bool {
+    const b = state.parsedObject(a, beef) catch |e| return if (e == error.OutOfMemory) e else false;
+    return state.subjectRoot(a, b, txid) != null;
+}
+
+/// A previous coin of the subject whose latest spent fact in the topic names another transaction
+/// whose admit there is live: the coin and that spender.
+pub const Rival = struct { txid: [32]u8, vout: u32, by: [32]u8 };
+
+pub fn rivalOf(cx: anytype, topic: []const u8, sub: Subject, previous: []const u32) !?Rival {
+    for (previous) |i| {
+        const op = sub.tx.inputs[i].previous_outpoint;
+        const now = (try state.latest(cx, try state.spentName(cx.a, topic, op.txid.bytes, op.index))) orelse continue;
+        const by = state.rowTxid(now) orelse continue;
+        if (eql(u8, &by, &sub.txid)) continue;
+        if (try state.liveAdmit(cx, topic, by) != null) return .{ .txid = op.txid.bytes, .vout = op.index, .by = by };
+    }
+    return null;
+}
+
 fn refuse(a: Allocator, comptime fmt: []const u8, args: anytype) !sk.Verdict {
     return .{ .refuse = .{ .status = 422, .code = NOT_ADMITTED, .reason = try std.fmt.allocPrint(a, fmt, args) } };
 }
@@ -210,6 +237,7 @@ pub fn admits(cx: anytype, headers: []const sk.Header, beef: Value) !sk.Verdict 
         if (e == error.OutOfMemory) return e;
         return refuse(a, "the BEEF carries its subject by txid alone", .{});
     };
+    const proven = try provenSubject(a, beef, sub.txid);
     var entries: std.ArrayList(Entry) = .empty;
     var took = cbor.MapBuilder.init(a);
     var any = false;
@@ -219,6 +247,8 @@ pub fn admits(cx: anytype, headers: []const sk.Header, beef: Value) !sk.Verdict 
             continue;
         }
         const previous = try previousCoins(cx, j.topic, sub.tx);
+        if (!proven) if (try rivalOf(cx, j.topic, sub, previous)) |r|
+            return .{ .refuse = .{ .status = 409, .code = SPENT, .reason = try std.fmt.allocPrint(a, "InputSpent: input {s}.{d} is already spent by {s}", .{ &state.hex(r.txid), r.vout, &state.hex(r.by) }) } };
         const ins = switch (try identify(cx, j, beef, previous)) {
             .failed => |why| return .{ .refuse = .{ .status = 422, .code = NOT_ADMITTED, .reason = try failureReason(a, j.topic, why) } },
             .ok => |x| x,
@@ -265,6 +295,7 @@ pub fn submit(cx: anytype, passed: Value, beef: Value, ids: []const sk.Id) !Subm
     const js = passed.get("judges") orelse return sk.report("overlay.submit: the check passed no judges");
     if (js != .array) return sk.report("overlay.submit: the check's judges are not a list");
     const took = passed.get("took") orelse Value{ .map = &.{} };
+    const proven = try provenSubject(a, beef, sub.txid);
     var entries: std.ArrayList(Entry) = .empty;
     var newly: std.ArrayList([]const u8) = .empty;
     for (js.array) |jv| {
@@ -303,7 +334,7 @@ pub fn submit(cx: anytype, passed: Value, beef: Value, ids: []const sk.Id) !Subm
             try entries.append(a, .{ .topic = t });
             continue;
         }
-        try admit(cx, t, sub, sid, ad, beef);
+        try admit(cx, t, sub, sid, ad, beef, proven);
         try entries.append(a, .{ .topic = t, .admit = ad });
         try newly.append(a, t);
     }
@@ -311,13 +342,25 @@ pub fn submit(cx: anytype, passed: Value, beef: Value, ids: []const sk.Id) !Subm
     return .{ .answer = try steakAnswer(a, entries.items), .newly = newly.items, .subject = sub };
 }
 
-/// The topic takes the subject: `overlay/admit/<t>/<txid>`; `overlay/spent/<t>/<coin>` = the
-/// subject's ID per previous coin; every registered lookup service told (`outputAdmittedByTopic` per
-/// output, `outputSpent` per previous coin).
-pub fn admit(cx: anytype, topic: []const u8, sub: Subject, sid: sk.Id, ad: Admit, beef: Value) !void {
+/// The topic takes the subject: a proven subject first rolls back every live other spender of its
+/// previous coins in the topic (and what was built on it); then `overlay/admit/<t>/<txid>`;
+/// `overlay/spent/<t>/<coin>` = the subject's ID per previous coin; every registered lookup service
+/// told (`outputAdmittedByTopic` per output, `outputSpent` per previous coin).
+pub fn admit(cx: anytype, topic: []const u8, sub: Subject, sid: sk.Id, ad: Admit, beef: Value, proven: bool) !void {
     const a = cx.a;
-    _ = try cx.state(try state.admitFact(a, topic, sub.txid, ad));
     const previous = try ad.previous(a);
+    if (proven) for (previous) |i| {
+        const op = sub.tx.inputs[i].previous_outpoint;
+        const hs = try state.history(cx, try state.spentName(a, topic, op.txid.bytes, op.index));
+        var k = hs.len;
+        while (k > 0) {
+            k -= 1;
+            const y = state.rowTxid(hs[k]) orelse continue;
+            if (eql(u8, &y, &sub.txid)) continue;
+            if (try state.liveAdmit(cx, topic, y) != null) try rollback(cx, topic, y);
+        }
+    };
+    _ = try cx.state(try state.admitFact(a, topic, sub.txid, ad));
     for (previous) |i| {
         const op = sub.tx.inputs[i].previous_outpoint;
         try cx.stateId(try state.spentName(a, topic, op.txid.bytes, op.index), sid);

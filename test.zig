@@ -373,6 +373,17 @@ const Node = struct {
     /// `POST /overlay/submit` with `x-topics: topics` (null: none) and the BEEF `wire`: the door, the
     /// check `admits`, the chain's check (its statement), the handler in its own step.
     fn send(n: *Node, topics: ?[]const u8, wire: []const u8) !Sent {
+        const ck = try n.check(topics, wire);
+        const pass = switch (ck.verdict) {
+            .refuse => |r| return .{ .refused = r },
+            .response => |r| return .{ .response = r },
+            .pass => |p| p.?,
+        };
+        return n.handle(pass, wire);
+    }
+
+    /// The admitting step alone: the door, the type, the check `admits`.
+    fn check(n: *Node, topics: ?[]const u8, wire: []const u8) !struct { verdict: sk.Verdict } {
         const a = n.k.a;
         var hs: std.ArrayList(sk.Header) = .empty;
         try hs.append(a, .{ .name = "content-type", .value = "application/octet-stream" });
@@ -381,12 +392,13 @@ const Node = struct {
         const req = door.admit.request;
         const h = try handed(a, wire);
         n.k.tick += 1;
-        const v = try submit.admits(&n.k, req.headers, h.object);
-        const pass = switch (v) {
-            .refuse => |r| return .{ .refused = r },
-            .response => |r| return .{ .response = r },
-            .pass => |p| p.?,
-        };
+        return .{ .verdict = try submit.admits(&n.k, req.headers, h.object) };
+    }
+
+    /// The rest of the admitting step (`chain.beef`'s pass: chain/tx stated) and the handler's step.
+    fn handle(n: *Node, pass: Value, wire: []const u8) !Sent {
+        const a = n.k.a;
+        const h = try handed(a, wire);
         const sub = try submit.subjectOf(a, h.object);
         const name = try state.txName(a, sub.txid);
         if (n.k.latest(name) == null or n.k.latest(name).?.record == .null) try n.k.land(name, h.object, h.id);
@@ -1037,7 +1049,7 @@ test "zeros roll back: what was built on it first; the admit facts to the zero h
     try testing.expectEqual(rows + 1, rowsStated(&n));
 }
 
-test "a rollback restates a coin's spent fact to the newest other live spender in its history; not given back" {
+test "two unproven rivals that both got in (the second's check before the first's handler): a rollback restates the coin's spent fact to the newest other live spender; not given back" {
     var t = T.init();
     defer t.deinit();
     const a = t.a();
@@ -1046,13 +1058,102 @@ test "a rollback restates a coin's spent fact to the newest other live spender i
     _ = try steakOf(a, try n.send("tm_demo", try alone(a, p)));
     const x1 = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, 70);
     const x2 = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, 71);
-    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x1)));
-    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x2)));
+    // Two unproven rivals both get in: x2's check runs before x1's handler.
+    const w1 = try alone(a, x1);
+    const w2 = try alone(a, x2);
+    const c1 = try n.check("tm_demo", w1);
+    const c2 = try n.check("tm_demo", w2);
+    _ = try steakOf(a, try n.handle(c1.verdict.pass.?, w1));
+    _ = try steakOf(a, try n.handle(c2.verdict.pass.?, w2));
     try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, x2.txid), spentRow(&n, "tm_demo", p.txid, 0).?.id);
     try chainRejects(&n, x2.txid);
     try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, x1.txid), spentRow(&n, "tm_demo", p.txid, 0).?.id);
     const rb = try n.k.callsOf("transactionRolledBack");
     try testing.expectEqual(@as(usize, 0), rb[0].arg.get("givenBack").?.array.len);
+}
+
+/// p admitted to tm_demo, x1 spending p:0 admitted there (unproven); x2 a rival spending p:0.
+const Rivals = struct { p: Tx, x1: Tx, x2: Tx };
+
+fn rivals(a: Allocator, n: *Node, salt: u32) !Rivals {
+    const p = try fund(a, &.{token}, salt);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, p)));
+    const x1 = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, salt + 1);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x1)));
+    const x2 = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, salt + 2);
+    return .{ .p = p, .x1 = x1, .x2 = x2 };
+}
+
+test "an unproven spend of a coin the topic's live unproven spender holds is refused 409 ERR_SPENT and nothing is stated" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const r = try rivals(a, &n, 200);
+    const rows = rowsStated(&n);
+    const sent = try n.send("tm_demo", try alone(a, r.x2));
+    const no = sent.refused;
+    try testing.expectEqual(@as(u16, 409), no.status);
+    try testing.expectEqualStrings("ERR_SPENT", no.code.?);
+    const want = try std.fmt.allocPrint(a, "InputSpent: input {s}.0 is already spent by {s}", .{ &state.hex(r.p.txid), &state.hex(r.x1.txid) });
+    try testing.expectEqualStrings(want, no.reason);
+    try testing.expectEqual(rows, rowsStated(&n));
+    try testing.expect(n.k.latest(try state.txName(a, r.x2.txid)) == null);
+    try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, r.x1.txid), spentRow(&n, "tm_demo", r.p.txid, 0).?.id);
+}
+
+test "an unproven spend of a coin whose spender was rolled back is admitted" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const r = try rivals(a, &n, 210);
+    try chainRejects(&n, r.x1.txid);
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", r.x1.txid)));
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, r.x2)));
+    try expectAdmit(&n, "tm_demo", r.x2.txid, &.{0}, &.{0}, &.{});
+    try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, r.x2.txid), spentRow(&n, "tm_demo", r.p.txid, 0).?.id);
+}
+
+test "a proven rival is admitted and the held spender is rolled back in the same step (admit zeros, the lookup told transactionRolledBack)" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const r = try rivals(a, &n, 220);
+    const y = try mk(a, &.{.{ .txid = r.x1.txid, .vout = 0 }}, &.{token}, 223);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, y)));
+    const rb = (try n.k.callsOf("transactionRolledBack")).len;
+    _ = try steakOf(a, try n.send("tm_demo", try proven(a, r.x2, 18, @splat(0x71))));
+    try expectAdmit(&n, "tm_demo", r.x2.txid, &.{0}, &.{0}, &.{});
+    const tick = admitRow(&n, "tm_demo", r.x2.txid).?.tick;
+    // x1 rolled back, and y built on it first, in the handler's own step.
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", r.x1.txid)));
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", y.txid)));
+    try testing.expectEqual(tick, admitRow(&n, "tm_demo", r.x1.txid).?.tick);
+    try testing.expectEqual(tick, admitRow(&n, "tm_demo", y.txid).?.tick);
+    const calls_rb = try n.k.callsOf("transactionRolledBack");
+    try testing.expectEqual(rb + 2, calls_rb.len);
+    var told = false;
+    for (calls_rb[rb..]) |x| {
+        const txid = Value.str(x.arg.get("txid")) orelse continue;
+        if (eql(u8, txid, &state.hex(r.x1.txid))) told = true;
+    }
+    try testing.expect(told);
+    try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, r.x2.txid), spentRow(&n, "tm_demo", r.p.txid, 0).?.id);
+}
+
+test "a spend of the same coin in another topic that does not hold it is untouched" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const r = try rivals(a, &n, 230);
+    _ = try steakOf(a, try n.send("tm_chain_demo", try alone(a, r.x2)));
+    try expectAdmit(&n, "tm_chain_demo", r.x2.txid, &.{0}, &.{}, &.{});
+    try testing.expect(spentRow(&n, "tm_chain_demo", r.p.txid, 0) == null);
+    try expectAdmit(&n, "tm_demo", r.x1.txid, &.{0}, &.{0}, &.{});
+    try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, r.x1.txid), spentRow(&n, "tm_demo", r.p.txid, 0).?.id);
 }
 
 test "a later proof restores: the admit fact with its earlier content, the spent facts, the lookup services told as an admission again; then the block fact" {

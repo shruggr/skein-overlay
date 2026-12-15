@@ -54,7 +54,11 @@ step, under the app's name (`ls_demo`: `overlay/demo/<topic>/<txid>.<v10>`
    header's order, are the judges. An unhosted named topic is passed over (no STEAK key). No judge: the
    check answers `200 {}` itself. Only the BEEF's subject is judged; the rest of the BEEF is evidence.
    Per judge: a topic that holds the subject already is not asked; else its previous coins (the inputs
-   whose source outputs its admit fact of the source lists, spent or not) and the call
+   whose source outputs its admit fact of the source lists, spent or not). A subject the BEEF does not
+   prove (no BUMP for the subject itself) whose previous coin's latest `overlay/spent/<topic>/<coin>`
+   names another transaction whose admit in the topic is live is refused whole: 409 `ERR_SPENT`,
+   `InputSpent: input <txid>.<vout> is already spent by <txid>` (the chain module's shape); nothing is
+   committed and nothing broadcast. A proven subject is never refused as a double spend. Then the call
    `overlay.<program>.identify {topic, beef, previousCoins}`. Any error (MissingParents included) or
    instructions that do not fit (an output out of range or repeated, a retained coin not a previous
    coin) refuse the whole submission: 422 `ERR_NOT_ADMITTED`, `Unknown: <topic>: MissingParents:
@@ -65,12 +69,14 @@ step, under the app's name (`ls_demo`: `overlay/demo/<topic>/<txid>.<v10>`
    step states `chain/tx/<subject>` (followed, and broadcast when unproven).
 5. **The handler `submit`**, in its own step. Per judge the check saw take it: its previous coins read
    again; moved since the check, the topic judges again (an error then takes nothing for it); a topic
-   that holds it by now is passed over. Per topic that takes it: `overlay/admit/<topic>/<txid>`,
+   that holds it by now is passed over. Per topic that takes it: a proven subject first rolls back
+   (ROLLBACK) every live other spender of its previous coins in that topic; then `overlay/admit/<topic>/<txid>`,
    `overlay/spent/<topic>/<coin>` = the subject's ID per previous coin, and every registered lookup
    service called. Then it subscribes `chain/tx/<txid>` (class `status`) and `chain/spend/<txid>.<vout>`
    per output admitted (class `spend`), and applies `chain/tx/<txid>` as it stands now (zeros: a
    rollback; a proof: the block fact). Its answer is the STEAK: `{<topic>: {outputsToAdmit,
-   coinsToRetain, coinsRemoved}}`, one key per judge.
+   coinsToRetain, coinsRemoved}}`, one key per judge. The handler refuses nothing: an unproven rival
+   that got in between a check and its handler stays until the chain's facts settle it.
 
 ## The chain's news
 
