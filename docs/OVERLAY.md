@@ -94,10 +94,12 @@ again; each previous coin's spent fact names x again; every registered lookup se
 admission (`outputAdmittedByTopic` per output, `outputSpent` per previous coin). A transaction rolled
 back because its parent was is restored only by its own proof.
 
-**BLOCK(t, x, root)**: the next version of `overlay/block/<t>/<root>`. Only when the history of
-`chain/tx/<x>` before this statement holds a proven version with the same root can the block fact list
-x already; then every version is read and x listed already adds nothing. Otherwise the latest version
-alone is read.
+**BLOCK(t, x, root)**: the next version of `overlay/block/<t>/<root>`. V0 is the version of the
+earliest statement in the history of `chain/tx/<x>` whose BEEF proves x under this root (the statement
+being applied included). x can be listed in the block fact only by a statement made after V0, so the
+block fact's versions after V0 are read (`facts` with `name` and `after: V0`): one carrying x, and
+nothing is stated. Otherwise the latest version alone is read and the next one stated. The handler and
+the class `status` use this one rule.
 
 ## The lookup services
 

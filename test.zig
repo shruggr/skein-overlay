@@ -44,6 +44,9 @@ const Sub = struct { name: []const u8, class: []const u8 };
 /// that do not fit the transaction).
 const Rule = enum { shipped, strict, bad };
 
+/// A name query as the mock got it: the name, `latest`, and `after` ({tick, i}) when given.
+const Query = struct { name: []const u8, latest: bool, after: ?[2]i64 };
+
 const Kernel = struct {
     a: Allocator,
     rows: std.ArrayList(Row) = .empty,
@@ -53,7 +56,7 @@ const Kernel = struct {
     subs: std.ArrayList(Sub) = .empty,
     rule: Rule = .shipped,
     /// Every name query: the name and whether it asked for the latest alone.
-    queries: std.ArrayList(struct { name: []const u8, latest: bool }) = .empty,
+    queries: std.ArrayList(Query) = .empty,
 
     fn rowValue(k: *Kernel, r: Row) !Value {
         var v = cbor.MapBuilder.init(k.a);
@@ -71,9 +74,11 @@ const Kernel = struct {
         var out: std.ArrayList(Value) = .empty;
         const only_latest = if (q.get("latest")) |l| l == .bool and l.bool else false;
         if (Value.str(q.get("name"))) |n| {
-            try k.queries.append(k.a, .{ .name = try k.a.dupe(u8, n), .latest = only_latest });
+            const after: ?[2]i64 = if (q.get("after")) |x| .{ @intCast(Value.intOf(x.get("tick")).?), @intCast(Value.intOf(x.get("i")).?) } else null;
+            try k.queries.append(k.a, .{ .name = try k.a.dupe(u8, n), .latest = only_latest, .after = after });
             var last: ?Row = null;
             for (k.rows.items) |r| if (eql(u8, r.name, n)) {
+                if (after) |v| if (r.tick < v[0] or (r.tick == v[0] and r.i <= v[1])) continue;
                 if (only_latest) last = r else try out.append(k.a, try k.rowValue(r));
             };
             if (last) |r| try out.append(k.a, try k.rowValue(r));
@@ -457,7 +462,7 @@ fn fireTx(n: *Node, txid: [32]u8) !void {
     if (!subscribed(n, name, "overlay.status")) return;
     const r = n.k.latest(name).?;
     n.k.tick += 1;
-    try submit.status(&n.k, txid, if (r.record == .null) null else r.record, sk.Id.fromCid(r.id).?);
+    try submit.status(&n.k, txid, if (r.record == .null) null else r.record);
 }
 
 /// The chain states `wire` for x (a proof, or a lost proof back to its first statement).
@@ -851,7 +856,7 @@ test "a proof adds one version {count, xor, txid} to overlay/block/<t>/<root> in
     try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
 }
 
-test "the block fact's count and XOR do not depend on the order the proofs arrive; the common path reads the block fact's latest version alone" {
+test "the block fact's count and XOR do not depend on the order the proofs arrive" {
     var t = T.init();
     defer t.deinit();
     const a = t.a();
@@ -868,7 +873,6 @@ test "the block fact's count and XOR do not depend on the order the proofs arriv
         var n = try Node.demoNode(a);
         _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
         _ = try steakOf(a, try n.send("tm_demo", try alone(a, y)));
-        const before = n.k.queries.items.len;
         if (swap) {
             try chainSays(&n, y.txid, py);
             try chainSays(&n, x.txid, px);
@@ -879,9 +883,6 @@ test "the block fact's count and XOR do not depend on the order the proofs arriv
         const vs = try blockVersions(&n, "tm_demo", root);
         try testing.expectEqual(@as(usize, 2), vs.len);
         finals[i] = vs[1];
-        // The common path: no earlier proven version with this root, so no full read of the block fact.
-        const bn = try state.blockName(a, "tm_demo", root);
-        for (n.k.queries.items[before..]) |q| if (eql(u8, q.name, bn)) try testing.expect(q.latest);
     }
     try testing.expectEqual(@as(u64, 2), finals[0].count);
     try testing.expectEqual(finals[0].count, finals[1].count);
@@ -906,21 +907,97 @@ test "a proof for a transaction the block fact already lists adds nothing (a los
     const rows_before = rowsStated(&n);
     try chainSays(&n, x.txid, first);
     try testing.expectEqual(rows_before + 1, rowsStated(&n)); // the chain's own statement only
-    const before = n.k.queries.items.len;
     try chainSays(&n, x.txid, try proven(a, x, 12, other));
     try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
-    // The repeat is found by reading every version of the block fact.
-    const bn = try state.blockName(a, "tm_demo", root);
-    var full = false;
-    for (n.k.queries.items[before..]) |q| if (eql(u8, q.name, bn) and !q.latest) {
-        full = true;
-    };
-    try testing.expect(full);
     // Zeros (rolled back), then the same proof (restored): still listed once.
     try chainRejects(&n, x.txid);
     try testing.expect(isZeroRow(admitRow(&n, "tm_demo", x.txid)));
     try chainSays(&n, x.txid, try proven(a, x, 12, other));
     try testing.expect(!isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
+}
+
+/// V0 of x under root in n: the version of the earliest chain/tx statement proving x under root.
+fn v0Of(n: *Node, x: Tx, root: [32]u8) ![2]i64 {
+    for (n.k.rows.items) |r| if (eql(u8, r.name, try state.txName(n.k.a, x.txid)) and r.record != .null) {
+        const b = try state.parsedObject(n.k.a, r.record);
+        if (state.subjectRoot(n.k.a, b, x.txid)) |rr| if (eql(u8, &rr, &root)) return .{ r.tick, r.i };
+    };
+    return error.TestNoProof;
+}
+
+test "the common path reads no version of the block fact older than V0: the versions after V0, then the latest alone" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const x = try fund(a, &.{token}, 90);
+    const y = try fund(a, &.{token}, 91);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, y)));
+    const bw = try bump4(a, 15, x.txid, y.txid, @splat(0x61), @splat(0x62));
+    const px = try beefWire(a, &.{bw}, &.{.{ .tx = x, .bump = 0 }});
+    const root = c.beef.rootFor(a, (try c.beef.parse(a, px)).bumps[0], x.txid).?;
+    const bn = try state.blockName(a, "tm_demo", root);
+    try chainSays(&n, x.txid, px);
+    const before = n.k.queries.items.len;
+    try chainSays(&n, y.txid, try beefWire(a, &.{bw}, &.{.{ .tx = y, .bump = 0 }}));
+    try testing.expectEqual(@as(usize, 2), (try blockVersions(&n, "tm_demo", root)).len);
+    const v0 = try v0Of(&n, y, root);
+    var after_read = false;
+    for (n.k.queries.items[before..]) |q| if (eql(u8, q.name, bn)) {
+        if (q.after) |v| {
+            try testing.expectEqual(v0, v);
+            after_read = true;
+        } else try testing.expect(q.latest);
+    };
+    try testing.expect(after_read);
+}
+
+test "a transaction listed in its block, rolled back without its chain/tx changing (its parent's rollback), then admitted again: the block fact gains no version" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const p = try fund(a, &.{token}, 92);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, p)));
+    const x = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, 93);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    const other: [32]u8 = @splat(0x63);
+    const root = rootOf(x.txid, other);
+    try chainSays(&n, x.txid, try proven(a, x, 16, other));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
+    // p rejected: x rolled back with it; chain/tx/x unchanged (still its proof).
+    const xv = n.k.versions(try state.txName(a, x.txid));
+    try chainRejects(&n, p.txid);
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    try testing.expectEqual(xv, n.k.versions(try state.txName(a, x.txid)));
+    // x admitted again (no previous coin now): its handler applies chain/tx/x as it stands, a proof in B.
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    try testing.expect(!isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    const vs = try blockVersions(&n, "tm_demo", root);
+    try testing.expectEqual(@as(usize, 1), vs.len);
+    try testing.expectEqualSlices(u8, &x.txid, &vs[0].xor);
+}
+
+test "a later submission admits an already-proven transaction to a second topic, then the status firing for that same proven version runs: the second topic's block fact lists it once" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const x = try fund(a, &.{ token, plain }, 94);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    const other: [32]u8 = @splat(0x64);
+    const root = rootOf(x.txid, other);
+    // The chain states the proof; its firing has not run yet.
+    n.k.tick += 1;
+    try putTx(&n.k, x.txid, try proven(a, x, 17, other));
+    // A later submission names tm_chain_demo: its handler lists x for it from that proven version.
+    _ = try steakOf(a, try n.send("tm_chain_demo", try alone(a, x)));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_chain_demo", root)).len);
+    // The firing for that same version: tm_demo listed, tm_chain_demo not again.
+    try fireTx(&n, x.txid);
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_chain_demo", root)).len);
     try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
 }
 

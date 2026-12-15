@@ -117,7 +117,7 @@ fn statusStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     const pre = "chain/tx/";
     if (!std.mem.startsWith(u8, f.name, pre)) return sk.report("overlay.status: not a chain/tx fact");
     const txid = c.header.fromHex(f.name[pre.len..]) catch return sk.report("overlay.status: not a txid");
-    try submit.status(cxOf(s), txid, if (f.record == .null) null else f.record, f.id);
+    try submit.status(cxOf(s), txid, if (f.record == .null) null else f.record);
     return s.done(nothing);
 }
 

@@ -352,7 +352,7 @@ pub fn follow(cx: anytype, sub: Subject, newly: []const []const u8) !void {
     const rec = state.rowRecord(now) orelse return;
     const b = state.parsedObject(a, rec) catch |e| return if (e == error.OutOfMemory) e else sk.report("overlay: chain/tx is not a BEEF");
     const root = state.subjectRoot(a, b, sub.txid) orelse return;
-    for (newly) |t| try block(cx, t, sub.txid, root, hs[0 .. hs.len - 1]);
+    for (newly) |t| try block(cx, t, sub.txid, root);
 }
 
 /// The class `status`, on `chain/tx/<txid>` (`rec` the statement's record: the BEEF object, or null
@@ -360,7 +360,7 @@ pub fn follow(cx: anytype, sub: Subject, newly: []const []const u8) !void {
 /// A BEEF carrying the transaction's proof: restored in every topic that held it before a rollback,
 /// then added to its block's fact in every topic that holds it. A BEEF without it (a lost proof back
 /// to the first statement): nothing. No topic manager is called.
-pub fn status(cx: anytype, txid: [32]u8, rec: ?Value, id: ?sk.Id) !void {
+pub fn status(cx: anytype, txid: [32]u8, rec: ?Value) !void {
     const a = cx.a;
     const topics = try state.registrations(cx, state.topicRegisteredPrefix(), false);
     const r = rec orelse {
@@ -374,21 +374,7 @@ pub fn status(cx: anytype, txid: [32]u8, rec: ?Value, id: ?sk.Id) !void {
         break :blk e.tx orelse (try state.followedTx(cx, txid)) orelse return sk.report("overlay.status: the transaction is not held raw");
     } };
     for (topics) |t| try restore(cx, t.name, sub, r);
-    // The history before this statement: the earlier proven versions (correction 2's test).
-    const hs = try state.history(cx, try state.txName(a, txid));
-    var upto = hs.len;
-    if (id) |want| {
-        var i = hs.len;
-        while (i > 0) {
-            i -= 1;
-            const rid = state.rowId(hs[i]) orelse continue;
-            if (eql(u8, rid.cid(), want.cid())) {
-                upto = i;
-                break;
-            }
-        }
-    } else if (hs.len > 0) upto = hs.len - 1;
-    for (topics) |t| if (try state.liveAdmit(cx, t.name, txid) != null) try block(cx, t.name, txid, root, hs[0..upto]);
+    for (topics) |t| if (try state.liveAdmit(cx, t.name, txid) != null) try block(cx, t.name, txid, root);
 }
 
 /// The class `spend`, on `chain/spend/<txid>.<vout>` (`id` the proven spender's bitcoin-tx ID, or
@@ -494,29 +480,36 @@ pub fn restore(cx: anytype, topic: []const u8, sub: Subject, beef: Value) !void 
     try calls.admitted(cx, topic, sub, ad.outputs, previous, beef);
 }
 
-/// BLOCK(t, x, root): the next version of `overlay/block/<t>/<root>` {count, xor, txid: x}. Only when
-/// `earlier` (the history of `chain/tx/<x>` before this statement) holds a proven version whose root
-/// is this same root can the block fact list x already (the only way a repeat for one block arises):
-/// then every version is read and x listed already adds nothing. Otherwise the latest version alone
-/// is read.
-pub fn block(cx: anytype, topic: []const u8, txid: [32]u8, root: [32]u8, earlier: []const Value) !void {
+/// BLOCK(t, x, root): the next version of `overlay/block/<t>/<root>` {count, xor, txid: x}. V0 is the
+/// version of the earliest statement of `chain/tx/<x>` whose BEEF proves x under this root (the
+/// statement being applied included): x can be listed in the block fact only by a statement made
+/// after V0. So the block fact's versions after V0 are read; one carrying x: nothing is stated.
+/// Otherwise the latest version alone is read and the next one stated.
+pub fn block(cx: anytype, topic: []const u8, txid: [32]u8, root: [32]u8) !void {
     const a = cx.a;
+    const v0 = (try firstProof(cx, txid, root)) orelse return sk.report("overlay: no statement of chain/tx proves the transaction under this root");
     const name = try state.blockName(a, topic, root);
-    var repeat = false;
-    for (earlier) |r| {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(name));
+    try q.put("after", v0);
+    for (try state.rows(cx, q.value())) |r| if (state.blockOf(r)) |v| if (eql(u8, &v.txid, &txid)) return;
+    const last: ?state.BlockVersion = if (try state.latest(cx, name)) |r| state.blockOf(r) else null;
+    _ = try cx.state(try state.blockFact(a, topic, root, state.nextBlock(last, txid)));
+}
+
+/// V0: the version {tick, i} of the earliest statement of `chain/tx/<x>` whose BEEF proves x under
+/// `root`; null when none does.
+fn firstProof(cx: anytype, txid: [32]u8, root: [32]u8) !?Value {
+    const a = cx.a;
+    for (try state.history(cx, try state.txName(a, txid))) |r| {
         const rec = state.rowRecord(r) orelse continue;
         const b = state.parsedObject(a, rec) catch |e| if (e == error.OutOfMemory) return e else continue;
         const rr = state.subjectRoot(a, b, txid) orelse continue;
-        if (eql(u8, &rr, &root)) {
-            repeat = true;
-            break;
-        }
+        if (!eql(u8, &rr, &root)) continue;
+        const v = r.get("version") orelse return sk.report("overlay: a chain/tx row gives no version");
+        if (v != .map or Value.intOf(v.get("tick")) == null or Value.intOf(v.get("i")) == null)
+            return sk.report("overlay: a chain/tx row gives no version {tick, i}");
+        return v;
     }
-    var last: ?state.BlockVersion = null;
-    if (repeat) {
-        const hs = try state.history(cx, name);
-        for (hs) |r| if (state.blockOf(r)) |v| if (eql(u8, &v.txid, &txid)) return;
-        if (hs.len > 0) last = state.blockOf(hs[hs.len - 1]);
-    } else if (try state.latest(cx, name)) |r| last = state.blockOf(r);
-    _ = try cx.state(try state.blockFact(a, topic, root, state.nextBlock(last, txid)));
+    return null;
 }
