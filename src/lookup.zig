@@ -1,7 +1,8 @@
-//! The lookup contract (BRC-24 LookupService): a lookup service is a program of the overlay app,
-//! named by root's registration (`/overlay/registerLookup {service, program}`). The engine CALLS it
-//! (`overlay.<program>.<fn>`), each registered service for every topic event, the topic a field, in
-//! the engine's own step — what the service states lands with that step, under the app's name:
+//! The lookup contract (BRC-24 LookupService): a lookup service is a program of any installed app,
+//! named by root's registration as `<app>.<program>` (`/overlay/registerLookup {service, program}`).
+//! The engine CALLS it (`<app>.<program>.<fn>`), each registered service for every topic event, the
+//! topic a field, in the engine's own step — what the service states lands with that step, under its
+//! OWN app's name (the program names its app where a name needs one):
 //!
 //!   outputAdmittedByTopic  {service, topic, txid (hex), outputIndex, beef: <the BEEF object>}
 //!   outputSpent            {service, topic, txid (hex), outputIndex, spendingTxid (hex), inputIndex,
@@ -67,7 +68,7 @@ pub const Service = struct {
     name: []const u8,
     kernel: Kernel,
 
-    /// State a fact `{event: "<app>/…", …}` (the app's own name), landing with the engine's step.
+    /// State a fact `{event: "<app>/…", …}` (the service's own app's name), landing with the engine's step.
     pub fn state(self: *Service, fact: Value) !void {
         return self.kernel.stateFn(self.kernel.ctx, fact);
     }

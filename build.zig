@@ -12,7 +12,9 @@
 //                      topic-chain-demo.wasm (tm_chain_demo), lookup-demo.wasm (ls_demo)
 //   zig build bin    the same, written to bin/*.wasm (the app tree's modules; committed), and the
 //                    SDK's BEEF type module, written to bin/beef.wasm (committed): the submit row names
-//                    it by its hash (etc/app.json `type`; `types: ["beef"]`)
+//                    it by its hash (etc/app.json `type`; `types: ["beef"]`); and the test app
+//                    `guest` (test/guest: another app's topic manager and lookup service on the
+//                    modules topic and lookup), written to test/guest/bin/{topic,lookup}.wasm
 //   zig build test   natively, the kernel mocked: the door, the check, the handlers, the chain's news,
 //                    the lookup calls and reads, the contracts, the manifest
 //   zig build dist   zig-out/dist/overlay/: the app as a host installs it (etc/app.json and the
@@ -26,6 +28,12 @@ const programs = [_][2][]const u8{
     .{ "topic-demo", "src/topic_demo.zig" },
     .{ "topic-chain-demo", "src/topic_chain_demo.zig" },
     .{ "lookup-demo", "src/lookup_demo.zig" },
+};
+
+/// The test app `guest` (test/guest/etc/app.json): its programs, built on the modules topic and lookup.
+const guest = [_][2][]const u8{
+    .{ "topic", "test/guest/src/topic.zig" },
+    .{ "lookup", "test/guest/src/lookup.zig" },
 };
 
 const Mods = struct { sdk: *std.Build.Dependency, topic: *std.Build.Module, lookup: *std.Build.Module };
@@ -85,21 +93,28 @@ pub fn build(b: *std.Build) void {
         bin.addCopyFileToSource(exe.getEmittedBin(), b.fmt("bin/{s}.wasm", .{p[0]}));
         dist.dependOn(&b.addInstallFile(b.path(b.fmt("bin/{s}.wasm", .{p[0]})), b.fmt("dist/overlay/bin/{s}.wasm", .{p[0]})).step);
     }
+    for (guest) |p| {
+        const exe = b.addExecutable(.{ .name = b.fmt("guest-{s}", .{p[0]}), .root_module = module(b, wm, wasi, .ReleaseSafe, true, p[1]) });
+        bin.addCopyFileToSource(exe.getEmittedBin(), b.fmt("test/guest/bin/{s}.wasm", .{p[0]}));
+    }
     // The SDK's BEEF type module (always ReleaseSafe: its bytes are its name).
     bin.addCopyFileToSource(wm.sdk.artifact("beef").getEmittedBin(), "bin/beef.wasm");
     dist.dependOn(&b.addInstallFile(b.path("bin/beef.wasm"), "dist/overlay/bin/beef.wasm").step);
-    b.step("bin", "write the modules into the app tree: bin/{overlay,topic-demo,topic-chain-demo,lookup-demo,beef}.wasm").dependOn(&bin.step);
+    b.step("bin", "write the modules into the app tree: bin/{overlay,topic-demo,topic-chain-demo,lookup-demo,beef}.wasm, test/guest/bin/{topic,lookup}.wasm").dependOn(&bin.step);
 
     // The manifest and the committed type module the tests check, copied at build time.
     const wf = b.addWriteFiles();
     _ = wf.addCopyFile(b.path("etc/app.json"), "app.json");
     _ = wf.addCopyFile(b.path("bin/beef.wasm"), "beef.wasm");
+    _ = wf.addCopyFile(b.path("test/guest/etc/app.json"), "guest.json");
     const app_json = wf.add("app_json.zig", "//! etc/app.json (copied at build time).\npub const text = @embedFile(\"app.json\");\n");
+    const guest_json = wf.add("guest_json.zig", "//! test/guest/etc/app.json (copied at build time).\npub const text = @embedFile(\"guest.json\");\n");
     const beef_wasm = wf.add("beef_wasm.zig", "//! bin/beef.wasm (copied at build time).\npub const bytes = @embedFile(\"beef.wasm\");\n");
 
     const nm = mods(b, target, .Debug, false);
     const test_mod = module(b, nm, target, .Debug, false, "test.zig");
     test_mod.addImport("app_json", b.createModule(.{ .root_source_file = app_json }));
+    test_mod.addImport("guest_json", b.createModule(.{ .root_source_file = guest_json }));
     test_mod.addImport("beef_wasm", b.createModule(.{ .root_source_file = beef_wasm }));
     test_mod.addImport("beef_name", nm.sdk.module("beef_name"));
     test_mod.addImport("dagjson", nm.sdk.module("dagjson"));

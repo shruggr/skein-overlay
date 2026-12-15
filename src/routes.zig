@@ -1,7 +1,7 @@
 //! The overlay's read rows (BRC-24 and the listings):
 //!
 //!   /overlay/lookup                    POST JSON {service, query} → the registered service's answer
-//!                                      (`overlay.<program>.lookup`): an output-list, each output's
+//!                                      (`<app>.<program>.lookup`): an output-list, each output's
 //!                                      BEEF added by the engine from `chain/tx/<txid>` (its latest
 //!                                      statement), as JSON {type, outputs: [{beef, outputIndex,
 //!                                      context?}]}; `x-aggregation: yes`: the compact form (the

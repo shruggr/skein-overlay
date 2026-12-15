@@ -1,6 +1,6 @@
-//! The topic contract (BRC-22 TopicManager): a topic manager is a program of the overlay app, named
-//! by root's registration (`/overlay/register {topic, program}`), whose call functions the engine
-//! calls (`overlay.<program>.<fn>`):
+//! The topic contract (BRC-22 TopicManager): a topic manager is a program of any installed app, named
+//! by root's registration as `<app>.<program>` (`/overlay/register {topic, program}`), whose call
+//! functions the engine calls (`<app>.<program>.<fn>`):
 //!
 //!   identify       {topic, beef: <the BEEF object>, previousCoins: [input index]}
 //!                  → {outputsToAdmit: [output index], coinsToRetain: [input index]}
@@ -129,7 +129,7 @@ pub fn missingText(a: Allocator, needs: []const [32]u8) ![]u8 {
 }
 
 /// The transactions a failed call's error text names as missing parents (`MissingParents: <hex>,…`
-/// anywhere in it, as the kernel prefixes it: `call overlay.<program>.identify: MissingParents: …`),
+/// anywhere in it, as the kernel prefixes it: `call <app>.<program>.identify: MissingParents: …`),
 /// or null when the error is another.
 pub fn needsOf(a: Allocator, text: []const u8) !?[][32]u8 {
     const tag = missing_parents ++ ": ";

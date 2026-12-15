@@ -23,7 +23,9 @@ The host's sync code (peers, announcements) is not part of this version.
 
 The programs: `overlay` (the engine, `src/engine.zig`), and the examples `topic-demo` (`tm_demo`),
 `topic-chain-demo` (`tm_chain_demo`), `lookup-demo` (`ls_demo`). A topic manager or lookup service is a
-program of the app; root registers it by program name.
+program of ANY installed app; root registers it as `<app>.<program>` (the examples as
+`overlay.topic-demo`, `overlay.topic-chain-demo`, `overlay.lookup-demo`; another app's, for example,
+`opns.topic`). The engine calls `<program as registered>.<fn>`.
 
 ## The facts
 
@@ -59,7 +61,7 @@ step, under the app's name (`ls_demo`: `overlay/demo/<topic>/<txid>.<v10>`
    names another transaction whose admit in the topic is live is refused whole: 409 `ERR_SPENT`,
    `InputSpent: input <txid>.<vout> is already spent by <txid>` (the chain module's shape); nothing is
    committed and nothing broadcast. A proven subject is never refused as a double spend. Then the call
-   `overlay.<program>.identify {topic, beef, previousCoins}`. Any error (MissingParents included) or
+   `<program>.identify {topic, beef, previousCoins}` (`<program>` as registered, `<app>.<program>`). Any error (MissingParents included) or
    instructions that do not fit (an output out of range or repeated, a retained coin not a previous
    coin) refuse the whole submission: 422 `ERR_NOT_ADMITTED`, `Unknown: <topic>: MissingParents:
    <hex>,…` or `<topic>: <error>`. A topic takes the subject when it admits an output or consumes a
@@ -110,7 +112,9 @@ the class `status` use this one rule.
 ## The lookup services
 
 The engine calls every registered lookup service for every topic event, the topic a field, in its own
-step (`overlay.<program>.<fn>`); each answers `{}`. A callee's error fails the step.
+step (`<program>.<fn>`, the program as registered); each answers `{}`. A callee's error fails the step.
+What a service states lands with the engine's step under the service's OWN app's name (a callee writes
+only under its own name): a service of the app `opns` states `opns/…`.
 
 | Call | Argument |
 |---|---|
@@ -136,10 +140,13 @@ found: <name>`).
 ## Registration
 
 Root's requests (door `kernel.brc104`), the body dag-cbor: `register {topic, program}`, `deregister
-{topic}`, `registerLookup {service, program}`, `deregisterLookup {service}`. `program` must be one of the
-app's programs (its installed manifest). Refused (400, `{fn, error: {code: "bad-args", message}}`): an
-unknown argument, a missing or empty name, an unknown program, a name registered already with another
-program. Idempotent: the fact is stated only when the set changes. The answer is `{fn, result: {topic |
+{topic}`, `registerLookup {service, program}`, `deregisterLookup {service}`. `program` is
+`<app>.<program>`: the app installed in the instance (its manifest `<app>/app/etc/app.json` read) and
+its manifest's `programs` listing the program. Refused (400, `{fn, error: {code: "bad-args",
+message}}`): an unknown argument, a missing or empty name, a program not `<app>.<program>`
+(`program <p>: want <app>.<program>`), an app not installed (`program <p>: the app <app> is not
+installed`), a program its manifest does not list (`program <p>: <program> is not a program of the app
+<app>`), a name registered already with another program. Idempotent: the fact is stated only when the set changes. The answer is `{fn, result: {topic |
 service, active}}` (dag-cbor).
 
 ## Writing a topic manager
@@ -165,6 +172,9 @@ pub const spec: lookup.Spec = .{ .answer = answer, .admitted = admitted, .spent 
 pub fn main() u8 { return lookup.program(@This()); }
 ```
 
-The hooks get a `*lookup.Service` (`state` a fact under the app's name, `facts`, `latest`, `latestUnder`)
-and the event; `answer` gets the query and returns an output-list or a freeform value. A hook left out
+A topic manager or lookup service may live in any app: the modules `topic` and `lookup` assume no app
+name. A lookup service states and reads its OWN app's facts, its program naming its app where a name
+needs one (as `lookup-demo` names `overlay`, and the test app `test/guest` names `guest`). The hooks get
+a `*lookup.Service` (`state` a fact under its app's name, `facts`, `latest`, `latestUnder`) and the
+event; `answer` gets the query and returns an output-list or a freeform value. A hook left out
 answers `{}`.

@@ -6,7 +6,6 @@
 //! dag-cbor.
 const std = @import("std");
 const cbor = @import("cbor");
-const app = @import("app");
 const state = @import("state.zig");
 const topics = @import("topics.zig");
 const lookups = @import("lookups.zig");
@@ -23,11 +22,10 @@ pub fn handle(cx: anytype, func: Func, body: []const u8) !Value {
     const a = cx.a;
     const decoded = cbor.decode(a, body) catch Value.null;
     const args: Value = if (decoded == .map) decoded else .{ .map = &.{} };
-    const programs = (try app.manifestOf(cx, state.APP)).get("programs") orelse Value{ .map = &.{} };
     const change: topics.Change = switch (func) {
-        .register => try topics.register(cx, args, programs),
+        .register => try topics.register(cx, args),
         .deregister => try topics.deregister(cx, args),
-        .registerLookup => as(try lookups.register(cx, args, programs)),
+        .registerLookup => as(try lookups.register(cx, args)),
         .deregisterLookup => as(try lookups.deregister(cx, args)),
     };
     var m = cbor.MapBuilder.init(a);

@@ -3,8 +3,8 @@
 //!
 //!   overlay/topic/registered/<topic>  {active: true | false, program}
 //!
-//! stated by the step that changes it; `program` the program of the overlay app whose topic manager
-//! judges the topic. Both are idempotent: a topic registered already with the same program, or not
+//! stated by the step that changes it; `program` the topic manager that judges the topic, as
+//! `<app>.<program>`: a program of any installed app. Both are idempotent: a topic registered already with the same program, or not
 //! registered, changes nothing. A refusal states nothing.
 const std = @import("std");
 const cbor = @import("cbor");
@@ -41,10 +41,11 @@ pub fn registeredFact(a: Allocator, topic: []const u8, active: bool, program: []
     return m.value();
 }
 
-/// `register {topic, program}`: `program` one of the app's programs (`programs`, the manifest's).
-/// Refused: any other argument, no topic or program, an empty topic, a program the app does not
-/// have, a topic registered already with another program (deregister it first).
-pub fn register(cx: anytype, args: Value, programs: Value) !Change {
+/// `register {topic, program}`: `program` is `<app>.<program>`, a program of an installed app
+/// (state.programRefusal). Refused: any other argument, no topic or program, an empty topic, a
+/// program that is not `<app>.<program>` of an installed app whose manifest lists it, a topic
+/// registered already with another program (deregister it first).
+pub fn register(cx: anytype, args: Value) !Change {
     const a = cx.a;
     if (args == .map) for (args.map) |e| {
         if (!eql(u8, e.key, "topic") and !eql(u8, e.key, "program")) return refused(a, "register: unknown argument {s}: want {{topic, program}}", .{e.key});
@@ -52,7 +53,7 @@ pub fn register(cx: anytype, args: Value, programs: Value) !Change {
     const topic = Value.str(args.get("topic")) orelse return refused(a, "register: want {{topic, program}}", .{});
     const program = Value.str(args.get("program")) orelse return refused(a, "register: want {{topic, program}}", .{});
     if (topic.len == 0) return refused(a, "register: the topic is empty", .{});
-    if (programs.get(program) == null) return refused(a, "register: program {s} is not a program of the app", .{program});
+    if (try state.programRefusal(cx, program)) |why| return refused(a, "register: {s}", .{why});
     if (try state.activeProgram(cx, state.topicRegisteredPrefix(), topic)) |p| {
         if (!eql(u8, p, program)) return refused(a, "register: {s} is registered with program {s}: deregister it first", .{ topic, p });
         return .{ .done = .{ .fact = null, .answer = try answerOf(a, topic, true) } };

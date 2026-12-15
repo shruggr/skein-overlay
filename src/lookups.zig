@@ -3,7 +3,8 @@
 //!
 //!   overlay/lookup/registered/<service>  {active: true | false, program}
 //!
-//! stated by the step that changes it; `program` the program of the overlay app that answers it.
+//! stated by the step that changes it; `program` the lookup service that answers it, as
+//! `<app>.<program>`: a program of any installed app.
 //! Every registered service is called for every topic event (calls.zig). Both are idempotent; a
 //! refusal states nothing.
 const std = @import("std");
@@ -39,10 +40,11 @@ pub fn registeredFact(a: Allocator, service: []const u8, active: bool, program: 
     return m.value();
 }
 
-/// `registerLookup {service, program}`: `program` one of the app's programs. Refused: any other
-/// argument, no service or program, an empty service, a program the app does not have, a service
-/// registered already with another program (deregisterLookup it first).
-pub fn register(cx: anytype, args: Value, programs: Value) !Change {
+/// `registerLookup {service, program}`: `program` is `<app>.<program>`, a program of an installed
+/// app (state.programRefusal). Refused: any other argument, no service or program, an empty
+/// service, a program that is not `<app>.<program>` of an installed app whose manifest lists it, a
+/// service registered already with another program (deregisterLookup it first).
+pub fn register(cx: anytype, args: Value) !Change {
     const a = cx.a;
     if (args == .map) for (args.map) |e| {
         if (!eql(u8, e.key, "service") and !eql(u8, e.key, "program")) return refused(a, "registerLookup: unknown argument {s}: want {{service, program}}", .{e.key});
@@ -50,7 +52,7 @@ pub fn register(cx: anytype, args: Value, programs: Value) !Change {
     const service = Value.str(args.get("service")) orelse return refused(a, "registerLookup: want {{service, program}}", .{});
     const program = Value.str(args.get("program")) orelse return refused(a, "registerLookup: want {{service, program}}", .{});
     if (service.len == 0) return refused(a, "registerLookup: the service is empty", .{});
-    if (programs.get(program) == null) return refused(a, "registerLookup: program {s} is not a program of the app", .{program});
+    if (try state.programRefusal(cx, program)) |why| return refused(a, "registerLookup: {s}", .{why});
     if (try state.activeProgram(cx, state.lookupRegisteredPrefix(), service)) |p| {
         if (!eql(u8, p, program)) return refused(a, "registerLookup: {s} is registered with program {s}: deregisterLookup it first", .{ service, p });
         return .{ .done = .{ .fact = null, .answer = try answerOf(a, service, true) } };

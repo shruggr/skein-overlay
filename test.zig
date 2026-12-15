@@ -2,7 +2,7 @@
 //! the registrations, the lookup service calls and the reads, the topic and lookup contracts, the
 //! demos and the manifest. The mock answers fact queries as the kernel does (a name: every version,
 //! oldest first, or the latest; a prefix with `latest`: the latest of each name in name order),
-//! lands statements at once, and runs a call of `overlay.<program>.<fn>` in process (its error the
+//! lands statements at once, and runs a call of `<app>.<program>.<fn>` in process (its error the
 //! kernel's text, `call <ref>: <its text>`). The chain's check `chain.beef` is played by the harness:
 //! on the overlay check's pass it states `chain/tx/<subject>` (the BEEF) when not followed yet.
 const std = @import("std");
@@ -18,6 +18,9 @@ const dagjson = @import("dagjson");
 const demo = @import("src/topic_demo.zig");
 const chain_demo = @import("src/topic_chain_demo.zig");
 const ls = @import("src/lookup_demo.zig");
+const guest_json = @import("guest_json");
+const guest_topic = @import("test/guest/src/topic.zig");
+const guest_lookup = @import("test/guest/src/lookup.zig");
 const state = @import("src/state.zig");
 const submit = @import("src/submit.zig");
 const registry = @import("src/registry.zig");
@@ -128,6 +131,7 @@ const Kernel = struct {
 
     pub fn read(k: *Kernel, path: []const u8) !?[]u8 {
         if (eql(u8, path, "overlay/app/etc/app.json")) return try k.a.dupe(u8, app_json.text);
+        if (eql(u8, path, "guest/app/etc/app.json")) return try k.a.dupe(u8, guest_json.text);
         return null;
     }
 
@@ -143,21 +147,20 @@ const Kernel = struct {
         };
     }
 
+    /// `<app>.<program>.<fn>`: the overlay app's programs and the test app guest's.
     fn run(k: *Kernel, ref: []const u8, arg: Value) !Value {
-        const pre = "overlay.";
-        if (!std.mem.startsWith(u8, ref, pre)) return error.UnknownCallee;
-        const rest = ref[pre.len..];
-        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.UnknownCallee;
-        const program = rest[0..dot];
-        const func = rest[dot + 1 ..];
-        if (eql(u8, program, "topic-demo")) return switch (k.rule) {
+        const dot = std.mem.lastIndexOfScalar(u8, ref, '.') orelse return error.UnknownCallee;
+        const program = ref[0..dot];
+        const func = ref[dot + 1 ..];
+        if (eql(u8, program, "overlay.topic-demo")) return switch (k.rule) {
             .shipped => topic.handle(k, demo, func, arg),
             .strict => topic.handle(k, Strict, func, arg),
             .bad => topic.handle(k, Bad, func, arg),
         };
-        if (eql(u8, program, "topic-chain-demo")) return topic.handle(k, chain_demo, func, arg);
-        if (eql(u8, program, "lookup-demo")) return lookup.handle(k, ls, func, arg);
-        if (eql(u8, program, "bare")) return topic.handle(k, Bare, func, arg);
+        if (eql(u8, program, "overlay.topic-chain-demo")) return topic.handle(k, chain_demo, func, arg);
+        if (eql(u8, program, "overlay.lookup-demo")) return lookup.handle(k, ls, func, arg);
+        if (eql(u8, program, "guest.topic")) return topic.handle(k, guest_topic, func, arg);
+        if (eql(u8, program, "guest.lookup")) return lookup.handle(k, guest_lookup, func, arg);
         return error.UnknownCallee;
     }
 
@@ -364,9 +367,9 @@ const Node = struct {
     /// The demo node: tm_demo, tm_chain_demo and ls_demo hosted.
     fn demoNode(a: Allocator) !Node {
         var n = Node.init(a);
-        try n.host("tm_demo", "topic-demo");
-        try n.host("tm_chain_demo", "topic-chain-demo");
-        try n.hostLookup("ls_demo", "lookup-demo");
+        try n.host("tm_demo", "overlay.topic-demo");
+        try n.host("tm_chain_demo", "overlay.topic-chain-demo");
+        try n.hostLookup("ls_demo", "overlay.lookup-demo");
         return n;
     }
 
@@ -592,7 +595,7 @@ test "the submission: the topic that takes it gets overlay/admit/<t>/<txid>; eve
     defer t.deinit();
     const a = t.a();
     var n = try Node.demoNode(a);
-    try n.hostLookup("ls_other", "lookup-demo");
+    try n.hostLookup("ls_other", "overlay.lookup-demo");
     const x = try fund(a, &.{ token, plain, token }, 3);
     const steak = try steakOf(a, try n.send("tm_demo, tm_chain_demo", try alone(a, x)));
     // tm_demo admits its tokens; tm_chain_demo all outputs of a root (its output 0 a token).
@@ -1263,24 +1266,26 @@ test "register / deregister: overlay/topic/registered/<t> {active, program}, sta
     defer t.deinit();
     const a = t.a();
     var n = Node.init(a);
-    const ans = try n.reg(.register, try args(a, &.{ .{ "topic", "tm_demo" }, .{ "program", "topic-demo" } }));
+    const ans = try n.reg(.register, try args(a, &.{ .{ "topic", "tm_demo" }, .{ "program", "overlay.topic-demo" } }));
     try testing.expectEqual(@as(i128, 200), Value.intOf(ans.get("status")).?);
     const b = try bodyOf(a, ans);
     try testing.expectEqualStrings("register", Value.str(b.get("fn")).?);
     try testing.expectEqualStrings("tm_demo", Value.str(b.get("result").?.get("topic")).?);
     try testing.expect(b.get("result").?.get("active").?.bool);
     const r = n.k.latest("overlay/topic/registered/tm_demo").?;
-    try testing.expectEqualStrings("topic-demo", Value.str(r.record.get("program")).?);
+    try testing.expectEqualStrings("overlay.topic-demo", Value.str(r.record.get("program")).?);
     // Again: nothing stated.
-    _ = try n.reg(.register, try args(a, &.{ .{ "topic", "tm_demo" }, .{ "program", "topic-demo" } }));
+    _ = try n.reg(.register, try args(a, &.{ .{ "topic", "tm_demo" }, .{ "program", "overlay.topic-demo" } }));
     try testing.expectEqual(@as(usize, 1), n.k.versions("overlay/topic/registered/tm_demo"));
     const before = rowsStated(&n);
     for ([_][]const [2][]const u8{
-        &.{ .{ "topic", "tm_demo" }, .{ "program", "topic-chain-demo" } }, // registered with another program
-        &.{ .{ "topic", "tm_x" }, .{ "program", "no-such" } }, // not a program of the app
-        &.{ .{ "topic", "" }, .{ "program", "topic-demo" } },
+        &.{ .{ "topic", "tm_demo" }, .{ "program", "overlay.topic-chain-demo" } }, // registered with another program
+        &.{ .{ "topic", "tm_x" }, .{ "program", "topic-demo" } }, // not <app>.<program>
+        &.{ .{ "topic", "tm_x" }, .{ "program", "overlay.no-such" } }, // not a program of the app
+        &.{ .{ "topic", "tm_x" }, .{ "program", "absent.topic" } }, // the app is not installed
+        &.{ .{ "topic", "" }, .{ "program", "overlay.topic-demo" } },
         &.{.{ "topic", "tm_x" }},
-        &.{ .{ "topic", "tm_x" }, .{ "program", "topic-demo" }, .{ "seed", "00" } },
+        &.{ .{ "topic", "tm_x" }, .{ "program", "overlay.topic-demo" }, .{ "seed", "00" } },
     }) |kv| {
         const x = try n.reg(.register, try args(a, kv));
         try testing.expectEqual(@as(i128, 400), Value.intOf(x.get("status")).?);
@@ -1306,20 +1311,73 @@ test "registerLookup / deregisterLookup: overlay/lookup/registered/<s> {active, 
     defer t.deinit();
     const a = t.a();
     var n = Node.init(a);
-    const ok = try bodyOf(a, try n.reg(.registerLookup, try args(a, &.{ .{ "service", "ls_demo" }, .{ "program", "lookup-demo" } })));
+    const ok = try bodyOf(a, try n.reg(.registerLookup, try args(a, &.{ .{ "service", "ls_demo" }, .{ "program", "overlay.lookup-demo" } })));
     try testing.expectEqualStrings("ls_demo", Value.str(ok.get("result").?.get("service")).?);
     const r = n.k.latest("overlay/lookup/registered/ls_demo").?;
-    try testing.expectEqualStrings("lookup-demo", Value.str(r.record.get("program")).?);
+    try testing.expectEqualStrings("overlay.lookup-demo", Value.str(r.record.get("program")).?);
     try testing.expect(r.record.get("topics") == null);
-    const x = try n.reg(.registerLookup, try args(a, &.{ .{ "service", "ls_2" }, .{ "program", "lookup-demo" }, .{ "topics", "tm_demo" } }));
+    const x = try n.reg(.registerLookup, try args(a, &.{ .{ "service", "ls_2" }, .{ "program", "overlay.lookup-demo" }, .{ "topics", "tm_demo" } }));
     try testing.expectEqual(@as(i128, 400), Value.intOf(x.get("status")).?);
     try testing.expect(n.k.latest("overlay/lookup/registered/ls_2") == null);
     _ = try n.reg(.deregisterLookup, try args(a, &.{.{ "service", "ls_demo" }}));
     try testing.expect(!n.k.latest("overlay/lookup/registered/ls_demo").?.record.get("active").?.bool);
     // A deregistered service is not called.
-    try n.host("tm_demo", "topic-demo");
+    try n.host("tm_demo", "overlay.topic-demo");
     _ = try steakOf(a, try n.send("tm_demo", try alone(a, try fund(a, &.{token}, 31))));
     try testing.expectEqual(@as(usize, 0), (try n.k.callsOf("outputAdmittedByTopic")).len);
+}
+
+test "registration names a program of any installed app as <app>.<program>: refused for an app that is not installed, a program its manifest does not list, a bare name" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = Node.init(a);
+    try n.host("tm_guest", "guest.topic");
+    try n.hostLookup("ls_guest", "guest.lookup");
+    try testing.expectEqualStrings("guest.topic", Value.str(n.k.latest("overlay/topic/registered/tm_guest").?.record.get("program")).?);
+    try testing.expectEqualStrings("guest.lookup", Value.str(n.k.latest("overlay/lookup/registered/ls_guest").?.record.get("program")).?);
+    const before = rowsStated(&n);
+    const cases = [_]struct { func: registry.Func, key: []const u8, program: []const u8, why: []const u8 }{
+        .{ .func = .register, .key = "topic", .program = "absent.topic", .why = "register: program absent.topic: the app absent is not installed" },
+        .{ .func = .register, .key = "topic", .program = "guest.nothing", .why = "register: program guest.nothing: nothing is not a program of the app guest" },
+        .{ .func = .register, .key = "topic", .program = "topic", .why = "register: program topic: want <app>.<program>" },
+        .{ .func = .register, .key = "topic", .program = ".topic", .why = "register: program .topic: want <app>.<program>" },
+        .{ .func = .registerLookup, .key = "service", .program = "absent.lookup", .why = "registerLookup: program absent.lookup: the app absent is not installed" },
+        .{ .func = .registerLookup, .key = "service", .program = "guest.nothing", .why = "registerLookup: program guest.nothing: nothing is not a program of the app guest" },
+        .{ .func = .registerLookup, .key = "service", .program = "lookup-demo", .why = "registerLookup: program lookup-demo: want <app>.<program>" },
+    };
+    for (cases) |x| {
+        const ans = try n.reg(x.func, try args(a, &.{ .{ x.key, "tm_new" }, .{ "program", x.program } }));
+        try testing.expectEqual(@as(i128, 400), Value.intOf(ans.get("status")).?);
+        try testing.expectEqualStrings(x.why, Value.str((try bodyOf(a, ans)).get("error").?.get("message")).?);
+    }
+    try testing.expectEqual(before, rowsStated(&n));
+}
+
+test "every call is built from the registered value: another app's topic manager judges and its lookup service is told and answers, its facts under its own app's name" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = Node.init(a);
+    try n.host("tm_guest", "guest.topic");
+    try n.hostLookup("ls_guest", "guest.lookup");
+    const x = try fund(a, &.{plain}, 240);
+    const steak = try steakOf(a, try n.send("tm_guest", try alone(a, x)));
+    try testing.expectEqual(@as(usize, 1), steak.object.get("tm_guest").?.object.get("outputsToAdmit").?.array.items.len);
+    try expectAdmit(&n, "tm_guest", x.txid, &.{0}, &.{}, &.{});
+    for (n.k.calls.items) |call| try testing.expect(std.mem.startsWith(u8, call.ref, "guest.topic.") or std.mem.startsWith(u8, call.ref, "guest.lookup."));
+    try testing.expectEqualStrings("guest.topic.identify", (try n.k.callsOf("identify"))[0].ref);
+    try testing.expectEqualStrings("guest.lookup.outputAdmittedByTopic", (try n.k.callsOf("outputAdmittedByTopic"))[0].ref);
+    const seen = try std.fmt.allocPrint(a, "guest/seen/tm_guest/{s}.0000000000", .{&state.hex(x.txid)});
+    try testing.expectEqualStrings("admitted", Value.str(n.k.latest(seen).?.record.get("state")).?);
+    const out = try routes.lookup(&n.k, try readReq(a, "", "{\"service\":\"ls_guest\",\"query\":{\"topic\":\"tm_guest\"}}", false));
+    try testing.expectEqualStrings("guest.lookup.lookup", (try n.k.callsOf("lookup"))[0].ref);
+    try testing.expectEqual(@as(i128, 200), Value.intOf(out.get("status")).?);
+    const j = try jsonBody(a, out);
+    try testing.expectEqualStrings("output-list", j.object.get("type").?.string);
+    const outs = j.object.get("outputs").?.array.items;
+    try testing.expectEqual(@as(usize, 1), outs.len);
+    try testing.expectEqual(@as(i64, 0), outs[0].object.get("outputIndex").?.integer);
 }
 
 // ================================================================= the reads

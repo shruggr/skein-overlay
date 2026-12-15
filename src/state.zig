@@ -21,6 +21,7 @@
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
+const app = @import("app");
 const c = @import("chain");
 
 const Value = cbor.Value;
@@ -30,7 +31,7 @@ const hdr = c.header;
 pub const Transaction = c.bsvz.transaction.Transaction;
 pub const Beef = c.beef.Beef;
 
-/// The engine's app: its facts' names start with it, its programs are called under it.
+/// The engine's app: its facts' names start with it.
 pub const APP = "overlay";
 
 // ---------------------------------------------------------------- names
@@ -266,9 +267,25 @@ pub fn activeProgram(cx: anytype, prefix: []const u8, name: []const u8) !?[]cons
     return Value.str(rec.get("program"));
 }
 
-/// A program's function of the overlay app: `overlay.<program>.<fn>`.
+/// A registered program's function: `<program as registered>.<fn>` (the program `<app>.<program>`).
 pub fn ref(a: Allocator, program: []const u8, func: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, APP ++ ".{s}.{s}", .{ program, func });
+    return std.fmt.allocPrint(a, "{s}.{s}", .{ program, func });
+}
+
+/// Why `program` cannot be registered, or null: it is `<app>.<program>`, the app is installed (its
+/// manifest `<app>/app/etc/app.json` read), and its manifest's `programs` lists the program.
+pub fn programRefusal(cx: anytype, program: []const u8) !?[]const u8 {
+    const a = cx.a;
+    const dot = std.mem.indexOfScalar(u8, program, '.') orelse return try std.fmt.allocPrint(a, "program {s}: want <app>.<program>", .{program});
+    const owner = program[0..dot];
+    const name = program[dot + 1 ..];
+    if (owner.len == 0 or name.len == 0) return try std.fmt.allocPrint(a, "program {s}: want <app>.<program>", .{program});
+    const path = try app.manifestPath(a, owner);
+    const bytes = (try cx.read(path)) orelse return try std.fmt.allocPrint(a, "program {s}: the app {s} is not installed", .{ program, owner });
+    const m = try app.manifestFrom(a, path, bytes);
+    const ps = m.get("programs") orelse Value{ .map = &.{} };
+    if (ps != .map or ps.get(name) == null) return try std.fmt.allocPrint(a, "program {s}: {s} is not a program of the app {s}", .{ program, name, owner });
+    return null;
 }
 
 // ---------------------------------------------------------------- BEEFs

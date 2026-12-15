@@ -7,8 +7,8 @@ before the overlay. The host's sync code is not part of this version.
 
 - `POST /overlay/submit` with a BEEF body and the topics in `x-topics`: the hosted topics named judge the
   BEEF's subject; the answer is the STEAK.
-- Root registers topic managers and lookup services by program (`/overlay/register`,
-  `/overlay/registerLookup`, and their `deregister`s; BRC-104).
+- Root registers topic managers and lookup services as `<app>.<program>`, a program of any installed
+  app (`/overlay/register`, `/overlay/registerLookup`, and their `deregister`s; BRC-104).
 - `/overlay/lookup`, `/overlay/listTopicManagers`, `/overlay/listLookupServiceProviders`,
   `/overlay/getDocumentationForTopicManager`, `/overlay/getDocumentationForLookupServiceProvider`.
 
@@ -32,6 +32,7 @@ block's fact. The whole design: [docs/OVERLAY.md](docs/OVERLAY.md).
 | `src/topic.zig`, `src/lookup.zig` | the contracts (the modules `topic`, `lookup`) |
 | `src/topic_demo.zig`, `src/topic_chain_demo.zig`, `src/lookup_demo.zig` | the examples |
 | `test.zig` | the native tests, the kernel mocked |
+| `test/guest/` | the test app `guest` (its manifest, `src/`, built `bin/{topic,lookup}.wasm`, committed): a topic manager and a lookup service of an app other than the overlay, on the modules `topic` and `lookup` |
 
 ## Build
 
@@ -39,7 +40,7 @@ Zig 0.16.0 (`mise.toml`), over the local skein-sdk `next` worktree (`../wt-skein
 dependency).
 
 ```
-zig build bin    # bin/*.wasm
+zig build bin    # bin/*.wasm, test/guest/bin/*.wasm
 zig build test   # the native tests
 zig build dist   # zig-out/dist/overlay/: the install folder
 ```

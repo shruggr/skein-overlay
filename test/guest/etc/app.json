@@ -1,0 +1,13 @@
+{
+  "kind": "app",
+  "name": "guest",
+  "version": "0.1.0",
+  "programs": {
+    "topic": "bin/topic.wasm",
+    "lookup": "bin/lookup.wasm"
+  },
+  "config": {},
+  "roles": {},
+  "routes": [],
+  "description": "A test app beside the overlay app: a topic manager (tm_guest) and a lookup service (ls_guest) the overlay engine runs once root registers them as guest.topic and guest.lookup. Built on skein-overlay's modules topic and lookup; its facts are its own (guest/seen/<topic>/<txid>.<vout>)."
+}
