@@ -52,6 +52,8 @@ const Kernel = struct {
     calls: std.ArrayList(Called) = .empty,
     subs: std.ArrayList(Sub) = .empty,
     rule: Rule = .shipped,
+    /// Every name query: the name and whether it asked for the latest alone.
+    queries: std.ArrayList(struct { name: []const u8, latest: bool }) = .empty,
 
     fn rowValue(k: *Kernel, r: Row) !Value {
         var v = cbor.MapBuilder.init(k.a);
@@ -69,6 +71,7 @@ const Kernel = struct {
         var out: std.ArrayList(Value) = .empty;
         const only_latest = if (q.get("latest")) |l| l == .bool and l.bool else false;
         if (Value.str(q.get("name"))) |n| {
+            try k.queries.append(k.a, .{ .name = try k.a.dupe(u8, n), .latest = only_latest });
             var last: ?Row = null;
             for (k.rows.items) |r| if (eql(u8, r.name, n)) {
                 if (only_latest) last = r else try out.append(k.a, try k.rowValue(r));
@@ -253,8 +256,9 @@ fn bumpWire(a: Allocator, height: u32, txid: [32]u8, other: [32]u8) ![]const u8 
 
 /// A BUMP of a four-transaction block at `height`: `x` at 0 and `y` at 1 flagged, `z`, `w` beside.
 fn bump4(a: Allocator, height: u32, x: [32]u8, y: [32]u8, z: [32]u8, w: [32]u8) ![]const u8 {
-    const l0 = try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = x }, .txid = true }, .{ .offset = 1, .hash = .{ .bytes = y }, .txid = true }, .{ .offset = 2, .hash = .{ .bytes = z } }, .{ .offset = 3, .hash = .{ .bytes = w } } });
-    const mp = MerklePath{ .block_height = height, .path = try a.dupe([]PE, &.{l0}) };
+    const l0 = try a.dupe(PE, &.{ .{ .offset = 0, .hash = .{ .bytes = x }, .txid = true }, .{ .offset = 1, .hash = .{ .bytes = y }, .txid = true } });
+    const l1 = try a.dupe(PE, &.{.{ .offset = 1, .hash = .{ .bytes = rootOf(z, w) } }});
+    const mp = MerklePath{ .block_height = height, .path = try a.dupe([]PE, &.{ l0, l1 }) };
     return mp.bytes(a);
 }
 
@@ -438,6 +442,64 @@ fn demoState(n: *Node, t: []const u8, txid: [32]u8, vout: u32) ?[]const u8 {
 
 fn rowsStated(n: *Node) usize {
     return n.k.rows.items.len;
+}
+
+// ---------------------------------------------------------------- the chain's news delivered
+
+fn subscribed(n: *Node, name: []const u8, class: []const u8) bool {
+    for (n.k.subs.items) |x| if (eql(u8, x.name, name) and eql(u8, x.class, class)) return true;
+    return false;
+}
+
+/// The latest `chain/tx/<txid>` statement delivered to the class `status`, as the kernel's `on` does.
+fn fireTx(n: *Node, txid: [32]u8) !void {
+    const name = try state.txName(n.k.a, txid);
+    if (!subscribed(n, name, "overlay.status")) return;
+    const r = n.k.latest(name).?;
+    n.k.tick += 1;
+    try submit.status(&n.k, txid, if (r.record == .null) null else r.record, sk.Id.fromCid(r.id).?);
+}
+
+/// The chain states `wire` for x (a proof, or a lost proof back to its first statement).
+fn chainSays(n: *Node, txid: [32]u8, wire: []const u8) !void {
+    n.k.tick += 1;
+    try putTx(&n.k, txid, wire);
+    try fireTx(n, txid);
+}
+
+/// The chain states the zero hash for x (a rejection).
+fn chainRejects(n: *Node, txid: [32]u8) !void {
+    n.k.tick += 1;
+    try zeroTx(&n.k, txid);
+    try fireTx(n, txid);
+}
+
+/// The chain states `chain/spend/<txid>.<vout>` = the spender's ID (zero: none), delivered to `spend`.
+fn chainSpends(n: *Node, txid: [32]u8, vout: u32, spender: ?[32]u8) !void {
+    const a = n.k.a;
+    n.k.tick += 1;
+    const name = try state.chainSpendName(a, txid, vout);
+    const id = if (spender) |s| sk.Id.fromCid(&c.store.hashCid(.tx, s)).? else sk.Id.zero(.bitcoin_tx);
+    try n.k.stateId(name, id);
+    if (!subscribed(n, name, "overlay.spend")) return;
+    n.k.tick += 1;
+    try submit.spend(&n.k, txid, vout, id);
+}
+
+fn proven(a: Allocator, x: Tx, height: u32, other: [32]u8) ![]const u8 {
+    return beefWire(a, &.{try bumpWire(a, height, x.txid, other)}, &.{.{ .tx = x, .bump = 0 }});
+}
+
+fn isZeroRow(r: ?Row) bool {
+    const row = r orelse return false;
+    return std.mem.allEqual(u8, row.id[row.id.len - 32 ..], 0);
+}
+
+fn blockVersions(n: *Node, t: []const u8, root: [32]u8) ![]state.BlockVersion {
+    var out: std.ArrayList(state.BlockVersion) = .empty;
+    const name = try state.blockName(n.k.a, t, root);
+    for (n.k.rows.items) |r| if (eql(u8, r.name, name)) try out.append(n.k.a, state.blockOf(try n.k.rowValue(r)).?);
+    return out.items;
 }
 
 // ================================================================= the door and x-topics
@@ -744,6 +806,267 @@ test "the spent-ness of a coin is not the topic's: a coin spent outside the topi
     try expectEntry(try steakOf(a, try n.send("tm_demo", try alone(a, x))), "tm_demo", &.{0}, &.{0}, &.{});
 }
 
+// ================================================================= the chain's news (WP3)
+
+test "the handler subscribes chain/tx/<txid> (overlay.status) and chain/spend/<txid>.<vout> (overlay.spend) per output admitted in any topic" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const x = try fund(a, &.{ token, plain, token }, 60);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    try testing.expect(subscribed(&n, try state.txName(a, x.txid), "overlay.status"));
+    try testing.expect(subscribed(&n, try state.chainSpendName(a, x.txid, 0), "overlay.spend"));
+    try testing.expect(!subscribed(&n, try state.chainSpendName(a, x.txid, 1), "overlay.spend"));
+    try testing.expect(subscribed(&n, try state.chainSpendName(a, x.txid, 2), "overlay.spend"));
+    // Nothing taken: nothing subscribed.
+    const y = try fund(a, &.{plain}, 61);
+    _ = try n.send("tm_demo", try alone(a, y));
+    try testing.expect(!subscribed(&n, try state.txName(a, y.txid), "overlay.status"));
+}
+
+test "a proof adds one version {count, xor, txid} to overlay/block/<t>/<root> in each topic holding the transaction; a reorg's proof adds to the other block, the first unchanged" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const x = try fund(a, &.{ token, plain }, 62);
+    _ = try steakOf(a, try n.send("tm_demo,tm_chain_demo", try alone(a, x)));
+    const other: [32]u8 = @splat(0x77);
+    try chainSays(&n, x.txid, try proven(a, x, 9, other));
+    const root = rootOf(x.txid, other);
+    for ([_][]const u8{ "tm_demo", "tm_chain_demo" }) |tp| {
+        const vs = try blockVersions(&n, tp, root);
+        try testing.expectEqual(@as(usize, 1), vs.len);
+        try testing.expectEqual(@as(u64, 1), vs[0].count);
+        try testing.expectEqualSlices(u8, &x.txid, &vs[0].xor);
+        try testing.expectEqualSlices(u8, &x.txid, &vs[0].txid);
+    }
+    // The block fact's name: the root in display order.
+    try testing.expect(n.k.latest(try std.fmt.allocPrint(a, "overlay/block/tm_demo/{s}", .{&hexOf(root)})) != null);
+    // A reorg: a proof in another block.
+    const other2: [32]u8 = @splat(0x78);
+    try chainSays(&n, x.txid, try proven(a, x, 9, other2));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", rootOf(x.txid, other2))).len);
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
+}
+
+test "the block fact's count and XOR do not depend on the order the proofs arrive; the common path reads the block fact's latest version alone" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    const x = try fund(a, &.{token}, 63);
+    const y = try fund(a, &.{token}, 64);
+    const z: [32]u8 = @splat(0x21);
+    const w: [32]u8 = @splat(0x22);
+    const bw = try bump4(a, 11, x.txid, y.txid, z, w);
+    const px = try beefWire(a, &.{bw}, &.{.{ .tx = x, .bump = 0 }});
+    const py = try beefWire(a, &.{bw}, &.{.{ .tx = y, .bump = 0 }});
+    const root = c.beef.rootFor(a, (try c.beef.parse(a, px)).bumps[0], x.txid).?;
+    var finals: [2]state.BlockVersion = undefined;
+    for ([_]bool{ false, true }, 0..) |swap, i| {
+        var n = try Node.demoNode(a);
+        _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+        _ = try steakOf(a, try n.send("tm_demo", try alone(a, y)));
+        const before = n.k.queries.items.len;
+        if (swap) {
+            try chainSays(&n, y.txid, py);
+            try chainSays(&n, x.txid, px);
+        } else {
+            try chainSays(&n, x.txid, px);
+            try chainSays(&n, y.txid, py);
+        }
+        const vs = try blockVersions(&n, "tm_demo", root);
+        try testing.expectEqual(@as(usize, 2), vs.len);
+        finals[i] = vs[1];
+        // The common path: no earlier proven version with this root, so no full read of the block fact.
+        const bn = try state.blockName(a, "tm_demo", root);
+        for (n.k.queries.items[before..]) |q| if (eql(u8, q.name, bn)) try testing.expect(q.latest);
+    }
+    try testing.expectEqual(@as(u64, 2), finals[0].count);
+    try testing.expectEqual(finals[0].count, finals[1].count);
+    try testing.expectEqualSlices(u8, &finals[0].xor, &finals[1].xor);
+    var want = x.txid;
+    for (&want, y.txid) |*b, v| b.* ^= v;
+    try testing.expectEqualSlices(u8, &want, &finals[0].xor);
+}
+
+test "a proof for a transaction the block fact already lists adds nothing (a lost proof, then the same block again; zeros and a restore, then the same block again)" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const x = try fund(a, &.{token}, 65);
+    const first = try alone(a, x);
+    _ = try steakOf(a, try n.send("tm_demo", first));
+    const other: [32]u8 = @splat(0x31);
+    const root = rootOf(x.txid, other);
+    try chainSays(&n, x.txid, try proven(a, x, 12, other));
+    // A lost proof, back to the first statement: no overlay fact changes.
+    const rows_before = rowsStated(&n);
+    try chainSays(&n, x.txid, first);
+    try testing.expectEqual(rows_before + 1, rowsStated(&n)); // the chain's own statement only
+    const before = n.k.queries.items.len;
+    try chainSays(&n, x.txid, try proven(a, x, 12, other));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
+    // The repeat is found by reading every version of the block fact.
+    const bn = try state.blockName(a, "tm_demo", root);
+    var full = false;
+    for (n.k.queries.items[before..]) |q| if (eql(u8, q.name, bn) and !q.latest) {
+        full = true;
+    };
+    try testing.expect(full);
+    // Zeros (rolled back), then the same proof (restored): still listed once.
+    try chainRejects(&n, x.txid);
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    try chainSays(&n, x.txid, try proven(a, x, 12, other));
+    try testing.expect(!isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", root)).len);
+}
+
+test "zeros roll back: what was built on it first; the admit facts to the zero hash; spent facts to zeros; the rollback call carries the coins given back" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const p = try fund(a, &.{ token, token }, 66);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, p)));
+    const x = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, 67);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    const y = try mk(a, &.{.{ .txid = x.txid, .vout = 0 }}, &.{token}, 68);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, y)));
+    const judged = (try n.k.callsOf("identify")).len;
+    try chainRejects(&n, p.txid);
+    try testing.expectEqual(judged, (try n.k.callsOf("identify")).len);
+    for ([_][32]u8{ p.txid, x.txid, y.txid }) |id| try testing.expect(isZeroRow(admitRow(&n, "tm_demo", id)));
+    try testing.expect(isZeroRow(spentRow(&n, "tm_demo", p.txid, 0)));
+    try testing.expect(isZeroRow(spentRow(&n, "tm_demo", x.txid, 0)));
+    const rb = try n.k.callsOf("transactionRolledBack");
+    try testing.expectEqual(@as(usize, 3), rb.len);
+    // Built on it first: y, then x, then p.
+    try testing.expectEqualStrings(&hexOf(y.txid), Value.str(rb[0].arg.get("txid")).?);
+    try testing.expectEqualStrings(&hexOf(x.txid), Value.str(rb[1].arg.get("txid")).?);
+    try testing.expectEqualStrings(&hexOf(p.txid), Value.str(rb[2].arg.get("txid")).?);
+    const gb = rb[0].arg.get("givenBack").?.array;
+    try testing.expectEqual(@as(usize, 1), gb.len);
+    try testing.expectEqualStrings(&hexOf(x.txid), Value.str(gb[0].get("txid")).?);
+    try testing.expectEqual(@as(i128, 0), Value.intOf(gb[0].get("outputIndex")).?);
+    try testing.expectEqual(@as(usize, 2), rb[2].arg.get("outputs").?.array.len);
+    try testing.expectEqual(@as(usize, 0), rb[2].arg.get("givenBack").?.array.len);
+    for ([_][32]u8{ p.txid, x.txid, y.txid }) |id| try testing.expectEqualStrings("reverted", demoState(&n, "tm_demo", id, 0).?);
+    // A second rejection: nothing more.
+    const rows = rowsStated(&n);
+    try chainRejects(&n, p.txid);
+    try testing.expectEqual(rows + 1, rowsStated(&n));
+}
+
+test "a rollback restates a coin's spent fact to the newest other live spender in its history; not given back" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const p = try fund(a, &.{token}, 69);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, p)));
+    const x1 = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, 70);
+    const x2 = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, 71);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x1)));
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x2)));
+    try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, x2.txid), spentRow(&n, "tm_demo", p.txid, 0).?.id);
+    try chainRejects(&n, x2.txid);
+    try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, x1.txid), spentRow(&n, "tm_demo", p.txid, 0).?.id);
+    const rb = try n.k.callsOf("transactionRolledBack");
+    try testing.expectEqual(@as(usize, 0), rb[0].arg.get("givenBack").?.array.len);
+}
+
+test "a later proof restores: the admit fact with its earlier content, the spent facts, the lookup services told as an admission again; then the block fact" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const p = try fund(a, &.{token}, 72);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, p)));
+    const x = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{ token, token }, 73);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    try chainRejects(&n, x.txid);
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    try testing.expect(isZeroRow(spentRow(&n, "tm_demo", p.txid, 0)));
+    const admitted = (try n.k.callsOf("outputAdmittedByTopic")).len;
+    const spentCalls = (try n.k.callsOf("outputSpent")).len;
+    const judged = (try n.k.callsOf("identify")).len;
+    const other: [32]u8 = @splat(0x41);
+    try chainSays(&n, x.txid, try proven(a, x, 13, other));
+    try expectAdmit(&n, "tm_demo", x.txid, &.{ 0, 1 }, &.{0}, &.{});
+    try testing.expectEqualSlices(u8, &c.store.hashCid(.tx, x.txid), spentRow(&n, "tm_demo", p.txid, 0).?.id);
+    try testing.expectEqual(admitted + 2, (try n.k.callsOf("outputAdmittedByTopic")).len);
+    try testing.expectEqual(spentCalls + 1, (try n.k.callsOf("outputSpent")).len);
+    try testing.expectEqual(judged, (try n.k.callsOf("identify")).len);
+    try testing.expectEqualStrings("admitted", demoState(&n, "tm_demo", x.txid, 1).?);
+    try testing.expectEqualStrings("spent", demoState(&n, "tm_demo", p.txid, 0).?);
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", rootOf(x.txid, other))).len);
+}
+
+test "a proven spend by other than the admitted spender rolls the admitted spender back (and what was built on it); one by the admitted spender, or with none admitted, changes nothing" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const p = try fund(a, &.{ token, token }, 74);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, p)));
+    const x = try mk(a, &.{.{ .txid = p.txid, .vout = 0 }}, &.{token}, 75);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, x)));
+    const y = try mk(a, &.{.{ .txid = x.txid, .vout = 0 }}, &.{token}, 76);
+    _ = try steakOf(a, try n.send("tm_demo", try alone(a, y)));
+    const judged = (try n.k.callsOf("identify")).len;
+    var rows = rowsStated(&n);
+    // The admitted spender proven: nothing.
+    try chainSpends(&n, p.txid, 0, x.txid);
+    try testing.expectEqual(rows + 1, rowsStated(&n));
+    // A lost proof of a spend (zeros): nothing.
+    try chainSpends(&n, p.txid, 0, null);
+    // No spender admitted of p:1: nothing.
+    rows = rowsStated(&n);
+    try chainSpends(&n, p.txid, 1, @splat(0x99));
+    try testing.expectEqual(rows + 1, rowsStated(&n));
+    // A rival proven: x rolled back, y first.
+    try chainSpends(&n, p.txid, 0, @splat(0x98));
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", y.txid)));
+    try testing.expect(!isZeroRow(admitRow(&n, "tm_demo", p.txid)));
+    try testing.expect(isZeroRow(spentRow(&n, "tm_demo", p.txid, 0)));
+    try testing.expectEqual(judged, (try n.k.callsOf("identify")).len);
+}
+
+test "the handler applies chain/tx as it stands at its own step: zeros landed after the check roll it back; a proof adds it to the block fact" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var n = try Node.demoNode(a);
+    const hs = [_]sk.Header{.{ .name = "x-topics", .value = "tm_demo" }};
+    // Zeros between the admitting step and the handler.
+    const x = try fund(a, &.{token}, 77);
+    const hx = try handed(a, try alone(a, x));
+    const vx = try submit.admits(&n.k, &hs, hx.object);
+    try putTx(&n.k, x.txid, try alone(a, x));
+    try zeroTx(&n.k, x.txid);
+    _ = try submit.submit(&n.k, vx.pass.?, hx.object, hx.ids);
+    try testing.expect(isZeroRow(admitRow(&n, "tm_demo", x.txid)));
+    try testing.expectEqual(@as(usize, 1), (try n.k.callsOf("transactionRolledBack")).len);
+    // A proof between them.
+    const y = try fund(a, &.{token}, 78);
+    const hy = try handed(a, try alone(a, y));
+    const vy = try submit.admits(&n.k, &hs, hy.object);
+    try putTx(&n.k, y.txid, try alone(a, y));
+    const other: [32]u8 = @splat(0x51);
+    try putTx(&n.k, y.txid, try proven(a, y, 14, other));
+    _ = try submit.submit(&n.k, vy.pass.?, hy.object, hy.ids);
+    try testing.expect(!isZeroRow(admitRow(&n, "tm_demo", y.txid)));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", rootOf(y.txid, other))).len);
+    // A topic named later at a proven transaction: its block fact at its own submission.
+    _ = try steakOf(a, try n.send("tm_chain_demo", try alone(a, y)));
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_chain_demo", rootOf(y.txid, other))).len);
+    try testing.expectEqual(@as(usize, 1), (try blockVersions(&n, "tm_demo", rootOf(y.txid, other))).len);
+}
+
 // ================================================================= registrations
 
 fn bodyOf(a: Allocator, ans: Value) !Value {
@@ -852,10 +1175,10 @@ test "lookup: the registered service's answer, each output's BEEF added by the e
     try testing.expectEqual(wire.len, bytes.len);
     for (wire, bytes) |w, b| try testing.expectEqual(@as(i64, w), b.integer);
     // A proof lands: the answer's BEEF is the latest chain/tx.
-    const proven = try beefWire(a, &.{try bumpWire(a, 7, x.txid, @splat(0x77))}, &.{.{ .tx = x, .bump = 0 }});
-    try putTx(&n.k, x.txid, proven);
+    const pw = try proven(a, x, 7, @splat(0x77));
+    try putTx(&n.k, x.txid, pw);
     const j2 = try jsonBody(a, try routes.lookup(&n.k, try readReq(a, "", "{\"service\":\"ls_demo\",\"query\":{\"topic\":\"tm_demo\"}}", false)));
-    try testing.expectEqual(proven.len, j2.object.get("outputs").?.array.items[0].object.get("beef").?.array.items.len);
+    try testing.expectEqual(pw.len, j2.object.get("outputs").?.array.items[0].object.get("beef").?.array.items.len);
     // The compact form: count, [display txid, index, context], one BEEF.
     const agg = try routes.lookup(&n.k, try readReq(a, "", "{\"service\":\"ls_demo\",\"query\":{\"topic\":\"tm_demo\"}}", true));
     const body = Value.bytesOf(agg.get("body")).?;
