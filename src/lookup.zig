@@ -287,7 +287,7 @@ pub fn program(comptime Program: type) u8 {
             return handle(cx, Program, "documentation", arg);
         }
     };
-    return sk.program(.{ .calls = .{
+    return sk.program(.{ .functions = .{
         .lookup = S.lookup,
         .outputAdmittedByTopic = S.outputAdmittedByTopic,
         .outputSpent = S.outputSpent,

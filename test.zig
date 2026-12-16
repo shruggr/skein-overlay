@@ -1598,11 +1598,11 @@ test "the manifest: name overlay, 0.31.0, the four programs, types [beef] by its
         } else {
             try testing.expectEqualStrings("read", kind);
             try testing.expectEqualStrings("anyone", Value.str(r.get("role")).?);
-            try testing.expect(inTable(spec.reads, f));
+            try testing.expect(inTable(spec.functions, f));
         }
     }
-    try testing.expect(inTable(spec.checks, "admits"));
-    try testing.expect(inTable(spec.doors, "submission"));
+    try testing.expect(inTable(spec.functions, "admits"));
+    try testing.expect(inTable(spec.functions, "submission"));
 }
 
 fn inTable(comptime tbl: anytype, name: []const u8) bool {

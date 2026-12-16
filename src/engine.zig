@@ -41,9 +41,9 @@ pub const spec = .{
         .registerLookup = sk.Class(None, .{ .start = registerLookupStart }),
         .deregisterLookup = sk.Class(None, .{ .start = deregisterLookupStart }),
     },
-    .checks = .{ .admits = admitsCheck },
-    .doors = .{ .submission = submissionDoor },
-    .reads = .{
+    .functions = .{
+        .admits = admitsCheck,
+        .submission = submissionDoor,
         .lookup = lookupRead,
         .listTopicManagers = listTopicManagersRead,
         .listLookupServiceProviders = listLookupServiceProvidersRead,

@@ -273,5 +273,5 @@ pub fn program(comptime Program: type) u8 {
             return handle(cx, Program, "documentation", arg);
         }
     };
-    return sk.program(.{ .calls = .{ .identify = S.identify, .metadata = S.metadata, .documentation = S.documentation } });
+    return sk.program(.{ .functions = .{ .identify = S.identify, .metadata = S.metadata, .documentation = S.documentation } });
 }
