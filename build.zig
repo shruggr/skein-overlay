@@ -14,7 +14,9 @@
 //                    SDK's BEEF type module, written to bin/beef.wasm (committed): the submit row names
 //                    it by its hash (etc/app.json `type`; `types: ["beef"]`); and the test app
 //                    `guest` (test/guest: another app's topic manager and lookup service on the
-//                    modules topic and lookup), written to test/guest/bin/{topic,lookup}.wasm
+//                    modules topic and lookup, and its probe: a step calling the overlay's check
+//                    admits), written to test/guest/bin/{topic,lookup,probe}.wasm with the BEEF
+//                    type its probe row names (test/guest/bin/beef.wasm)
 //   zig build test   natively, the kernel mocked: the door, the check, the handlers, the chain's news,
 //                    the lookup calls and reads, the contracts, the manifest
 //   zig build dist   zig-out/dist/overlay/: the app as a host installs it (etc/app.json and the
@@ -34,6 +36,7 @@ const programs = [_][2][]const u8{
 const guest = [_][2][]const u8{
     .{ "topic", "test/guest/src/topic.zig" },
     .{ "lookup", "test/guest/src/lookup.zig" },
+    .{ "probe", "test/guest/src/probe.zig" },
 };
 
 const Mods = struct { sdk: *std.Build.Dependency, topic: *std.Build.Module, lookup: *std.Build.Module };
@@ -97,10 +100,12 @@ pub fn build(b: *std.Build) void {
         const exe = b.addExecutable(.{ .name = b.fmt("guest-{s}", .{p[0]}), .root_module = module(b, wm, wasi, .ReleaseSafe, true, p[1]) });
         bin.addCopyFileToSource(exe.getEmittedBin(), b.fmt("test/guest/bin/{s}.wasm", .{p[0]}));
     }
-    // The SDK's BEEF type module (always ReleaseSafe: its bytes are its name).
+    // The SDK's BEEF type module (always ReleaseSafe: its bytes are its name); the guest's probe row
+    // names it too.
     bin.addCopyFileToSource(wm.sdk.artifact("beef").getEmittedBin(), "bin/beef.wasm");
+    bin.addCopyFileToSource(wm.sdk.artifact("beef").getEmittedBin(), "test/guest/bin/beef.wasm");
     dist.dependOn(&b.addInstallFile(b.path("bin/beef.wasm"), "dist/overlay/bin/beef.wasm").step);
-    b.step("bin", "write the modules into the app tree: bin/{overlay,topic-demo,topic-chain-demo,lookup-demo,beef}.wasm, test/guest/bin/{topic,lookup}.wasm").dependOn(&bin.step);
+    b.step("bin", "write the modules into the app tree: bin/{overlay,topic-demo,topic-chain-demo,lookup-demo,beef}.wasm, test/guest/bin/{topic,lookup,probe,beef}.wasm").dependOn(&bin.step);
 
     // The manifest and the committed type module the tests check, copied at build time.
     const wf = b.addWriteFiles();
