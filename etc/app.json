@@ -19,7 +19,7 @@
       "path": "/overlay/submit",
       "role": "anyone",
       "door": "overlay.overlay.submission",
-      "type": "bafkreif5ijgiv4vkhr37pl6qx3e67vljxzwou5b3bfeatpsslrcrqapg4y",
+      "type": "bafkreiegzyenq2x2bfynvx3wg5xpnftxvebqkpshrc4pfzz4aaywqyr2ka",
       "checks": [
         "overlay.overlay.admits",
         "chain.beef"

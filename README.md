@@ -2,7 +2,7 @@
 
 Overlay services (BRC-22 submit, BRC-24 lookup) as a skein app, `overlay` (0.31.0), for topic managers
 and lookup services in general. Its state is its own facts; what the chain says of a transaction is the
-chain app's (`chain/tx/<txid>`, `chain/spend/<txid>.<vout>`), so an instance installs the chain app
+chain app's (`chain/tx/<txid>`, `chain/proof/<txid>`, `chain/spend/<txid>.<vout>`), so an instance installs the chain app
 before the overlay. The host's sync code is not part of this version.
 
 - `POST /overlay/submit` with a BEEF body and the topics in `x-topics`: the hosted topics named judge the
@@ -15,7 +15,7 @@ before the overlay. The host's sync code is not part of this version.
 The facts: `overlay/topic/registered/<topic>`, `overlay/lookup/registered/<service>`,
 `overlay/admit/<topic>/<txid>`, `overlay/spent/<topic>/<txid>.<vout>`, `overlay/block/<topic>/<merkle
 root>`. A rejection rolls a transaction back, a later proof restores it, and a proof adds it to its
-block's fact. The whole design: [docs/OVERLAY.md](docs/OVERLAY.md).
+block's fact. A lookup's BEEFs are built from what the instance holds. The whole design: [docs/OVERLAY.md](docs/OVERLAY.md).
 
 ## Layout
 

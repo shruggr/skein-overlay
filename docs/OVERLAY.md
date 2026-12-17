@@ -2,7 +2,9 @@
 
 skein-overlay is a skein app, `overlay`: overlay services (BRC-22 submit, BRC-24 lookup) for topics and
 lookup services in general. Its state is its own facts; what the chain says of a transaction is the
-chain app's facts (`chain/tx/<txid>`, `chain/spend/<txid>.<vout>`), read and never copied. An instance
+chain app's facts (`chain/tx/<txid>` the transaction or zeros, `chain/proof/<txid>` its BUMP record or
+zeros, `chain/spend/<txid>.<vout>`), read and never copied; a BEEF is built from them where one is
+needed, none is stored. An instance
 installs the chain app before the overlay (the submit row names the chain app's check `chain.beef`).
 The host's sync code (peers, announcements) is not part of this version.
 
@@ -68,15 +70,16 @@ step, under the app's name (`ls_demo`: `overlay/demo/<topic>/<txid>.<v10>`
    previous coin. None takes it newly: the check answers the STEAK itself (an entry from the admit fact
    of a topic that holds it, else empty); nothing is committed. Else it passes `{judges, took}`.
 4. **The check `chain.beef`** (the chain app's): the chain's pass or refusal; on its pass the admitting
-   step states `chain/tx/<subject>` (followed, and broadcast when unproven).
+   step states `chain/tx/<txid>` = the transaction for every raw transaction of the BEEF (when that
+   changes); every later update to them flows back into the instance.
 5. **The handler `submit`**, in its own step. Per judge the check saw take it: its previous coins read
    again; moved since the check, the topic judges again (an error then takes nothing for it); a topic
    that holds it by now is passed over. Per topic that takes it: a proven subject first rolls back
    (ROLLBACK) every live other spender of its previous coins in that topic; then `overlay/admit/<topic>/<txid>`,
    `overlay/spent/<topic>/<coin>` = the subject's ID per previous coin, and every registered lookup
-   service called. Then it subscribes `chain/tx/<txid>` (class `status`) and `chain/spend/<txid>.<vout>`
-   per output admitted (class `spend`), and applies `chain/tx/<txid>` as it stands now (zeros: a
-   rollback; a proof: the block fact). Its answer is the STEAK: `{<topic>: {outputsToAdmit,
+   service called. Then it subscribes `chain/tx/<txid>` (class `status`), `chain/proof/<txid>` (class
+   `proof`) and `chain/spend/<txid>.<vout>` per output admitted (class `spend`), and applies the chain
+   as it stands now (`chain/tx` zeros: a rollback; `chain/proof` a BUMP record: the block fact). Its answer is the STEAK: `{<topic>: {outputsToAdmit,
    coinsToRetain, coinsRemoved}}`, one key per judge. The handler refuses nothing: an unproven rival
    that got in between a check and its handler stays until the chain's facts settle it.
 
@@ -84,10 +87,13 @@ step, under the app's name (`ls_demo`: `overlay/demo/<topic>/<txid>.<v10>`
 
 No topic manager is called on the chain's news.
 
-- **`status`** (on `chain/tx/<txid>`). The zero hash (a rejection, or a lost proof whose first statement
-  carried one): ROLLBACK in every topic that holds the transaction. A BEEF carrying its proof: RESTORE in
-  every topic that held it before a rollback, then BLOCK in every topic that holds it. A BEEF without it
-  (a lost proof back to the first statement): nothing.
+- **`status`** (on `chain/tx/<txid>`). The zero hash (a rejection): ROLLBACK in every topic that holds
+  the transaction. The transaction stated again (a later proof showed the rejection wrong): RESTORE in
+  every topic that held it before a rollback, then, when `chain/proof/<txid>` is a BUMP record, BLOCK in
+  every topic that holds it.
+- **`proof`** (on `chain/proof/<txid>`). A BUMP record: BLOCK in every topic that holds the
+  transaction. The zero hash (its block no longer on the chain's best chain): nothing; the transaction
+  stays.
 - **`spend`** (on `chain/spend/<txid>.<vout>`). The zero hash: nothing. A proven spender P: in every
   topic that admitted the output, every live spender named in the history of its spent fact other than
   P is rolled back. A spend outside the topic changes nothing.
@@ -99,15 +105,16 @@ registered lookup service is called with `transactionRolledBack`.
 
 **RESTORE(t, x)**: a topic whose admit fact is the zero hash and held x before gets that earlier content
 again; each previous coin's spent fact names x again; every registered lookup service is told as an
-admission (`outputAdmittedByTopic` per output, `outputSpent` per previous coin). A transaction rolled
-back because its parent was is restored only by its own proof.
+admission (`outputAdmittedByTopic` per output, `outputSpent` per previous coin; `beef` built from what
+the instance holds). A transaction rolled back because its parent was is restored only by its own
+proof.
 
 **BLOCK(t, x, root)**: the next version of `overlay/block/<t>/<root>`. V0 is the version of the
-earliest statement in the history of `chain/tx/<x>` whose BEEF proves x under this root (the statement
-being applied included). x can be listed in the block fact only by a statement made after V0, so the
+earliest statement in the history of `chain/proof/<x>` whose BUMP record's root is this root (the
+statement being applied included). x can be listed in the block fact only by a statement made after V0, so the
 block fact's versions after V0 are read (`facts` with `name` and `after: V0`): one carrying x, and
 nothing is stated. Otherwise the latest version alone is read and the next one stated. The handler and
-the class `status` use this one rule.
+the classes `status` and `proof` use this one rule.
 
 ## The lookup services
 
@@ -127,8 +134,10 @@ Txids hex (display order); `beef` the BEEF object.
 **The read `/overlay/lookup`**: JSON `{service, query}`; an unregistered service is 400 `Lookup service
 not supported: <name>`. The service's `lookup {service, query}` answers `{type: "output-list", outputs:
 [{txid, outputIndex, context?}]}` or `{type: "freeform", result}`. For an output-list the engine adds
-each output's BEEF from the latest `chain/tx/<txid>` (none, or the zero hash: 500
-`UnknownTransaction: <txid>`), answered as JSON `{type, outputs: [{beef, outputIndex, context?}]}`, or
+each output's BEEF, built from what the instance holds: the transaction (its latest `chain/tx`) with
+its BUMP (its latest `chain/proof`), or unproven with its parents back to proven ones; one it cannot
+build (a transaction not held or zeros, or an unproven ancestor's parent not held): 500
+`UnknownTransaction: <txid>`; answered as JSON `{type, outputs: [{beef, outputIndex, context?}]}`, or
 with `x-aggregation: yes` as the compact form: the count, each output's txid (32 bytes), index and
 context, then one BEEF of them all. Errors are `{status: "error", message}`.
 
@@ -160,7 +169,7 @@ pub fn main() u8 { return topic.program(@This()); }
 ```
 
 `topic.Call` carries the subject (`txid`, `tx`), the parsed BEEF and `previous_coins`.
-`call.transaction(txid)` reads a transaction from the BEEF, else from the instance's `chain/tx/<txid>`;
+`call.transaction(txid)` reads a transaction from the BEEF, else the instance's `chain/tx/<txid>`;
 `call.lacking()` names the sources it cannot read and `call.sourceOutput(i)` an input's source output. A
 manager that cannot decide without its parents returns `topic.missingParents(lacking)`.
 

@@ -5,6 +5,7 @@
 //!   classes  submit            `/overlay/submit`'s handler: the admit and spent facts, the lookup
 //!                              calls, the chain's news subscribed, the STEAK
 //!            status            on `chain/tx/<txid>` (`on`): rollback, restore, the block fact
+//!            proof             on `chain/proof/<txid>` (`on`): the block fact
 //!            spend             on `chain/spend/<txid>.<vout>` (`on`): a proven rival rolls back
 //!            register, deregister, registerLookup, deregisterLookup   the registration rows' handlers
 //!   reads    lookup, listTopicManagers, listLookupServiceProviders, topicDocumentation,
@@ -35,6 +36,7 @@ pub const spec = .{
     .classes = .{
         .submit = sk.Class(None, .{ .start = submitStart }),
         .status = sk.Class(None, .{ .start = statusStart }),
+        .proof = sk.Class(None, .{ .start = proofStart }),
         .spend = sk.Class(None, .{ .start = spendStart }),
         .register = sk.Class(None, .{ .start = registerStart }),
         .deregister = sk.Class(None, .{ .start = deregisterStart }),
@@ -118,6 +120,15 @@ fn statusStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
     if (!std.mem.startsWith(u8, f.name, pre)) return sk.report("overlay.status: not a chain/tx fact");
     const txid = c.header.fromHex(f.name[pre.len..]) catch return sk.report("overlay.status: not a txid");
     try submit.status(cxOf(s), txid, if (f.record == .null) null else f.record);
+    return s.done(nothing);
+}
+
+fn proofStart(_: *None, in: sk.Arrival, s: *sk.Step) anyerror!sk.Next {
+    const f = try firingOf(in);
+    const pre = "chain/proof/";
+    if (!std.mem.startsWith(u8, f.name, pre)) return sk.report("overlay.proof: not a chain/proof fact");
+    const txid = c.header.fromHex(f.name[pre.len..]) catch return sk.report("overlay.proof: not a txid");
+    try submit.proof(cxOf(s), txid, if (f.record == .null) null else f.record);
     return s.done(nothing);
 }
 

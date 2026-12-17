@@ -2,8 +2,8 @@
 //!
 //!   /overlay/lookup                    POST JSON {service, query} → the registered service's answer
 //!                                      (`<app>.<program>.lookup`): an output-list, each output's
-//!                                      BEEF added by the engine from `chain/tx/<txid>` (its latest
-//!                                      statement), as JSON {type, outputs: [{beef, outputIndex,
+//!                                      BEEF built by the engine from what the instance holds
+//!                                      (`chain/tx`, `chain/proof`: state.heldBeef), as JSON {type, outputs: [{beef, outputIndex,
 //!                                      context?}]}; `x-aggregation: yes`: the compact form (the
 //!                                      count, each [txid, index, context], then one BEEF of them all);
 //!                                      a freeform answer as JSON {type, result}
@@ -111,16 +111,13 @@ pub fn param(a: Allocator, query: []const u8, key: []const u8) !?[]const u8 {
 
 // ---------------------------------------------------------------- lookup
 
-/// A transaction's BEEF from its latest `chain/tx/<txid>`: the parsed BEEF; null when the instance
-/// holds none (not followed, or the zero hash).
+/// A transaction's BEEF built from what the instance holds (state.heldBeef): the wire bytes and the
+/// parsed BEEF; null when it cannot be built (the transaction not held, or zeros).
 const Held = struct { beef: c.beef.Beef, wire: []const u8 };
 
 fn beefOf(cx: anytype, txid: [32]u8) !?Held {
-    const a = cx.a;
-    const row = (try state.latest(cx, try state.txName(a, txid))) orelse return null;
-    const rec = state.rowRecord(row) orelse return null;
-    const b = state.parsedObject(a, rec) catch |e| return if (e == error.OutOfMemory) e else null;
-    return .{ .beef = b, .wire = try state.wireOf(a, rec) };
+    const wire = (try state.heldBeef(cx, txid)) orelse return null;
+    return .{ .beef = try c.beef.parse(cx.a, wire), .wire = wire };
 }
 
 pub fn lookup(cx: anytype, req: sk.Request) !Value {

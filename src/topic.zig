@@ -65,8 +65,8 @@ pub const Call = struct {
     previous_coins: []const u32,
     reader: ?Reader = null,
 
-    /// A transaction by txid: carried raw in the BEEF, else one this instance follows (its
-    /// `chain/tx/<txid>` holds a BEEF carrying it), else null.
+    /// A transaction by txid: carried raw in the BEEF, else one this instance holds (its
+    /// `chain/tx/<txid>`), else null.
     pub fn transaction(self: Call, txid: [32]u8) !?Transaction {
         if (self.beef.find(txid)) |e| if (e.tx) |t| return t;
         const r = self.reader orelse return null;
@@ -174,19 +174,16 @@ pub fn uintValues(a: Allocator, xs: []const u32) !Value {
     return .{ .array = out };
 }
 
-/// The `chain/tx/<txid>` statements' transaction, newest first: the first that carries it raw.
+/// The transaction of the instance's `chain/tx/<txid>` (its first statement: the transaction's
+/// bytes), or null.
 pub fn followed(cx: anytype, a: Allocator, txid: [32]u8) !?Transaction {
     var q = cbor.MapBuilder.init(a);
     try q.put("name", cbor.string(try std.fmt.allocPrint(a, "chain/tx/{s}", .{&hdr.toHex(txid)})));
     const rows = try cx.facts(q.value());
     if (rows != .array) return null;
-    var i = rows.array.len;
-    while (i > 0) {
-        i -= 1;
-        const r = rows.array[i].get("record") orelse continue;
-        if (r == .null) continue;
-        const b = parsedObject(a, r) catch |e| if (e == error.OutOfMemory) return e else continue;
-        if (b.find(txid)) |e| if (e.tx) |t| return t;
+    for (rows.array) |r| {
+        const raw = Value.bytesOf(r.get("record")) orelse continue;
+        return try Transaction.parse(a, raw);
     }
     return null;
 }

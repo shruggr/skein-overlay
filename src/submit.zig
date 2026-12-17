@@ -11,16 +11,17 @@
 //!                           hosted topic newly takes it: the STEAK answered by the check itself,
 //!                           nothing committed; else pass
 //!   the check `chain.beef`  the chain app's: the BEEF handed to the chain; on its pass the admitting
-//!                           step follows the transaction (`chain/tx/<txid>`)
+//!                           step records each transaction of the BEEF (`chain/tx/<txid>` = its block)
 //!   the class `submit`      the handler: per topic that takes it, a proven subject's rivals there
 //!                           rolled back, then `overlay/admit/<t>/<txid>` and
 //!                           `overlay/spent/<t>/<coin>` per previous coin; every registered lookup
 //!                           service called; the chain's news subscribed (`chain/tx/<txid>`,
-//!                           `chain/spend/<txid>.<vout>`) and the chain as it stands applied; its
-//!                           answer the STEAK
-//!   the classes `status`, `spend`   the chain's news: a rejection (zeros) rolls a transaction back,
-//!                           a proof restores it and adds it to its block's fact, a proven rival
-//!                           spend rolls back the topic's spender (ROLLBACK, RESTORE, BLOCK below)
+//!                           `chain/proof/<txid>`, `chain/spend/<txid>.<vout>`) and the chain as it
+//!                           stands applied; its answer the STEAK
+//!   the classes `status`, `proof`, `spend`   the chain's news: a rejection (chain/tx zeros) rolls a
+//!                           transaction back, chain/tx stated again restores it; a proof (a BUMP
+//!                           record) adds it to its block's fact; a proven rival spend rolls back the
+//!                           topic's spender (ROLLBACK, RESTORE, BLOCK below)
 //!
 //! "Takes" means it admits an output or spends a coin the topic holds. A named topic this node does
 //! not host is passed over (BRC-22: no key in the STEAK).
@@ -370,14 +371,16 @@ pub fn admit(cx: anytype, topic: []const u8, sub: Subject, sid: sk.Id, ad: Admit
 
 // ---------------------------------------------------------------- the chain's news
 
-/// What the handler subscribes for a transaction it admitted: `chain/tx/<txid>` (class `status`) and
-/// `chain/spend/<txid>.<vout>` per output admitted (class `spend`); then the chain as it stands at its
-/// own step (a proof or zeros may have landed between the admitting step and this one): zeros roll
-/// it back in the topics that took it now; a proof adds it to their block facts.
+/// What the handler subscribes for a transaction it admitted: `chain/tx/<txid>` (class `status`),
+/// `chain/proof/<txid>` (class `proof`) and `chain/spend/<txid>.<vout>` per output admitted (class
+/// `spend`); then the chain as it stands at its own step (zeros or a proof may have landed between
+/// the admitting step and this one): chain/tx zeros roll it back in the topics that took it now; a
+/// proof (the latest chain/proof a BUMP record) adds it to their block facts.
 pub fn follow(cx: anytype, sub: Subject, newly: []const []const u8) !void {
     const a = cx.a;
     if (newly.len == 0) return;
     try cx.on(try state.txName(a, sub.txid), "overlay.status");
+    try cx.on(try state.proofName(a, sub.txid), "overlay.proof");
     var outs: std.ArrayList(u32) = .empty;
     for (newly) |t| {
         const ad = (try state.liveAdmit(cx, t, sub.txid)) orelse continue;
@@ -385,39 +388,44 @@ pub fn follow(cx: anytype, sub: Subject, newly: []const []const u8) !void {
     }
     std.mem.sort(u32, outs.items, {}, std.sort.asc(u32));
     for (outs.items) |v| try cx.on(try state.chainSpendName(a, sub.txid, v), "overlay.spend");
-    const hs = try state.history(cx, try state.txName(a, sub.txid));
-    if (hs.len == 0) return;
-    const now = hs[hs.len - 1];
-    if (state.isZero(now)) {
+    if (try state.latest(cx, try state.txName(a, sub.txid))) |now| if (state.isZero(now)) {
         for (newly) |t| try rollback(cx, t, sub.txid);
         return;
-    }
-    const rec = state.rowRecord(now) orelse return;
-    const b = state.parsedObject(a, rec) catch |e| return if (e == error.OutOfMemory) e else sk.report("overlay: chain/tx is not a BEEF");
-    const root = state.subjectRoot(a, b, sub.txid) orelse return;
+    };
+    const root = state.proofRoot(if (try state.latest(cx, try state.proofName(a, sub.txid))) |r| state.rowRecord(r) else null) orelse return;
     for (newly) |t| try block(cx, t, sub.txid, root);
 }
 
-/// The class `status`, on `chain/tx/<txid>` (`rec` the statement's record: the BEEF object, or null
-/// for the zero hash; `id` its ID). Zeros: the transaction rolled back in every topic that holds it.
-/// A BEEF carrying the transaction's proof: restored in every topic that held it before a rollback,
-/// then added to its block's fact in every topic that holds it. A BEEF without it (a lost proof back
-/// to the first statement): nothing. No topic manager is called.
+/// The class `status`, on `chain/tx/<txid>` (`rec` the statement's record: the transaction's bytes,
+/// or null for the zero hash). Zeros: the transaction rolled back in every topic that holds it. The
+/// transaction stated again (a later proof showed the rejection wrong): restored in every topic that
+/// held it before a rollback, then — its proof as it stands — added to its block's fact. No topic
+/// manager is called.
 pub fn status(cx: anytype, txid: [32]u8, rec: ?Value) !void {
     const a = cx.a;
     const topics = try state.registrations(cx, state.topicRegisteredPrefix(), false);
-    const r = rec orelse {
+    const raw = Value.bytesOf(rec orelse {
         for (topics) |t| try rollback(cx, t.name, txid);
         return;
-    };
-    const b = state.parsedObject(a, r) catch |e| return if (e == error.OutOfMemory) e else sk.report("overlay.status: chain/tx is not a BEEF");
-    const root = state.subjectRoot(a, b, txid) orelse return;
-    const sub: Subject = .{ .txid = txid, .tx = blk: {
-        const e = b.find(txid) orelse return sk.report("overlay.status: the BEEF does not carry its transaction");
-        break :blk e.tx orelse (try state.followedTx(cx, txid)) orelse return sk.report("overlay.status: the transaction is not held raw");
-    } };
-    for (topics) |t| try restore(cx, t.name, sub, r);
+    }) orelse return sk.report("overlay.status: chain/tx is not a transaction");
+    const sub: Subject = .{ .txid = txid, .tx = try Transaction.parse(a, raw) };
+    var beef: ?Value = null;
+    for (topics) |t| {
+        if (!try restorable(cx, t.name, txid)) continue;
+        if (beef == null) beef = (try state.heldObject(cx, txid)) orelse return sk.report("overlay.status: no BEEF of a restored transaction can be built from what is held");
+        try restore(cx, t.name, sub, beef.?);
+    }
+    const root = state.proofRoot(if (try state.latest(cx, try state.proofName(a, txid))) |r| state.rowRecord(r) else null) orelse return;
     for (topics) |t| if (try state.liveAdmit(cx, t.name, txid) != null) try block(cx, t.name, txid, root);
+}
+
+/// The class `proof`, on `chain/proof/<txid>` (`rec` the statement's record: the BUMP record, or null
+/// for the zero hash: nothing — the transaction stays). A proof: added to its block's fact in every
+/// topic that holds the transaction.
+pub fn proof(cx: anytype, txid: [32]u8, rec: ?Value) !void {
+    const root = state.proofRoot(rec) orelse return;
+    for (try state.registrations(cx, state.topicRegisteredPrefix(), false)) |t|
+        if (try state.liveAdmit(cx, t.name, txid) != null) try block(cx, t.name, txid, root);
 }
 
 /// The class `spend`, on `chain/spend/<txid>.<vout>` (`id` the proven spender's bitcoin-tx ID, or
@@ -490,10 +498,19 @@ pub fn rollback(cx: anytype, topic: []const u8, txid: [32]u8) anyerror!void {
     try calls.rolledBack(cx, topic, txid, ad.outputs, given.items);
 }
 
-/// RESTORE(t, x) on a proof: a topic whose admit fact is the zero hash now and held x before gets
-/// that earlier content again (its row's ID); each previous coin's spent fact names x again; every
-/// registered lookup service told as an admission (`outputAdmittedByTopic` per output,
-/// `outputSpent` per previous coin; `beef` the proven BEEF).
+/// Whether RESTORE has anything to do in topic t: its admit fact of x is the zero hash now and held x
+/// before.
+fn restorable(cx: anytype, topic: []const u8, txid: [32]u8) !bool {
+    const hs = try state.history(cx, try state.admitName(cx.a, topic, txid));
+    if (hs.len < 2 or !state.isZero(hs[hs.len - 1])) return false;
+    for (hs[0 .. hs.len - 1]) |r| if (!state.isZero(r)) return true;
+    return false;
+}
+
+/// RESTORE(t, x) on chain/tx stated again: a topic whose admit fact is the zero hash now and held x
+/// before gets that earlier content again (its row's ID); each previous coin's spent fact names x
+/// again; every registered lookup service told as an admission (`outputAdmittedByTopic` per output,
+/// `outputSpent` per previous coin; `beef` the BEEF built from what the instance holds).
 pub fn restore(cx: anytype, topic: []const u8, sub: Subject, beef: Value) !void {
     const a = cx.a;
     const name = try state.admitName(a, topic, sub.txid);
@@ -524,13 +541,13 @@ pub fn restore(cx: anytype, topic: []const u8, sub: Subject, beef: Value) !void 
 }
 
 /// BLOCK(t, x, root): the next version of `overlay/block/<t>/<root>` {count, xor, txid: x}. V0 is the
-/// version of the earliest statement of `chain/tx/<x>` whose BEEF proves x under this root (the
+/// version of the earliest statement of `chain/proof/<x>` whose BUMP record's root is this root (the
 /// statement being applied included): x can be listed in the block fact only by a statement made
 /// after V0. So the block fact's versions after V0 are read; one carrying x: nothing is stated.
 /// Otherwise the latest version alone is read and the next one stated.
 pub fn block(cx: anytype, topic: []const u8, txid: [32]u8, root: [32]u8) !void {
     const a = cx.a;
-    const v0 = (try firstProof(cx, txid, root)) orelse return sk.report("overlay: no statement of chain/tx proves the transaction under this root");
+    const v0 = (try firstProof(cx, txid, root)) orelse return sk.report("overlay: no statement of chain/proof proves the transaction under this root");
     const name = try state.blockName(a, topic, root);
     var q = cbor.MapBuilder.init(a);
     try q.put("name", cbor.string(name));
@@ -540,18 +557,15 @@ pub fn block(cx: anytype, topic: []const u8, txid: [32]u8, root: [32]u8) !void {
     _ = try cx.state(try state.blockFact(a, topic, root, state.nextBlock(last, txid)));
 }
 
-/// V0: the version {tick, i} of the earliest statement of `chain/tx/<x>` whose BEEF proves x under
-/// `root`; null when none does.
+/// V0: the version {tick, i} of the earliest statement of `chain/proof/<x>` whose BUMP record's root
+/// is `root`; null when none is.
 fn firstProof(cx: anytype, txid: [32]u8, root: [32]u8) !?Value {
-    const a = cx.a;
-    for (try state.history(cx, try state.txName(a, txid))) |r| {
-        const rec = state.rowRecord(r) orelse continue;
-        const b = state.parsedObject(a, rec) catch |e| if (e == error.OutOfMemory) return e else continue;
-        const rr = state.subjectRoot(a, b, txid) orelse continue;
+    for (try state.history(cx, try state.proofName(cx.a, txid))) |r| {
+        const rr = state.proofRoot(state.rowRecord(r)) orelse continue;
         if (!eql(u8, &rr, &root)) continue;
-        const v = r.get("version") orelse return sk.report("overlay: a chain/tx row gives no version");
+        const v = r.get("version") orelse return sk.report("overlay: a chain/proof row gives no version");
         if (v != .map or Value.intOf(v.get("tick")) == null or Value.intOf(v.get("i")) == null)
-            return sk.report("overlay: a chain/tx row gives no version {tick, i}");
+            return sk.report("overlay: a chain/proof row gives no version {tick, i}");
         return v;
     }
     return null;

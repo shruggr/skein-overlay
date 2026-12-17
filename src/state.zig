@@ -17,7 +17,9 @@
 //!
 //! `<txid>` and `<merkle root>` are 64 hex in display order (as the chain app's `chain/tx/<txid>`);
 //! `<vout>` decimal. The XOR is over the txids in internal byte order. What the chain says of a
-//! transaction is the chain app's (`chain/tx/<txid>`, `chain/spend/<txid>.<vout>`): read, never copied.
+//! transaction is the chain app's (`chain/tx/<txid>` the transaction or zeros, `chain/proof/<txid>`
+//! its BUMP record or zeros, `chain/spend/<txid>.<vout>`): read, never copied. A BEEF is built from
+//! them where one is asked for (the SDK's `held.beefOf`): none is stored.
 const std = @import("std");
 const cbor = @import("cbor");
 const sk = @import("sk");
@@ -74,6 +76,11 @@ pub fn blockName(a: Allocator, topic: []const u8, root: [32]u8) ![]u8 {
 /// The chain app's `chain/tx/<txid hex>`.
 pub fn txName(a: Allocator, txid: [32]u8) ![]u8 {
     return std.fmt.allocPrint(a, "chain/tx/{s}", .{&hex(txid)});
+}
+
+/// The chain app's `chain/proof/<txid hex>`.
+pub fn proofName(a: Allocator, txid: [32]u8) ![]u8 {
+    return std.fmt.allocPrint(a, "chain/proof/{s}", .{&hex(txid)});
 }
 
 /// The chain app's `chain/spend/<txid hex>.<vout>`.
@@ -295,14 +302,14 @@ pub fn toChain(a: Allocator, v: Value) !c.cbor.Value {
     return c.cbor.decode(a, try cbor.encode(a, v));
 }
 
+/// The chain package's dag-cbor value as the SDK's (by its bytes).
+pub fn toLib(a: Allocator, v: c.cbor.Value) !Value {
+    return cbor.decode(a, try c.cbor.encode(a, v));
+}
+
 /// A BEEF object parsed. error.NotAnObject: not one.
 pub fn parsedObject(a: Allocator, object: Value) !Beef {
     return c.record.parseObject(a, toChain(a, object) catch return error.NotAnObject);
-}
-
-/// A BEEF object's wire bytes.
-pub fn wireOf(a: Allocator, object: Value) ![]u8 {
-    return c.record.wireOfObject(a, try toChain(a, object)) catch |e| if (e == error.OutOfMemory) e else sk.report("overlay: not a BEEF object");
 }
 
 /// The merkle root of the BUMP a BEEF carries for `txid`; null when it carries none.
@@ -313,19 +320,63 @@ pub fn subjectRoot(a: Allocator, b: Beef, txid: [32]u8) ?[32]u8 {
     return c.beef.rootFor(a, b.bumps[i], txid);
 }
 
-/// The transaction from the instance's `chain/tx/<txid>` statements (the newest that carries it
-/// raw), or null.
+/// The merkle root a `chain/proof/<txid>` record (a BUMP record) names; null for zeros or another
+/// record.
+pub fn proofRoot(rec: ?Value) ?[32]u8 {
+    const r = rec orelse return null;
+    if (r != .map) return null;
+    return c.store.bitcoinHash(Value.cidOf(r.get("root")) orelse return null);
+}
+
+/// The transaction from the instance's `chain/tx/<txid>` (its first statement: the transaction; a
+/// later one is zeros or the transaction again), or null (never stated).
 pub fn followedTx(cx: anytype, txid: [32]u8) !?Transaction {
-    const a = cx.a;
-    const hs = try history(cx, try txName(a, txid));
-    var i = hs.len;
-    while (i > 0) {
-        i -= 1;
-        const rec = rowRecord(hs[i]) orelse continue;
-        const b = parsedObject(a, rec) catch |e| if (e == error.OutOfMemory) return e else continue;
-        if (b.find(txid)) |e| if (e.tx) |t| return t;
+    for (try history(cx, try txName(cx.a, txid))) |r| {
+        const raw = Value.bytesOf(r.get("record")) orelse continue;
+        return try Transaction.parse(cx.a, raw);
     }
     return null;
+}
+
+/// What the instance holds of its transactions, as the SDK's `held.beefOf` reads it: a transaction's
+/// bytes (its latest `chain/tx/<txid>`; zeros or none: not held) and its proof (its latest
+/// `chain/proof/<txid>`, a BUMP record; zeros or none: no proof).
+pub fn heldOf(cx: anytype) c.held.Held {
+    const C = @TypeOf(cx);
+    const H = struct {
+        fn tx(p: *anyopaque, _: Allocator, txid: [32]u8) anyerror!?[]const u8 {
+            const k: C = @ptrCast(@alignCast(p));
+            const row = (try latest(k, try txName(k.a, txid))) orelse return null;
+            return Value.bytesOf(row.get("record"));
+        }
+        fn proof(p: *anyopaque, a: Allocator, txid: [32]u8) anyerror!?c.bsvz.spv.MerklePath {
+            const k: C = @ptrCast(@alignCast(p));
+            const row = (try latest(k, try proofName(k.a, txid))) orelse return null;
+            const rec = rowRecord(row) orelse return null;
+            if (rec != .map) return null;
+            return try c.record.bumpOf(a, try c.record.bumpObject(a, try toChain(a, rec)));
+        }
+    };
+    return .{ .ptr = @ptrCast(@constCast(cx)), .txFn = H.tx, .proofFn = H.proof };
+}
+
+/// The BEEF (V1 wire bytes) of a transaction from what the instance holds (`heldOf`): proven, it
+/// with its BUMP; unproven, its parents back to proven ones. null: the transaction is not held, or an
+/// unproven one's parent is not.
+pub fn heldBeef(cx: anytype, txid: [32]u8) !?[]u8 {
+    return c.held.beefOf(cx.a, heldOf(cx), txid) catch |e| switch (e) {
+        error.MissingAncestor => null,
+        else => e,
+    };
+}
+
+/// `heldBeef` as a BEEF object (what the lookup services are handed).
+pub fn heldObject(cx: anytype, txid: [32]u8) !?Value {
+    const wire = (try heldBeef(cx, txid)) orelse return null;
+    return switch (try c.record.Object.fromWire(cx.a, wire)) {
+        .ok => |o| try toLib(cx.a, o.value),
+        .refused => |r| sk.report(try std.fmt.allocPrint(cx.a, "overlay: a held BEEF the BEEF type refuses: {s}", .{r.reason})),
+    };
 }
 
 test "names: the four facts, the chain's" {
