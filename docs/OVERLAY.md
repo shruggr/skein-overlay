@@ -170,8 +170,11 @@ pub fn main() u8 { return topic.program(@This()); }
 
 `topic.Call` carries the subject (`txid`, `tx`), the parsed BEEF and `previous_coins`.
 `call.transaction(txid)` reads a transaction from the BEEF, else the instance's `chain/tx/<txid>`;
-`call.lacking()` names the sources it cannot read and `call.sourceOutput(i)` an input's source output. A
-manager that cannot decide without its parents returns `topic.missingParents(lacking)`.
+`call.lacking()` names the sources it cannot read and `call.sourceOutput(i)` an input's source output;
+`call.admitted(txid)` reads what this topic took of a transaction (its live admit fact: outputs admitted,
+coins retained and removed), or null. A manager that cannot decide without its parents returns
+`topic.missingParents(lacking)`; the submission is refused and nothing is recorded, the parents included,
+so the sender sends it again in a BEEF that carries them raw.
 
 ## Writing a lookup service
 

@@ -16,8 +16,13 @@
 //! **Missing parents**: a topic manager that cannot decide because it cannot read an input's source
 //! fails with `missingParents(needs)` (every source it lacks); the call's error is the line
 //! `MissingParents: <txid hex>[,<txid hex>…]`, which the engine reads back (`needsOf`) and refuses
-//! the submission with (422 `Unknown: <topic>: MissingParents: …`): nothing enters the state; the
-//! sender sends the parents first, then the transaction again.
+//! the submission with (422 `Unknown: <topic>: MissingParents: …`): nothing enters the state, the
+//! named parents included (a submission no topic takes commits nothing, so `chain.beef` records no
+//! `chain/tx` for them). The sender sends the transaction again in a BEEF that carries those parents
+//! raw.
+//!
+//! **The topic's own record**: `Call.admitted(txid)` reads what this topic took of a transaction, its
+//! live admit fact `overlay/admit/<topic>/<txid>` (the latest version, not the zero hash), or null.
 //!
 //! A program is `pub fn main() u8 { return topic.program(@This()); }` with
 //!
@@ -55,6 +60,21 @@ pub const Reader = struct {
     read: *const fn (ctx: *anyopaque, a: Allocator, txid: [32]u8) anyerror!?Transaction,
 };
 
+/// What this topic took of a transaction: its live admit fact `overlay/admit/<topic>/<txid>`
+/// ({outputsToAdmit, coinsToRetain, coinsRemoved}: output indices admitted, input indices retained
+/// and removed).
+pub const Admit = struct {
+    outputs: []const u32 = &.{},
+    retained: []const u32 = &.{},
+    removed: []const u32 = &.{},
+};
+
+/// A topic's record of a transaction, read by topic and txid (`admitOf`): what `Call.admitted` reads.
+pub const Admits = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, a: Allocator, topic: []const u8, txid: [32]u8) anyerror!?Admit,
+};
+
 /// What a topic judges: the BEEF's subject, the BEEF itself, the previous coins.
 pub const Call = struct {
     arena: Allocator,
@@ -64,6 +84,13 @@ pub const Call = struct {
     beef: Beef,
     previous_coins: []const u32,
     reader: ?Reader = null,
+    admits: ?Admits = null,
+
+    /// What this topic took of `txid`: its live admit fact, or null (never admitted, or rolled back).
+    pub fn admitted(self: Call, txid: [32]u8) !?Admit {
+        const r = self.admits orelse return null;
+        return r.read(r.ctx, self.arena, self.topic, txid);
+    }
 
     /// A transaction by txid: carried raw in the BEEF, else one this instance holds (its
     /// `chain/tx/<txid>`), else null.
@@ -188,6 +215,37 @@ pub fn followed(cx: anytype, a: Allocator, txid: [32]u8) !?Transaction {
     return null;
 }
 
+/// The live admit fact of `txid` in `topic` (`overlay/admit/<topic>/<txid hex>`, its latest version
+/// when that is not the zero hash), or null.
+pub fn admitOf(cx: anytype, a: Allocator, topic: []const u8, txid: [32]u8) !?Admit {
+    var q = cbor.MapBuilder.init(a);
+    try q.put("name", cbor.string(try std.fmt.allocPrint(a, "overlay/admit/{s}/{s}", .{ topic, &hdr.toHex(txid) })));
+    try q.put("latest", .{ .bool = true });
+    const rows = try cx.facts(q.value());
+    if (rows != .array or rows.array.len == 0) return null;
+    const row = rows.array[rows.array.len - 1];
+    const id = sk.Id.fromValue(row.get("id")) orelse return null;
+    if (id.isZero()) return null;
+    const r = row.get("record") orelse return null;
+    if (r == .null) return null;
+    return .{
+        .outputs = try uintList(a, r.get("outputsToAdmit")),
+        .retained = try uintList(a, r.get("coinsToRetain")),
+        .removed = try uintList(a, r.get("coinsRemoved")),
+    };
+}
+
+fn admitsOf(cx: anytype) Admits {
+    const C = @TypeOf(cx);
+    const R = struct {
+        fn read(p: *anyopaque, a: Allocator, topic: []const u8, txid: [32]u8) anyerror!?Admit {
+            const k: C = @ptrCast(@alignCast(p));
+            return admitOf(k, a, topic, txid);
+        }
+    };
+    return .{ .ctx = @ptrCast(@constCast(cx)), .read = R.read };
+}
+
 fn readerOf(cx: anytype) Reader {
     const C = @TypeOf(cx);
     const R = struct {
@@ -213,6 +271,7 @@ pub fn callOf(cx: anytype, a: Allocator, arg: Value) !Call {
         .beef = b,
         .previous_coins = try uintList(a, arg.get("previousCoins")),
         .reader = readerOf(cx),
+        .admits = admitsOf(cx),
     };
 }
 

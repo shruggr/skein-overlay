@@ -1633,6 +1633,36 @@ test "the topic contract: identify on {topic, beef, previousCoins} → {outputsT
     try testing.expectError(error.BadArgs, topic.handle(&k, demo, "identify", bad.value()));
 }
 
+test "a topic reads its own record: Call.admitted(txid) is the live admit fact (outputs, retained, removed); null when never admitted, rolled back (zeros), or in another topic" {
+    var t = T.init();
+    defer t.deinit();
+    const a = t.a();
+    var k: Kernel = .{ .a = a };
+    const x = try fund(a, &.{ plain, token }, 51);
+    const held = try fund(a, &.{plain}, 52);
+    const h = try handed(a, try alone(a, x));
+    var m = cbor.MapBuilder.init(a);
+    try m.put("topic", cbor.string("tm_demo"));
+    try m.put("beef", h.object);
+    try m.put("previousCoins", .{ .array = &.{} });
+    const call = try topic.callOf(&k, a, m.value());
+    try testing.expect((try call.admitted(held.txid)) == null);
+    _ = try k.state(try state.admitFact(a, "tm_demo", held.txid, .{ .outputs = &.{ 0, 2 }, .retained = &.{1}, .removed = &.{ 0, 3 } }));
+    _ = try k.state(try state.admitFact(a, "tm_other", x.txid, .{ .outputs = &.{0} }));
+    const got = (try call.admitted(held.txid)).?;
+    try testing.expectEqualSlices(u32, &.{ 0, 2 }, got.outputs);
+    try testing.expectEqualSlices(u32, &.{1}, got.retained);
+    try testing.expectEqualSlices(u32, &.{ 0, 3 }, got.removed);
+    // Another topic's admit fact is not this topic's record.
+    try testing.expect((try call.admitted(x.txid)) == null);
+    // Rolled back: the admit fact's latest version is the zero hash.
+    try k.stateId(try state.admitName(a, "tm_demo", held.txid), sk.Id.zero(.dag_cbor));
+    try testing.expect((try call.admitted(held.txid)) == null);
+    // Restored: its earlier content again.
+    _ = try k.state(try state.admitFact(a, "tm_demo", held.txid, .{ .outputs = &.{0} }));
+    try testing.expectEqualSlices(u32, &.{0}, (try call.admitted(held.txid)).?.outputs);
+}
+
 test "MissingParents: the error text names every source lacking; the engine reads it back anywhere in a call's error" {
     var t = T.init();
     defer t.deinit();

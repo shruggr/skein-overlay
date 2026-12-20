@@ -15,7 +15,7 @@
 //!   {scriptHash (hex sha256 of the locking script), topic?}   unspent outputs with that script
 //!   {txid (hex), outputIndex, topic}    that output, if admitted and unspent
 //! Spent outputs too with `includeSpent: true`. Answers are output-lists: the unspent first, then the
-//! spent, each in name order.
+//! spent, each in version order (the kernel's prefix read: oldest first).
 const std = @import("std");
 const cbor = @import("cbor");
 const c = @import("chain");

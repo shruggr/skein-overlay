@@ -4,7 +4,7 @@
 //!
 //!   guest/seen/<t>/<txid>.<v10>   {state: admitted | spent | reverted}
 //!
-//! The query `{topic}` answers the topic's outputs in state admitted, in name order.
+//! The query `{topic}` answers the topic's outputs in state admitted, in version order (oldest first).
 const std = @import("std");
 const cbor = @import("cbor");
 const c = @import("chain");

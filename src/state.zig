@@ -249,7 +249,8 @@ pub fn blockFact(a: Allocator, topic: []const u8, root: [32]u8, v: BlockVersion)
 
 pub const Registered = struct { name: []const u8, program: []const u8, active: bool };
 
-/// Every registration under `prefix` (each name's latest), in name order; `active_only` the active.
+/// Every registration under `prefix` (each name's latest), in version order (oldest first);
+/// `active_only` the active.
 pub fn registrations(cx: anytype, prefix: []const u8, active_only: bool) ![]const Registered {
     var out: std.ArrayList(Registered) = .empty;
     for (try latestUnder(cx, prefix)) |r| {

@@ -91,7 +91,8 @@ pub const Service = struct {
 
     pub const Row = struct { name: []const u8, record: Value };
 
-    /// The latest record of every name `prefix` starts, in name order.
+    /// The latest record of every name `prefix` starts, in version order (the kernel's prefix read:
+    /// each name's latest version, oldest first), not name order.
     pub fn latestUnder(self: *Service, prefix: []const u8) ![]const Row {
         var q = cbor.MapBuilder.init(self.arena);
         try q.put("prefix", cbor.string(prefix));

@@ -45,8 +45,8 @@ pub fn documentation(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
     \\outputs are admitted. A transaction spending an output this topic admitted has all its
     \\outputs admitted and its previous coins retained. A transaction that is neither, one of whose
     \\inputs' sources cannot be read here, cannot be judged yet (MissingParents): the overlay
-    \\refuses it, naming those sources, and records nothing; send its parents first, then send it
-    \\again.
+    \\refuses it, naming those sources, and records nothing (the parents included); send it again
+    \\in a BEEF that carries those parents raw.
     \\
     ;
 }
